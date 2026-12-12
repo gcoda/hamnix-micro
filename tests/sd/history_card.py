@@ -185,10 +185,9 @@ def main():
     fsck = shutil.which("fsck.fat") or "/usr/sbin/fsck.fat"
     if os.path.exists(fsck):
         m = subprocess.run([fsck, "-n", card1], capture_output=True, text=True)
-        bad = [l for l in (m.stdout + m.stderr).split("\n") if l.strip() and not l.startswith("fsck.fat") and "Free cluster summary wrong" not in l
-               and "Auto-correcting" not in l and "Leaving filesystem unchanged" not in l and "clusters" not in l
+        bad = [l for l in (m.stdout + m.stderr).split("\n") if l.strip() and not l.startswith("fsck.fat") and "clusters" not in l
                and "Filesystem is FAT32 according to" not in l and "This may lead to problems" not in l]      # (as tests/sd/home_card.py)
-        check(not bad, "fsck.fat -n on the card of a machine stopped in mid-use: nothing but the free-cluster summary (%r)" % bad)
+        check(not bad, "fsck.fat -n on the card of a machine stopped in mid-use: not a word, the free-cluster summary is right too (%r)" % bad)
     else:
         print("[hist] info: no fsck.fat on this PC: the saved card's structure was not checked beyond mtools", flush=True)
 

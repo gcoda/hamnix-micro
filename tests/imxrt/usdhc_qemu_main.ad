@@ -13,7 +13,7 @@
 # then "[usdhc-test] done F" with F the number of failures.
 
 from tests.imxrt.qemu_a7.uart import a7_uart_init, a7_puts, a7_put_u64, a7_put_hex
-from drivers.sd.sd import sd_init, sd_read, sd_write, sd_capacity, sd_v2, sd_hc, sd_rca, sd_ocr, sd_last_cmd, sd_last_error, sd_last_status
+from drivers.sd.sd import sd_init, sd_read, sd_write, sd_capacity, sd_alive, sd_v2, sd_hc, sd_rca, sd_ocr, sd_last_cmd, sd_last_error, sd_last_status
 from soc.imxrt.usdhc import usdhc_sdclk_hz, usdhc_clock_fields
 from kernel.rt import rt_memcpy
 
@@ -67,6 +67,39 @@ def fill(p: Ptr[uint8], lba: uint64, n: uint64, x: uint32):
 
 def rd(lba: uint64, n: uint64, p: Ptr[uint8]) -> uint32:
     return cast[uint32](sd_read(lba, n, cast[uint64](p)) == 0)
+
+
+# The run with the 8 MiB card: the harness takes the card out, puts in
+# another (2 MiB), and changes that for the first with nothing between, each
+# when this asks for it (QEMU's monitor: eject, blockdev-change-medium).
+# The waits have no limit here: the harness ends a run that does not finish.
+def swap_run(p: Ptr[uint8]):
+    t: uint64 = 1000
+    a7_puts("[usdhc-test] hand: pull\n")
+    while sd_alive(t) != 0:
+        t = t + 300
+    check(1, "pull: the card stops answering and is given up")
+    check(cast[uint32](sd_read(0, 1, cast[uint64](p)) == -1 and sd_write(2000, 1, cast[uint64](p)) == -1), "pull: reads and writes are refused")
+    check(cast[uint32](sd_alive(t + 1000) == 0), "pull: it stays given up")
+    check(cast[uint32](sd_init(USDHC1_A7, 198000000) != 0), "pull: looking for a card finds none")
+    a7_puts("[usdhc-test] hand: insert\n")
+    while sd_init(USDHC1_A7, 198000000) != 0:
+        t = t + 1000
+    check(cast[uint32](sd_capacity() == 4096), "insert: another card is identified, with its own size (4096 blocks)")
+    check(sd_alive(t) & rd(7, 1, p) & holds(p, 7, 1, 0), "insert: it answers and is read")
+    fill(p, 2000, 1, 0x3C)
+    check(cast[uint32](sd_write(2000, 1, cast[uint64](p)) == 0), "insert: block 2000 written on it")
+    # the card changed between two looks: the new one has no address yet
+    # and is not selected, so it does not answer what the old one would
+    a7_puts("[usdhc-test] hand: change\n")
+    t = t + 300
+    while sd_alive(t) != 0:
+        t = t + 300
+    check(1, "change: the new card does not answer for the old one: given up")
+    fill(p, 2001, 1, 0x77)
+    check(cast[uint32](sd_write(2001, 1, cast[uint64](p)) == -1 and sd_read(0, 1, cast[uint64](p)) == -1), "change: nothing is written to or read from it before it is identified")
+    check(cast[uint32](sd_init(USDHC1_A7, 198000000) == 0 and sd_capacity() == 16384), "change: identified: the first card again (16384 blocks)")
+    check(rd(2000, 1, p) & holds(p, 2000, 1, 0xA5) & rd(2001, 1, p) & holds(p, 2001, 1, 0), "change: it holds what was written to it, and nothing meant for the other card")
 
 
 def a7_main():
@@ -126,6 +159,12 @@ def a7_main():
     check(rd(3500, 2, p) & holds(p, 3500, 2, 0x5A), "write: blocks 3500..3501 read back")
     check(rd(1999, 1, p) & holds(p, 1999, 1, 0) & rd(2001, 1, p) & holds(p, 2001, 1, 0), "write: neighbours of block 2000 unchanged")
     check(rd(2999, 1, p) & holds(p, 2999, 1, 0) & rd(3008, 1, p) & holds(p, 3008, 1, 0), "write: neighbours of 3000..3007 unchanged")
+    # Is the card still there (the Teensy's socket has no card-detect switch:
+    # drivers/sd/sd.ad sd_alive asks the card for its status)
+    check(sd_alive(0), "alive: the card answers SEND_STATUS in the transfer state")
+    check(sd_alive(100), "alive: asked again 100 ms later (not sent: the answer is 250 ms good)")
+    if cap == 16384:
+        swap_run(p)
     a7_puts("INFO last card status ")
     a7_put_hex(sd_last_status)
     a7_puts("\n[usdhc-test] done ")

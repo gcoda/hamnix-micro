@@ -9,7 +9,7 @@
 # different threads do not interleave.
 
 from drivers.tty.console import console_write
-from kernel.print import kmesg_write
+from kernel.print import kmesg_write, kquiet_is
 
 PRINTK_BUF: uint32 = 256
 
@@ -129,7 +129,8 @@ def printk4(fmt: Ptr[uint8], a0: uint64, a1: uint64, a2: uint64, a3: uint64):
     buf: Array[256, uint8]
     n: uint32 = kfmt(&buf[0], PRINTK_BUF, fmt, a0, a1, a2, a3)
     kmesg_write(&buf[0], cast[uint64](n))
-    console_write(&buf[0], cast[uint64](n))
+    if kquiet_is() == 0:                    # (kquiet: /dev/kmesg only, as kputs)
+        console_write(&buf[0], cast[uint64](n))
 
 
 def printk0(fmt: Ptr[uint8]):

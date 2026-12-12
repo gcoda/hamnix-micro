@@ -1623,6 +1623,23 @@ python3 -I tests/sd/history_card.py $B $MACHINE > $B/history-card.txt 2>&1; hirc
 cat $B/history-card.txt
 nhi="$(grep -c '^\[hist\] ok: ' $B/history-card.txt)"
 [ $hirc -eq 0 ] && [ "$nhi" -ge 25 ] && ok "history written at every command: $nhi checks" || bad "history written at every command: status $hirc, $nhi checks ok (25, or 26 where the PC has fsck.fat)"
+# Directories removed on the card (rmdir, rm -r) and its count of free
+# clusters kept (tests/sd/rmdir_card.py): the card read on the PC, fsck.fat
+# without a word.
+echo "[test] --- 11f. rmdir and rm -r on the card, the free-cluster count (tests/sd/rmdir_card.py)"
+python3 -I tests/sd/rmdir_card.py $B $MACHINE > $B/rmdir-card.txt 2>&1; rdrc=$?
+cat $B/rmdir-card.txt
+nrd="$(grep -c '^\[rmdir\] ok: ' $B/rmdir-card.txt)"
+[ $rdrc -eq 0 ] && [ "$nrd" -ge 15 ] && ok "rmdir and rm -r on the card: $nrd checks" || bad "rmdir and rm -r on the card: status $rdrc, $nrd checks ok (15, or 16 where the PC has fsck.fat)"
+# A card pulled out, put in and changed while the system runs
+# (tests/sd/swap_card.py): the test writes the RAM disk through QEMU's
+# debugger port; open files die, nothing of one card reaches the next, a
+# card put in after a boot without one.
+echo "[test] --- 11g. a card pulled, put in and changed while the system runs (tests/sd/swap_card.py)"
+python3 -I tests/sd/swap_card.py $B $MACHINE > $B/swap-card.txt 2>&1; swrc=$?
+cat $B/swap-card.txt
+nsw="$(grep -c '^\[swap\] ok: ' $B/swap-card.txt)"
+[ $swrc -eq 0 ] && [ "$nsw" -ge 23 ] && ok "a card pulled, put in and changed: $nsw checks" || bad "a card pulled, put in and changed: status $swrc, $nsw checks ok (23, or 27 where the PC has fsck.fat)"
 fi
 if want 12; then
 echo "[test] === 12. the shell and the programs answer as version 0.8 did; no limit is lower; memory refused (tests/shell/diff, tests/shell/oom_inject.sh)"

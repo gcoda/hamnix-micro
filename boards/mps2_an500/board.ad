@@ -26,7 +26,7 @@
 
 from kernel.cpu import mmio_read32, mmio_write32, cpu_bkpt_loader, cpu_irq_save, cpu_irq_restore
 from kernel.print import kputs
-from kernel.block.blk import blk_init
+from kernel.block.blk import blk_init, blk_ram_ok, blk_ram_probe, blk_ram_socket
 from kernel.tickless import systick_stop_for, systick_resume, systick_suspend
 
 
@@ -212,6 +212,24 @@ def board_mpu_extra():
 # The FAT volume at /sd: the RAM disk the harness preloads (kernel/block/blk.ad).
 def board_storage_init() -> int32:
     return blk_init()
+
+
+# The card socket, as fs/hvfs.ad asks about it (_fat_check): is the card
+# identified last still there (now_ms: the kernel's clock, for a driver that
+# asks its card no more often than it must); identify what is in the socket
+# (0, or -1: nothing); and does this board have a socket whose card may be
+# put in after the boot (then /sd is a name from the boot on).  Here the
+# test harness changes the RAM disk (kernel/block/blk.ad).
+def board_storage_ok(now_ms: uint64) -> uint32:
+    return blk_ram_ok()
+
+
+def board_storage_probe() -> int32:
+    return blk_ram_probe()
+
+
+def board_storage_socket() -> uint32:
+    return blk_ram_socket()
 
 
 # A program image has just been written to [base, base+size).  QEMU has no

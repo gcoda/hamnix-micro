@@ -1168,8 +1168,20 @@ the kernel heap (section 5.7).
 **`/sd`.** The FAT32 volume of the card (`fs/fat.ad`), mounted by the
 kernel before any process starts. Files and directories may have long
 names, also new ones (`mkdir` took 8.3 names only until 2026-12-11); a
-listing does not show a directory's `.` and `..` entries. There is no
-rename and no removing of a directory. **The home directory lives here**
+listing does not show a directory's `.` and `..` entries. An empty
+directory is removed with `rmdir` (or `rm`), a directory and what it holds
+with `rm -r` (2026-12-12; `rm -f` says nothing about a name that is not
+there). There is no rename. **The card may be pulled out, put in and
+changed while the system runs** (2026-12-12; it was read once, at boot):
+`/sd` is a name from the boot on where the board has a socket, it answers
+"no card in the socket" while the socket is empty, and a card put in is
+mounted at the next use of a name on it. A file that was open on a card
+that was pulled is dead: its reads and writes fail with an I/O error ("the
+card was removed"), also when another card is in by then, so nothing
+meant for one card is written to another; the console says `sd: the card
+was removed` and `sd: a card was put in: /sd` ([`namespaces.md`](namespaces.md),
+"The card comes and goes"). Pull a card only when nothing is writing to
+it: FAT has no protection against a write cut in half. **The home directory lives here**
 on a board without a flash file system (the Teensy 4.1): at boot the
 kernel makes `/sd/home` if the card has none and binds it over `/home`, so
 what is saved in `~` survives a restart; without a card `/home` is memory
@@ -1331,7 +1343,9 @@ while it runs: [`shell-memory.md`](shell-memory.md), section 6).
   second at most, for the job to end, so that its `Done` line comes at the
   next prompt (since 2026-12-05; it came there or one prompt later).
 * **Programs:** `cat cp cut date df echo free grep head kill ls mkdir mv od
-  ps rm seq sort tail tee touch tr uniq vi wc` (from Hamnix), `sleep
+  ps rm seq sort tail tee touch tr uniq vi wc` (from Hamnix; `rm -r` and
+  `rm -f` since 2026-12-12: one listing buffer of 1 KB for a whole tree, no
+  recursion), `rmdir` (2026-12-12), `sleep
   setdate halt suspend idlestat mkflashfs exportfs help`, and since
   2026-12-01 `uptime` (`12:00:05 UTC up 1 day, 21:42, 3 processes, idle
   97.4%`: the clock when it is set, the processes now running and the share
@@ -2292,7 +2306,9 @@ this board. Words instead of a letter say what the situation is.
 | Data cache on, RAM write-back (2026-12-03) | – | – | M (a model of the M7's cache registers: the enable and clean sequences); never on the board | – (no cache) |
 | Programs from any file system: the board note, `/sd/bin` on `PATH`, refusal with a reason (2026-12-03) | E (the RAM-disk card) | E | E in QEMU with its memory (card, `/tmp`, installed with `cp`) | E (`/tmp`); see [`boards/feather-nrf52840.md`](boards/feather-nrf52840.md) for the board |
 | Files on flash: norfs at `/n/flash`, `/dev/flash`, `mkflashfs` | E (RAM chip model, power cuts at every write) | E | – (no driver) | M (QSPI register model), E (Renode with this tree's chip model), **H** with the build before the merge into 0.8 (`5ed0536`): format, persistence across resets and a reflash, 360 rewrites, a full device; a real power cut during a write not tried |
-| FAT at `/sd` | E (RAM disk) | E | M (QEMU's own SD models); never a real card | – |
+| FAT at `/sd` | E (RAM disk) | E | M (QEMU's own SD models); **H** 2026-12-11 (a 32 GB card read and written) | – |
+| Directories removed on the card (`rmdir`, `rm -r`), FSInfo's free count kept (2026-12-12) | E (`tests/sd/rmdir_card.py`: fsck.fat without a word) | E | the same code; not on the board | – |
+| A card pulled, put in, changed while running (2026-12-12) | E (`tests/sd/swap_card.py`: the RAM disk as a socket, changed through QEMU's debugger port) | E | M (the SD driver against QEMU's SD card model: eject and change of medium); not on the board | – |
 | `/proc` | E | E | untested | E, **H** (`version`, `console`) |
 | GPIO as files | E (emulated pins) | E | – | E, **H** (files listed; the blue LED and the user button confirmed by eye) |
 | Pin changes as files (`/dev/gpioev`), `/dev/ticks` | E (emulated pins) | E | – | E (Renode's GPIOTE model); not run on the board |

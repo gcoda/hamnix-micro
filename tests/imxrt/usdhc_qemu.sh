@@ -6,6 +6,10 @@
 #   sdsc   a 2 MiB card image   (QEMU: standard capacity, byte addresses)
 #   sdhc   a 4 GiB sparse image (QEMU: high capacity, block addresses)
 #   none   no card
+#   swap   an 8 MiB card that the harness takes out when the test asks, then a
+#          2 MiB card put in, then that changed for the first with nothing
+#          between (QEMU's monitor: eject, blockdev-change-medium): the
+#          driver's sd_alive, on which a card put in after boot rests
 # After each run with a card, the image file is read here to check that the
 # blocks the driver wrote landed at the right offsets.
 # Prints "ok:" / "FAIL:" lines; exit status = number of failures.
@@ -86,5 +90,63 @@ verify_img $B/sdhc.img && ok "sdhc: image file checked from the host" || bad "sd
 rm -f $B/sdhc.img
 run none ""
 grep -q 'INFO sd_init rc=10 (negated) at CMD41' $B/none.log.txt && ok "none: no card is reported as such (CMD55/ACMD41 time out)" || bad "none: unexpected result"
+# the swap run: QEMU with its monitor on a socket, the card changed when the
+# test's "hand:" lines ask for it
+mkimg $B/swap8.img $((8*1024*1024))
+mkimg $B/swap2.img $((2*1024*1024))
+rm -f $B/qmp.sock
+timeout 90 python3 -I - "$B" > $B/swap.log.txt 2> $B/swap.log.err <<'PY'
+import json, os, socket, subprocess, sys, time
+B = sys.argv[1]
+sock = os.path.join(B, "qmp.sock")
+q = subprocess.Popen([os.environ.get("QEMU_A7", "qemu-system-arm"), "-M", "mcimx6ul-evk", "-m", "128M", "-nographic", "-monitor", "none", "-serial", "stdio",
+                      "-qmp", "unix:%s,server=on,wait=off" % sock, "-drive", "if=sd,index=0,id=card,format=raw,file=%s/swap8.img" % B,
+                      "-kernel", "%s/usdhc_test.elf" % B], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+try:
+    for i in range(100):
+        if os.path.exists(sock):
+            break
+        time.sleep(0.05)
+    m = socket.socket(socket.AF_UNIX); m.connect(sock); f = m.makefile("rw"); f.readline()
+    def cmd(c, **a):
+        f.write(json.dumps({"execute": c, "arguments": a}) + "\n"); f.flush()
+        while True:
+            r = json.loads(f.readline())
+            if "return" in r or "error" in r:
+                if "error" in r:
+                    print("INFO monitor: %s -> %r" % (c, r["error"]))
+                return r
+    cmd("qmp_capabilities")
+    while True:
+        line = q.stdout.readline().decode("latin-1").replace("\r", "")
+        if not line:
+            break
+        sys.stdout.write(line); sys.stdout.flush()
+        if line.startswith("[usdhc-test] hand: pull"):
+            cmd("eject", device="card", force=True)
+        elif line.startswith("[usdhc-test] hand: insert"):
+            cmd("blockdev-change-medium", device="card", filename="%s/swap2.img" % B, format="raw")
+        elif line.startswith("[usdhc-test] hand: change"):
+            cmd("blockdev-change-medium", device="card", filename="%s/swap8.img" % B, format="raw")
+        elif line.startswith("[usdhc-test] done"):
+            break
+finally:
+    q.kill(); q.wait()
+PY
+sed 's/^/    /' $B/swap.log.txt
+nf="$(sed -n 's/^\[usdhc-test\] done \([0-9]*\)$/\1/p' $B/swap.log.txt)"
+if [ -n "$nf" ] && [ "$nf" = 0 ] && [ "$(grep -c '^FAIL ' $B/swap.log.txt)" = 0 ] && ! grep -q '^INFO monitor' $B/swap.log.txt; then ok "swap: $(grep -c '^PASS ' $B/swap.log.txt) checks pass"; else bad "swap: the run did not finish or checks fail (${nf:-no end})"; fi
+grep -q '^PASS change: it holds what was written to it' $B/swap.log.txt && ok "swap: a card pulled, another put in, the card changed between two looks: each noticed, nothing written to the wrong card" || bad "swap: not every step passed"
+python3 -I - $B/swap2.img $B/swap8.img <<'PY' && ok "swap: image files checked from the host (block 2000 of each card is its own, block 2001 untouched)" || bad "swap: image files"
+import sys
+def blk(lba, x=0):
+    return bytes((((lba * 31 + o * 7 + 1) & 255) ^ x) for o in range(512))
+def at(p, lba):
+    with open(p, "rb") as f:
+        f.seek(lba * 512); return f.read(512)
+two, eight = sys.argv[1], sys.argv[2]
+ok = at(two, 2000) == blk(2000, 0x3C) and at(eight, 2000) == blk(2000, 0xA5) and at(two, 2001) == blk(2001) and at(eight, 2001) == blk(2001)
+sys.exit(0 if ok else 1)
+PY
 echo "[usdhc] $fails failures"
 exit $fails

@@ -78,6 +78,19 @@ fat_data_start_lba:   uint64 = 0
 fat_fat_start_lba:    uint64 = 0
 fat_part_lba:         uint64 = 0        # where the volume starts on the device (0: no partition table)
 fat_volume_sectors:   uint64 = 0        # the volume's size from its boot sector (0: not said)
+# FAT32's FSInfo sector (2026-12-12): how many clusters are free and where
+# to look for the next free one.  Read when the volume is mounted; the
+# count follows every cluster taken or freed and the sector is written back
+# at the end of each operation that moved it (one sector, once), so a PC's
+# fsck no longer finds "free cluster summary wrong" after the device wrote.
+# The count is believed as found (counting would mean reading the whole
+# FAT, megabytes on a large card): a card whose count was wrong before
+# stays wrong by as much until a PC's fsck sets it right.  A count the
+# sector calls unknown (0xFFFFFFFF) or that cannot be stays unknown.
+fat_fsinfo_lba:       uint64 = 0        # 0: the volume has no usable FSInfo sector
+fat_free_count:       uint32 = 0xFFFFFFFF
+fat_next_free:        uint64 = 2        # the search for a free cluster starts here
+_fat_fsinfo_dirty:    uint32 = 0
 
 
 # Buffers used during read. Allocated once (.bss) — no per-call
@@ -203,6 +216,8 @@ def fat_init(slot: int32) -> int32:
     fat_data_start_lba   = fat_fat_start_lba \
                          + fat_num_fats * fat_sectors_per_fat
 
+    _fat_fsinfo_read(cast[uint64](_read_u16_le(cast[Ptr[uint8]](cast[uint64](p) + 48))))
+
     # Bind this volume at /mnt in the VFS mount table so vfs_open/listdir/
     # stat/... route /mnt/* to the FAT backend by longest-prefix match
     # (replaces the old is_fat_path strcmp). Idempotent (single-mount).
@@ -210,6 +225,57 @@ def fat_init(slot: int32) -> int32:
     printk2("fat: mounted; root_cluster=%d data_lba=%d\n",
             fat_root_cluster, fat_data_start_lba)
     return 0
+
+
+FSI_LEAD: uint32 = 0x41615252           # "RRaA" at 0
+FSI_STRUCT: uint32 = 0x61417272         # "rrAa" at 484
+FSI_TRAIL: uint32 = 0xAA550000          # at 508
+
+
+def _fat_fsinfo_is(p: Ptr[uint8]) -> uint32:
+    if _read_u32_le(p) == FSI_LEAD and _read_u32_le(cast[Ptr[uint8]](cast[uint64](p) + 484)) == FSI_STRUCT and _read_u32_le(cast[Ptr[uint8]](cast[uint64](p) + 508)) == FSI_TRAIL:
+        return 1
+    return 0
+
+
+# The FSInfo sector, `sec` sectors into the volume (the boot sector's field
+# at 48; 0 and 0xFFFF: none).  The geometry is set.
+def _fat_fsinfo_read(sec: uint64):
+    fat_fsinfo_lba = 0
+    fat_free_count = 0xFFFFFFFF
+    fat_next_free = 2
+    _fat_fsinfo_dirty = 0
+    if sec == 0 or sec == 0xFFFF or sec >= fat_reserved_sectors:
+        return
+    if blk_read_sectors(fat_blockdev_slot, fat_part_lba + sec, 1, &fat_sector_buf[0]) != 0:
+        return
+    if _fat_fsinfo_is(&fat_sector_buf[0]) == 0:
+        return
+    fat_fsinfo_lba = fat_part_lba + sec
+    total: uint64 = _fat_total_clusters()
+    free: uint32 = _read_u32_le(cast[Ptr[uint8]](cast[uint64](&fat_sector_buf[0]) + 488))
+    if cast[uint64](free) <= total:
+        fat_free_count = free
+    nxt: uint64 = cast[uint64](_read_u32_le(cast[Ptr[uint8]](cast[uint64](&fat_sector_buf[0]) + 492)))
+    if nxt >= 2 and nxt < total + 2:
+        fat_next_free = nxt
+
+
+# Write the count and the hint back if an operation moved them.  The
+# sector is read first and written only if it still is an FSInfo sector.
+def _fat_fsinfo_flush():
+    if _fat_fsinfo_dirty == 0:
+        return
+    _fat_fsinfo_dirty = 0
+    if fat_fsinfo_lba == 0 or fat_blockdev_slot < 0:
+        return
+    if blk_read_sectors(fat_blockdev_slot, fat_fsinfo_lba, 1, &fat_sector_buf[0]) != 0:
+        return
+    if _fat_fsinfo_is(&fat_sector_buf[0]) == 0:
+        return
+    _write_u32_le(cast[Ptr[uint8]](cast[uint64](&fat_sector_buf[0]) + 488), fat_free_count)
+    _write_u32_le(cast[Ptr[uint8]](cast[uint64](&fat_sector_buf[0]) + 492), cast[uint32](fat_next_free))
+    blk_write_sectors(fat_blockdev_slot, fat_fsinfo_lba, 1, &fat_sector_buf[0])
 
 
 def _cluster_to_lba(cluster: uint64) -> uint64:
@@ -904,6 +970,18 @@ def _fat_set_cluster(cluster: uint64, value: uint32) -> int32:
         p: Ptr[uint8] = cast[Ptr[uint8]](
             cast[uint64](&fat_fat_buf[0]) + within)
         old: uint32 = _read_u32_le(p)
+        if fat_idx == 0 and cluster >= 2:
+            # the count of free clusters follows (FSInfo)
+            was: uint32 = old & 0x0FFFFFFF
+            now: uint32 = value & 0x0FFFFFFF
+            if was == 0 and now != 0:
+                if fat_free_count != 0xFFFFFFFF and fat_free_count != 0:
+                    fat_free_count = fat_free_count - 1
+                _fat_fsinfo_dirty = 1
+            elif was != 0 and now == 0:
+                if fat_free_count != 0xFFFFFFFF:
+                    fat_free_count = fat_free_count + 1
+                _fat_fsinfo_dirty = 1
         # Keep the reserved top nibble, replace the 28-bit cluster val.
         merged: uint32 = (old & 0xF0000000) | (value & 0x0FFFFFFF)
         _write_u32_le(p, merged)
@@ -932,9 +1010,14 @@ def _fat_total_clusters() -> uint64:
 
 
 def _fat_alloc_cluster() -> uint64:
-    # First-fit search for a free FAT entry (value 0). Marks it as a
-    # fresh end-of-chain and returns the cluster number, or 0 on a
-    # full volume / I/O error. Cluster numbering starts at 2.
+    # Search for a free FAT entry (value 0), from where the last one was
+    # found (fat_next_free: FSInfo's hint when the volume was mounted; until
+    # 2026-12-12 every search began at cluster 2 and read the FAT's sector
+    # anew for each entry, so a card with a gigabyte used read its FAT up
+    # to that point for every cluster taken) to the end, then from cluster
+    # 2 up to there.  Marks it as a fresh end-of-chain and returns the
+    # cluster number, or 0 on a full volume / I/O error.  Cluster numbering
+    # starts at 2.
     total: uint64 = _fat_total_clusters()
     # The FAT itself can only describe sectors_per_fat * 128 entries;
     # clamp the scan to the smaller of the two bounds.
@@ -942,14 +1025,30 @@ def _fat_alloc_cluster() -> uint64:
     limit: uint64 = total + 2
     if limit > fat_entries:
         limit = fat_entries
-    c: uint64 = 2
-    while c < limit:
-        v: uint32 = _fat_lookup_cluster(c)
+    if limit <= 2:
+        printk0("fat: no free cluster\n")
+        return 0
+    c: uint64 = fat_next_free
+    if c < 2 or c >= limit:
+        c = 2
+    left: uint64 = limit - 2
+    have: uint64 = 0xFFFFFFFF                   # the FAT sector in fat_fat_buf
+    while left > 0:
+        sec: uint64 = (c * 4) / SECTOR_SIZE
+        if sec != have:
+            if blk_read_sectors(fat_blockdev_slot, fat_fat_start_lba + sec, 1, &fat_fat_buf[0]) != 0:
+                return 0
+            have = sec
+        v: uint32 = _read_u32_le(cast[Ptr[uint8]](cast[uint64](&fat_fat_buf[0]) + (c * 4) % SECTOR_SIZE)) & 0x0FFFFFFF
         if v == 0:
             if _fat_set_cluster(c, FAT_EOC_WRITE) != 0:
                 return 0
+            fat_next_free = c + 1
             return c
         c = c + 1
+        if c >= limit:
+            c = 2
+        left = left - 1
     printk0("fat: no free cluster\n")
     return 0
 
@@ -1318,6 +1417,12 @@ def _fat_resolve_parent_dir(path: Ptr[char],
 
 
 def fat_create(path: Ptr[char]) -> int32:
+    r: int32 = _fat_create_op(path)
+    _fat_fsinfo_flush()
+    return r
+
+
+def _fat_create_op(path: Ptr[char]) -> int32:
     # Create an empty regular file at `path` (caller stripped /mnt/).
     # Allocates a first data cluster, zero-fills it, and writes a
     # directory entry (with long-name slots when the name needs them).
@@ -1379,6 +1484,12 @@ def fat_create(path: Ptr[char]) -> int32:
 
 
 def fat_mkdir(path: Ptr[char]) -> int32:
+    r: int32 = _fat_mkdir_op(path)
+    _fat_fsinfo_flush()
+    return r
+
+
+def _fat_mkdir_op(path: Ptr[char]) -> int32:
     # Hamnix Micro (2026-12-11): make the directory `path` (the parent must
     # be there).  One cluster, zeroed, with the "." and ".." entries FAT32
     # asks for (".." of a directory in the root names cluster 0), then the
@@ -1498,6 +1609,13 @@ def _fat_chain_nth(first_cluster: uint64, n: uint64) -> uint64:
 
 def fat_write(path: Ptr[char], src: Ptr[uint8], pos: uint64,
               count: uint64) -> int64:
+    r: int64 = _fat_write_op(path, src, pos, count)
+    _fat_fsinfo_flush()
+    return r
+
+
+def _fat_write_op(path: Ptr[char], src: Ptr[uint8], pos: uint64,
+              count: uint64) -> int64:
     # Write `count` bytes from `src` into the file at `path` starting
     # at byte offset `pos`. Grows the cluster chain as needed and
     # updates the directory entry's size. Returns bytes written, or
@@ -1598,23 +1716,9 @@ def fat_write(path: Ptr[char], src: Ptr[uint8], pos: uint64,
     return cast[int64](written)
 
 
-def fat_delete(path: Ptr[char]) -> int32:
-    # Delete the file at `path`: free its cluster chain and mark the
-    # directory entry deleted (0xE5 in byte 0). Returns 0 on success,
-    # -1 on a missing file / I/O error.
-    if fat_blockdev_slot < 0:
-        return -1
-    leaf: Array[256, uint8]
-    parent_cluster: uint64 = _fat_resolve_parent_dir(path, &leaf[0])
-    if parent_cluster == 0:
-        return -1
-    d_lba:  uint64 = 0
-    d_off:  uint64 = 0
-    first:  uint64 = 0
-    size:   uint64 = 0
-    d_dir:  uint32 = 0
-    if _fat_find_leaf(parent_cluster, &leaf[0], &d_lba, &d_off, &first, &size, &d_dir) == 0:
-        return -1
+def _fat_drop_entry(d_lba: uint64, d_off: uint64, first: uint64) -> int32:
+    # The entry _fat_find_leaf found last goes: its cluster chain is freed,
+    # its long-name slots and its 8.3 entry are marked deleted (0xE5).
     if first >= 2:
         _fat_free_chain(first)
     # The long-name slots go with the entry (left behind they would be
@@ -1634,6 +1738,101 @@ def fat_delete(path: Ptr[char]) -> int32:
     fat_sector_buf[d_off] = 0xE5
     return blk_write_sectors(fat_blockdev_slot, d_lba, 1,
                              &fat_sector_buf[0])
+
+
+def fat_delete(path: Ptr[char]) -> int32:
+    r: int32 = _fat_delete_op(path)
+    _fat_fsinfo_flush()
+    return r
+
+
+def _fat_delete_op(path: Ptr[char]) -> int32:
+    # Delete the file at `path`: free its cluster chain and mark the
+    # directory entry deleted (0xE5 in byte 0). Returns 0 on success,
+    # -1 on a missing file / I/O error.  A directory is not a file: -1
+    # (fat_rmdir removes one).
+    if fat_blockdev_slot < 0:
+        return -1
+    leaf: Array[256, uint8]
+    parent_cluster: uint64 = _fat_resolve_parent_dir(path, &leaf[0])
+    if parent_cluster == 0:
+        return -1
+    d_lba:  uint64 = 0
+    d_off:  uint64 = 0
+    first:  uint64 = 0
+    size:   uint64 = 0
+    d_dir:  uint32 = 0
+    if _fat_find_leaf(parent_cluster, &leaf[0], &d_lba, &d_off, &first, &size, &d_dir) == 0:
+        return -1
+    if d_dir != 0:
+        return -1
+    return _fat_drop_entry(d_lba, d_off, first)
+
+
+def _fat_dir_is_empty(dir_cluster: uint64) -> int32:
+    # 1 when the directory holds nothing but "." and "..": deleted entries,
+    # long-name slots that belong to no entry and the end mark do not count.
+    # 0 when it holds a file or a directory; -1 on an I/O error.
+    cluster: uint64 = dir_cluster
+    hops: uint64 = _fat_chain_cap()
+    while _is_end_of_chain(cast[uint32](cluster)) == 0 and cluster >= 2:
+        sec: uint64 = 0
+        while sec < fat_sectors_per_clu:
+            if blk_read_sectors(fat_blockdev_slot, _cluster_to_lba(cluster) + sec, 1, &fat_sector_buf[0]) != 0:
+                return -1
+            ei: uint64 = 0
+            while ei < _dir_entries_per_sector():
+                e: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](&fat_sector_buf[0]) + ei * 32)
+                if e[0] == 0:
+                    return 1
+                if e[0] != 0xE5 and e[11] != FAT_ATTR_LFN:
+                    if e[0] != 46 or (e[1] != 32 and (e[1] != 46 or e[2] != 32)):
+                        return 0
+                ei = ei + 1
+            sec = sec + 1
+        nxt: uint32 = _fat_next_checked(cluster, &hops)
+        if _is_end_of_chain(nxt) != 0:
+            return 1
+        cluster = cast[uint64](nxt)
+    return 1
+
+
+def fat_rmdir(path: Ptr[char]) -> int32:
+    r: int32 = _fat_rmdir_op(path)
+    _fat_fsinfo_flush()
+    return r
+
+
+def _fat_rmdir_op(path: Ptr[char]) -> int32:
+    # Hamnix Micro (2026-12-12): remove the directory `path`, which must be
+    # empty: its clusters are freed, its entry in the parent (and the
+    # entry's long-name slots) marked deleted.  The volume's root cannot be
+    # removed.  0; -1 not there or an I/O error; -2 not a directory; -3 not
+    # empty.
+    if fat_blockdev_slot < 0:
+        return -1
+    leaf: Array[256, uint8]
+    parent_cluster: uint64 = _fat_resolve_parent_dir(path, &leaf[0])
+    if parent_cluster == 0 or leaf[0] == 0:
+        return -1
+    d_lba:  uint64 = 0
+    d_off:  uint64 = 0
+    first:  uint64 = 0
+    size:   uint64 = 0
+    d_dir:  uint32 = 0
+    if _fat_find_leaf(parent_cluster, &leaf[0], &d_lba, &d_off, &first, &size, &d_dir) == 0:
+        return -1
+    if d_dir == 0:
+        return -2
+    if _fd_name83[0] == 46:
+        return -1                               # "." or "..": not a name to remove
+    if first >= 2:
+        empty: int32 = _fat_dir_is_empty(first)
+        if empty < 0:
+            return -1
+        if empty == 0:
+            return -3
+    return _fat_drop_entry(d_lba, d_off, first)
 
 
 # --- VFAT long-filename (LFN) support -----------------------------

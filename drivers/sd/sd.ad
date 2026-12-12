@@ -183,11 +183,53 @@ def sd_init(base: uint64, root_hz: uint32) -> int32:
     if e != 0:
         return _sd_fail(0, e)
     sd_ready = 1
+    sd_suspect = 1                      # (the first sd_alive asks the card)
     return 0
 
 
 def sd_capacity() -> uint64:
     return sd_sectors
+
+
+# Is the card sd_init identified still in the socket?  The Teensy 4.1's
+# socket has no card-detect switch, so the card is asked: SEND_STATUS to its
+# address.  A card that was pulled does not answer, and one put in since
+# does not either (it has no address yet and is not selected), so a changed
+# card is never taken for the one before.  now_ms is the caller's clock: the
+# card is asked again only 250 ms after it last answered (nobody changes a
+# card faster), or at once after a read or write failed.  When it does not
+# answer the card is given up (sd_ready 0: reads and writes fail without a
+# command) until sd_init finds one.
+sd_alive_at: uint64 = 0
+sd_suspect: uint32 = 0
+SD_ALIVE_MS: uint64 = 250
+
+
+def sd_alive(now_ms: uint64) -> uint32:
+    if sd_ready == 0:
+        return 0
+    if sd_suspect == 0 and now_ms - sd_alive_at < SD_ALIVE_MS:
+        return 1
+    ok: uint32 = 0
+    tries: uint32 = 0
+    while tries < 2 and ok == 0:
+        # twice: a command may fail on a card that is there (a CRC error)
+        if _sd_cmd_r1(13, sd_rca << 16, USDHC_RSP_R1, 0) == 0:
+            if ((sd_last_status >> 9) & 0xF) == 4:      # the transfer state
+                ok = 1
+            else:
+                # the card is there, in the middle of a transfer that
+                # failed: stop it and let it come back to the transfer state
+                _sd_cmd_r1(12, 0, USDHC_RSP_R1B, 0)
+                if _sd_wait_ready() == 0:
+                    ok = 1
+        tries = tries + 1
+    if ok == 0:
+        sd_ready = 0
+        return 0
+    sd_suspect = 0
+    sd_alive_at = now_ms
+    return 1
 
 
 def _sd_addr(lba: uint64) -> uint32:
@@ -215,6 +257,13 @@ def _sd_wait_ready() -> int32:
 def sd_read(lba: uint64, count: uint64, buf: uint64) -> int32:
     if sd_ready == 0 or count == 0 or lba + count > sd_sectors:
         return -1
+    r: int32 = _sd_read(lba, count, buf)
+    if r != 0:
+        sd_suspect = 1
+    return r
+
+
+def _sd_read(lba: uint64, count: uint64, buf: uint64) -> int32:
     done: uint64 = 0
     while done < count:
         n: uint64 = count - done
@@ -242,6 +291,13 @@ def sd_read(lba: uint64, count: uint64, buf: uint64) -> int32:
 def sd_write(lba: uint64, count: uint64, buf: uint64) -> int32:
     if sd_ready == 0 or count == 0 or lba + count > sd_sectors:
         return -1
+    r: int32 = _sd_write(lba, count, buf)
+    if r != 0:
+        sd_suspect = 1
+    return r
+
+
+def _sd_write(lba: uint64, count: uint64, buf: uint64) -> int32:
     done: uint64 = 0
     while done < count:
         n: uint64 = count - done

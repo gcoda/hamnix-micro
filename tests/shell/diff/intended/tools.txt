@@ -610,7 +610,7 @@ m2
 @ 198 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. Since 2026-12-04 /tmp/d1 also holds the file long (cp into a directory). /bin has plumb since the plumber (2026-12-08).
 === ls /tmp/d1 /bin | grep -v flash | wc
 hamsh$ ls /tmp/d1 /bin | grep -v flash | wc
-60 59 322
+61 60 328
 --- status 0
 @ 199 | ls now lists a path as POSIX's ls does (2026-12-04): a missing path is "ls: PATH: no such file or directory" (0.8: "ls: listdir failed: PATH")
 === ls /nonexistent
@@ -725,6 +725,7 @@ p9test
 cpu
 trace
 plumb
+rmdir
 netd
 ping
 nc
@@ -757,30 +758,40 @@ seq
 vi
 p9srv_demo
 --- status 0
-@ 215 | /tmp/d2 is now a real directory with files in it (cp -r, 2026-12-04), so rm (no -r) does not remove it; 0.8's d2 was a file
+@ 215 | /tmp/d2 is a real directory with files in it (cp -r, 2026-12-04), so rm (no -r) does not remove it, and since 2026-12-12 it says why and what does; 0.8's d2 was a file
 === rm /tmp/d2
 hamsh$ rm /tmp/d2
-rm: cannot remove /tmp/d2
+rm: cannot remove /tmp/d2: directory not empty (rm -r removes it and what is in it)
 --- status 1
-@ 218 | /tmp/d2 is a directory holding files since cp -r copies trees (2026-12-04), so rm did not remove it; /tmp/moved1 is in /tmp/d1 (mv into a directory)
+@ 217 | rm has -r since 2026-12-12: the directory and what cp -r put in it are removed; 0.8 took -r for a name
+=== rm -r /tmp/d2
+hamsh$ rm -r /tmp/d2
+--- status 0
+@ 218 | /tmp/d2 is gone since rm -r removes a tree (2026-12-12); /tmp/moved1 is in /tmp/d1 (mv into a directory)
 === ls /tmp
 hamsh$ ls /tmp
 long
 tee1
 t1
 d1
-d2
 copy3
 touched2
 m1
 m2
 --- status 0
-@ 222 | /tmp/d2 is a directory holding files since cp -r copies trees (2026-12-04), so rm did not remove it; /tmp/moved1 is in /tmp/d1 (mv into a directory)
+@ 219 | rm -r removes /tmp/d1 with what is in it, and the two files; /tmp/p1 is not there, which rm says (2026-12-12; 0.8 took -r for a name)
+=== rm -r /tmp/d1 /tmp/p1 /tmp/m1 /tmp/m2
+hamsh$ rm -r /tmp/d1 /tmp/p1 /tmp/m1 /tmp/m2
+rm: cannot remove /tmp/p1
+--- status 1
+@ 220 | rm -f says nothing about a name that is not there, status 0 (2026-12-12; 0.8 took -f for a name)
+=== rm -f /nonexistent
+hamsh$ rm -f /nonexistent
+--- status 0
+@ 222 | /tmp/d1 and /tmp/d2 are gone since rm -r removes a tree (2026-12-12)
 === ls /tmp
 hamsh$ ls /tmp
 long
-d1
-d2
 --- status 0
 @ 224 | `+%s` is an argument since 2026-12-11 (a `%` in a command's argument is plain text); 0.8 answered with a parse error. date has no clock on this board and says so
 === date +%s | wc
@@ -864,13 +875,11 @@ srv: /dev/nonexistent: cannot open the device
 hamsh$ exportfs
 usage: exportfs DIR | exportfs -s NAME [DIR] | exportfs -n [DIR] | exportfs -r [-P] [DIR] | exportfs [-t SECONDS] DEVICE [DIR]
 --- status 2
-@ 331 | /tmp/d2 is a directory holding files since cp -r copies trees (2026-12-04); /tmp/moved1 is in /tmp/d1 (mv into a directory)
+@ 331 | /tmp/d1 and /tmp/d2 were removed by rm -r (2026-12-12); /tmp/moved1 was in /tmp/d1 (mv into a directory)
 === ls /tmp
 hamsh$ ls /tmp
 redir.out
 held.txt
 mine.txt
-d1
-d2
 notelf
 --- status 0

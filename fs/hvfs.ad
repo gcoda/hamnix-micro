@@ -52,17 +52,20 @@
 # Descriptors and /fd names are per thread, which means per process (a
 # process is one thread); a new thread gets copies of its creator's.
 
-from board.board import board_storage_init
+from board.board import board_storage_init, board_storage_ok, board_storage_probe, board_storage_socket
+from kernel.block.blk import blk_io_errors
+from kernel.printk.printk import printk0
+from kernel.print import kquiet
 from board.config import VFS_NR_OPEN, VFS_DIRBUF
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
-from kernel.sched.core import Thread, thr, threads, current_thread, thread_by_tid, sched_current, set_current_errstr, thread_dying, sched_exit_hook, sched_exit_hook_set, sched_spawn_hook, sched_spawn_hook_set, sched_thr_exit_hook, sched_thr_exit_hook_set, T_UNUSED, THREAD_MAX, TF_PROC, PF_VFORK
+from kernel.sched.core import Thread, thr, threads, current_thread, thread_by_tid, sched_current, set_current_errstr, thread_dying, sched_exit_hook, sched_exit_hook_set, sched_spawn_hook, sched_spawn_hook_set, sched_thr_exit_hook, sched_thr_exit_hook_set, sched_now, T_UNUSED, THREAD_MAX, TF_PROC, PF_VFORK
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock, memcpy, memset, spinlock_lock, spinlock_unlock
 from kernel.rt import rt_memcpy, rt_memset
 from kernel.prof import prof_ctl, PROF_OUT
 from mm.slab import kmalloc, kfree
 from drivers.tty.console import console_read, console_write, console_owner_gone
 from fs.vfs_mount import vfs_mount, vfs_umount, vfs_fs_kind, vfs_fs_rel, FS_KIND_TMPFS, FS_KIND_DEVFS, FS_KIND_CPIO, FS_KIND_PROCFS, FS_KIND_FAT
-from fs.fat import fat_init, fat_lookup, fat_read, fat_listdir, fat_create, fat_write, fat_delete, fat_mkdir
+from fs.fat import fat_init, fat_lookup, fat_read, fat_listdir, fat_create, fat_write, fat_delete, fat_mkdir, fat_rmdir
 from kernel.block.blk import blk_init, blk_read_sectors, blk_write_sectors, blk_capacity_sectors
 from fs.ns import ns_init, ns_ref, ns_unref, ns_split, ns_add, ns_add_union, ns_remove, ns_set_label, ns_remove_label, ns_walk, ns_create_target, ns_children, ns_render, ns_line_in, MORDER, NS_BIND
 from fs.p9c import p9c_init, p9c_connect, p9c_auth, p9c_same, p9c_discard, p9c_get, p9c_put, p9c_name, p9c_find_name, p9c_walk, p9c_open, p9c_create, p9c_read, p9c_write, p9c_clunk, p9c_forget, p9c_remove, p9c_stat, P9C_PIPES, P9C_DEVICE
@@ -88,6 +91,7 @@ EEXIST: int32 = -17
 ENOTDIR: int32 = -20
 EISDIR: int32 = -21
 EINVAL: int32 = -22
+EIO: int32 = -5
 EMFILE: int32 = -24
 ENOSPC: int32 = -28
 EFBIG: int32 = -27
@@ -196,6 +200,14 @@ ofiles: Array[VFS_NR_OPEN, OpenFile]
 fs_lock: Mutex
 vfs_ready: uint32 = 0
 fat_mounted: uint32 = 0
+fat_media: uint32 = 0                   # a card is in the socket, as far as is known
+fat_gen: int32 = 1                      # which volume: moves when one is lost or found; an open file on /sd keeps its own (slot)
+fat_probe_at: uint64 = 0                # when the socket was last found empty (if fat_probed)
+fat_probed: uint32 = 0
+FAT_PROBE_MS: uint64 = 1000             # an empty socket is looked at again no sooner
+fat_err_seen: uint32 = 0
+fat_home_wanted: uint32 = 0             # the boot asked for /home on the card (vfs_card_home)
+fat_home_bound: uint32 = 0              # ... and /home is bound to #f/home
 
 
 def _pc(p: Ptr[uint8]) -> Ptr[char]:
@@ -472,9 +484,82 @@ def _fat_is_dir(rel: Ptr[uint8]) -> uint32:
     return 0
 
 
+# ---- a card that is pulled out, put in or changed while the system runs -----
+# (2026-12-12; until then the card was looked at once, at boot.)  The board
+# is asked before every use of the volume (fs_lock held): is the card that
+# was identified still there (board_storage_ok: the Teensy's socket has no
+# card-detect switch, so its driver asks the card for its status, at most
+# every 250 ms or at once after a read or write failed), and, while there
+# is none, is there one now (board_storage_probe: at most once a second).
+#  - the card is gone: /sd answers "no card in the socket"; the files that
+#    were open on it are dead (fat_gen moved on: a read or write of one
+#    fails with "the card was removed", and what it would have written goes
+#    nowhere: the driver keeps no sector in memory between calls, so
+#    nothing of the old card is ever written to the next one)
+#  - a card is found: its volume is mounted at /sd for this very access.
+#    If /home is bound to the card's home (vfs_card_home, at boot) the new
+#    card gets a home directory if it has none.  If the system came up
+#    without a card, /home stays what it is, memory, until the next boot:
+#    the namespace is not changed under running programs, and what they
+#    saved in /home is not hidden.
+def _fat_check():
+    if fat_slot < 0 or fat_exported != 0:
+        return
+    now: uint64 = sched_now()
+    if fat_media != 0:
+        if board_storage_ok(now) != 0:
+            return
+        fat_media = 0
+        fat_probed = 0
+        if fat_mounted != 0:
+            fat_mounted = 0
+            fat_gen = fat_gen + 1
+            printk0("sd: the card was removed\n")
+    if fat_probed != 0 and now - fat_probe_at < FAT_PROBE_MS:
+        return
+    if board_storage_probe() < 0:
+        fat_probe_at = now
+        fat_probed = 1
+        return
+    fat_media = 1
+    kquiet(1)                               # (the driver's lines: /dev/kmesg only)
+    att: uint32 = _fat_attach()
+    kquiet(0)
+    if att == 0:
+        printk0("sd: a card was put in, but it holds no FAT32 volume this system can use (/dev/kmesg says why)\n")
+        return
+    fat_gen = fat_gen + 1
+    if fat_home_bound != 0:
+        if _fat_is_dir("home") == 0:
+            fat_mkdir(_pc("home"))
+        printk0("sd: a card was put in: /sd, and /home on it\n")
+    elif fat_home_wanted != 0:
+        printk0("sd: a card was put in: /sd (/home stays in memory until the next boot)\n")
+    else:
+        printk0("sd: a card was put in: /sd\n")
+
+
+def _fat_none() -> int32:
+    if fat_exported != 0:
+        return _err(ENOENT, "the card is exported (/dev/sd/data is open): its files are not used here")
+    if fat_media == 0:
+        return _err(ENOENT, "no card in the socket")
+    return _err(ENOENT, "no FAT volume on the card")
+
+
+# An open file on the card: 1 while the card it was opened on is still the
+# one in the socket.  fs_lock held.
+def _fat_file_live(f: Ptr[OpenFile]) -> uint32:
+    _fat_check()
+    if fat_mounted == 0 or f[0].slot != fat_gen:
+        return 0
+    return 1
+
+
 def _fat_open(rel: Ptr[uint8], mode: uint32, wants_write: uint32) -> int32:
+    _fat_check()
     if fat_mounted == 0:
-        return _err(ENOENT, "no FAT volume")
+        return _fat_none()
     if _fat_is_dir(rel) != 0:
         return _err(EISDIR, "is a directory")
     cluster: uint64 = 0
@@ -483,7 +568,7 @@ def _fat_open(rel: Ptr[uint8], mode: uint32, wants_write: uint32) -> int32:
     if wants_write == 0:
         if found == 0:
             return _err(ENOENT, "file does not exist")
-        fd: int32 = _install(OF_FAT, 0, OREAD, 0, 0)
+        fd: int32 = _install(OF_FAT, fat_gen, OREAD, 0, 0)
         if fd >= 0:
             f: Ptr[OpenFile] = _fd_file(fd)
             f[0].aux0 = cluster
@@ -502,7 +587,7 @@ def _fat_open(rel: Ptr[uint8], mode: uint32, wants_write: uint32) -> int32:
     if pcopy == 0:
         return _err(ENOMEM, "out of memory")
     rt_memcpy(pcopy, cast[uint64](rel), cast[uint64](ln) + 1)
-    fdw: int32 = _install(OF_FATW, 0, mode & (3 | OAPPEND), pcopy, 0)
+    fdw: int32 = _install(OF_FATW, fat_gen, mode & (3 | OAPPEND), pcopy, 0)
     if fdw < 0:
         kfree(pcopy)
         return fdw
@@ -537,20 +622,32 @@ def vfs_fat_mount() -> uint32:
     fat_slot = slot
     devtree_set_oc(devtree_add("sd/data", cast[uint64](&_sd_rd), cast[uint64](&_sd_wr), 0), cast[uint64](&_sd_oc))
     devtree_add("sd/ctl", cast[uint64](&_sd_ctl_rd), 0, 0)
+    fat_err_seen = blk_io_errors
+    if board_storage_socket() != 0:
+        _fat_name()                     # /sd is a name from the boot on, with or without a card
+    fat_media = board_storage_ok(sched_now())
+    if fat_media == 0:
+        fat_probe_at = sched_now()
+        fat_probed = 1
+        return 0
     return _fat_attach()
+
+
+def _fat_name():
+    if fat_named == 0:
+        vfs_mount("/#f", FS_KIND_FAT, 4, 0)
+        ns_add(0, "/sd", "#f", 0, NS_BIND)
+        fat_named = 1
 
 
 def _fat_attach() -> uint32:
     if fat_init(fat_slot) != 0:
         return 0
-    if fat_named == 0:
-        # fat_init registers Hamnix's mount point, /mnt; Hamnix Micro wants /sd
-        hm: int32 = vfs_mount("/mnt", FS_KIND_FAT, 5, 0)
-        if hm >= 0:
-            vfs_umount(hm)
-        vfs_mount("/#f", FS_KIND_FAT, 4, 0)
-        ns_add(0, "/sd", "#f", 0, NS_BIND)
-        fat_named = 1
+    # fat_init registers Hamnix's mount point, /mnt, each time; Hamnix Micro wants /sd
+    hm: int32 = vfs_mount("/mnt", FS_KIND_FAT, 5, 0)
+    if hm >= 0:
+        vfs_umount(hm)
+    _fat_name()
     fat_mounted = 1
     return 1
 
@@ -567,6 +664,7 @@ def _fat_attach() -> uint32:
 # exported to a PC (/dev/sd/data open) /home answers "no FAT volume", as
 # /sd does.
 def vfs_card_home() -> int32:
+    fat_home_wanted = 1
     if fat_mounted == 0:
         return 0
     mutex_lock(&fs_lock)
@@ -579,6 +677,7 @@ def vfs_card_home() -> int32:
         return -1
     if ns_add(0, "/home", "#f/home", 0, NS_BIND) < 0:
         return -1
+    fat_home_bound = 1
     return 1
 
 
@@ -597,17 +696,26 @@ fat_exported: uint32 = 0
 
 def _sd_oc(arg: uint64, open: uint32) -> int64:
     if open == 0:
+        # the volume is read afresh, as a card just put in (the PC may have
+        # changed or formatted it; the card may have been changed meanwhile)
         fat_exported = 0
-        _fat_attach()
+        fat_media = 0
+        fat_probed = 0
+        _fat_check()
         return 0
     if fat_exported != 0:
         return dt_fail(-16, "sd: the card is exported already")
+    _fat_check()
+    if fat_media == 0:
+        return dt_fail(-2, "sd: no card in the socket")
     i: uint32 = 0
     while i < VFS_NR_OPEN:
-        if ofiles[i].refs != 0 and (ofiles[i].kind == OF_FAT or ofiles[i].kind == OF_FATW):
+        if ofiles[i].refs != 0 and (ofiles[i].kind == OF_FAT or ofiles[i].kind == OF_FATW) and ofiles[i].slot == fat_gen:
             return dt_fail(-16, "sd: files on /sd are open; close them before exporting the card")
         i = i + 1
-    fat_mounted = 0
+    if fat_mounted != 0:
+        fat_mounted = 0
+        fat_gen = fat_gen + 1
     fat_exported = 1
     return 0
 
@@ -655,6 +763,8 @@ def _sd_ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
         dt_s(&o, "exported (the file system is not used here)\n")
     elif fat_mounted != 0:
         dt_s(&o, "mounted at /sd\n")
+    elif fat_media == 0:
+        dt_s(&o, "no card\n")
     else:
         dt_s(&o, "no FAT volume\n")
     return devtree_text(&t[0], o.n, buf, n, pos)
@@ -903,6 +1013,7 @@ def _key_kind(key: Ptr[uint8]) -> uint32:
         cl: uint64 = 0
         sz: uint64 = 0
         mutex_lock(&fs_lock)
+        _fat_check()
         if fat_mounted != 0:
             if _fat_is_dir(rel) != 0:
                 r = 2
@@ -1080,9 +1191,11 @@ def _list_key(key: Ptr[uint8], buf: Ptr[uint8], cap: uint64, off: uint64) -> uin
         mutex_unlock(&fs_lock)
         if n > 0:
             end = off + cast[uint64](n)
-    elif kind == FS_KIND_FAT and fat_mounted != 0:
+    elif kind == FS_KIND_FAT:
         mutex_lock(&fs_lock)
-        n = fat_listdir(_pc(rel), at, cap - off)
+        _fat_check()
+        if fat_mounted != 0:
+            n = fat_listdir(_pc(rel), at, cap - off)
         mutex_unlock(&fs_lock)
         if n > 0:
             end = off + cast[uint64](n)
@@ -1752,6 +1865,9 @@ def _fdn_read(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64
         if of[0].kind == OF_FAT:
             # a file on the card
             mutex_lock(&fs_lock)
+            if _fat_file_live(of) == 0:
+                mutex_unlock(&fs_lock)
+                return cast[int64](_err(EIO, "the card was removed"))
             cfr: int64 = fat_read(of[0].aux0, of[0].aux1, of[0].pos, n, buf)
             if cfr > 0:
                 of[0].pos = of[0].pos + cast[uint64](cfr)
@@ -1841,6 +1957,9 @@ def _fdn_write(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int6
         if of[0].kind == OF_FATW:
             # a file on the card (dirbuf is its path there)
             mutex_lock(&fs_lock)
+            if _fat_file_live(of) == 0:
+                mutex_unlock(&fs_lock)
+                return cast[int64](_err(EIO, "the card was removed"))
             _fat_append_pos(of)
             cfw: int64 = fat_write(_pc(cast[Ptr[uint8]](of[0].dirbuf)), buf, of[0].pos, n)
             if cfw > 0:
@@ -2180,7 +2299,7 @@ def vfs_openchan(path: Ptr[uint8], mode: int32) -> int32:
         # ended with status 1 and no file; the shell's built-ins, which open
         # the file themselves, could).  Other kinds, and writing to /proc,
         # stay refused: the shell says so before it starts the program.
-        isfat: uint32 = cast[uint32](kind == FS_KIND_FAT and fat_mounted != 0)
+        isfat: uint32 = cast[uint32](kind == FS_KIND_FAT)
         if isfat == 0 and (mode != 0 or kind != FS_KIND_PROC):
             return _err(EINVAL, "cannot redirect to this kind of file")
         gmode: uint32 = OREAD
@@ -2307,6 +2426,9 @@ def vfs_read(fd: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
     if f[0].kind == OF_ROM:
         got = _rom_read(f[0].slot, buf, f[0].pos, n)
     elif f[0].kind == OF_FAT:
+        if _fat_file_live(f) == 0:
+            mutex_unlock(&fs_lock)
+            return cast[int64](_err(EIO, "the card was removed"))
         fr: int64 = fat_read(f[0].aux0, f[0].aux1, f[0].pos, n, buf)
         if fr > 0:
             got = cast[uint64](fr)
@@ -2415,6 +2537,9 @@ def vfs_write_nb(fd: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int
             return cast[int64](_err(EINVAL, "write: not understood (ctl: kill, stop, start; a note: any text; realtime: seconds since 1970)"))
         return cast[int64](n)
     if f[0].kind == OF_FATW:
+        if _fat_file_live(f) == 0:
+            mutex_unlock(&fs_lock)
+            return cast[int64](_err(EIO, "the card was removed"))
         _fat_append_pos(f)
         fw: int64 = fat_write(_pc(cast[Ptr[uint8]](f[0].dirbuf)), buf, f[0].pos, n)
         if fw > 0:
@@ -2545,9 +2670,13 @@ def vfs_mkdir(path: Ptr[uint8]) -> int32:
         return _p9_mkdir(&canon[0])
     if _kind(&canon[0]) == FS_KIND_FLASH:
         return nv_mkdir(cast[Ptr[uint8]](vfs_fs_rel(_pc(&canon[0]))))
-    if _kind(&canon[0]) == FS_KIND_FAT and fat_mounted != 0:
+    if _kind(&canon[0]) == FS_KIND_FAT:
         # the card (2026-12-11): a directory, with a long name if it needs one
         mutex_lock(&fs_lock)
+        _fat_check()
+        if fat_mounted == 0:
+            mutex_unlock(&fs_lock)
+            return _fat_none()
         mk: int32 = fat_mkdir(_pc(vfs_fs_rel(_pc(&canon[0]))))
         mutex_unlock(&fs_lock)
         if mk == -2:
@@ -2579,11 +2708,21 @@ def vfs_unlink(path: Ptr[uint8]) -> int32:
     rc: int32 = _resolve(path, &canon[0], &nsname[0], RES_CHANGE)
     if rc < 0:
         return rc
-    if _kind(&canon[0]) == FS_KIND_FAT and fat_mounted != 0:
+    if _kind(&canon[0]) == FS_KIND_FAT:
         frel: Ptr[uint8] = cast[Ptr[uint8]](vfs_fs_rel(_pc(&canon[0])))
         mutex_lock(&fs_lock)
-        if _fat_is_dir(frel) != 0:
-            rc = _err(EISDIR, "FAT: removing a directory is not supported")
+        _fat_check()
+        if fat_mounted == 0:
+            rc = _fat_none()
+        elif frel[0] == 0:
+            rc = _err(EBUSY, "cannot remove the card's root directory")
+        elif _fat_is_dir(frel) != 0:
+            # a directory on the card (2026-12-12): an empty one goes
+            rd: int32 = fat_rmdir(_pc(frel))
+            if rd == -3:
+                rc = _err(ENOTEMPTY, "directory not empty")
+            elif rd != 0:
+                rc = _err(ENOENT, "FAT: cannot remove the directory")
         elif fat_delete(_pc(frel)) != 0:
             rc = _err(ENOENT, "file does not exist")
         mutex_unlock(&fs_lock)
@@ -2799,8 +2938,9 @@ def _stat_key(canon: Ptr[uint8], name: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64
         fsz: uint64 = 0
         fr: int64 = 0
         mutex_lock(&fs_lock)
+        _fat_check()
         if fat_mounted == 0:
-            fr = cast[int64](_err(ENOENT, "no FAT volume"))
+            fr = cast[int64](_fat_none())
         elif _fat_is_dir(srel) != 0:
             fr = _stat_encode(buf, nbuf, name, QTDIR, 0x4000, DMDIR | 0x1FF, 0, 0)
         elif fat_lookup(_pc(srel), &fcl, &fsz) != 0:

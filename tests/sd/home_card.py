@@ -106,10 +106,9 @@ def main():
     fsck = shutil.which("fsck.fat") or "/usr/sbin/fsck.fat"
     if os.path.exists(fsck):
         c, o = mt(fsck, "-n", card1)
-        bad = [l for l in o.split("\n") if l.strip() and not l.startswith("fsck.fat") and "Free cluster summary wrong" not in l
-               and "Auto-correcting" not in l and "Leaving filesystem unchanged" not in l and "clusters" not in l
+        bad = [l for l in o.split("\n") if l.strip() and not l.startswith("fsck.fat") and "clusters" not in l
                and "Filesystem is FAT32 according to" not in l and "This may lead to problems" not in l]      # (the test card is smaller than FAT32's minimum: said of the build's card too)
-        check(not bad, "fsck.fat -n on the saved card: nothing but the free-cluster summary (%r)" % bad)
+        check(not bad, "fsck.fat -n on the saved card: not a word, the free-cluster summary is right too (since 2026-12-12) (%r)" % bad)
     else:
         print("[home] info: no fsck.fat on this PC: the saved card's structure was not checked beyond mtools", flush=True)
 

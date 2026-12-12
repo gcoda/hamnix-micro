@@ -81,7 +81,7 @@ exist depends on the board, below.)
 | `/net/ether0/data` | one Ethernet frame per read (waits) | one frame per write: the `net`/`ecm` function's link ([`usb.md`](usb.md), "net and ecm") |
 | `/net/ether0/addr`, `ctl` | this end's MAC address; the link, the host's MAC, counters | |
 | `/dev/sd/data` | the card's sectors (whole sectors at multiples of 512), only while open: opening it takes `/sd` away from the device (refused while a file on `/sd` is open) until it is closed | the same; for `usbdisk /dev/sd/data` |
-| `/dev/sd/ctl` | `sectors N`, `state exported|mounted at /sd|no FAT volume` | |
+| `/dev/sd/ctl` | `sectors N`, `state exported|mounted at /sd|no card|no FAT volume` (`no card`: the socket is empty; the card is looked for again when a name on `/sd` is used) | |
 
 A control file takes one command per write. A command it does not
 understand fails with `-EINVAL`; the drivers of the robot files say what

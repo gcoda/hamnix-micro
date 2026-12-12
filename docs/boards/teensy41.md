@@ -87,8 +87,10 @@ In this order. Each step tells you how far the boot got:
    10 ms), so step 5 still tells you whether the rest boots: slowly, as
    the boot report's ~1,500 characters then take up to 15 s.
 3. The file system: either `fat: mounted ...` (a card), or
-   `sd: no usable card (error N at CMDm); no /sd`. Without a card the latter
-   is expected and harmless.
+   `sd: no usable card (error N at CMDm); /sd is empty until one is put in`.
+   Without a card the latter is expected and harmless: the card is looked
+   for again when a name on `/sd` is used (`namespaces.md`, "The card comes
+   and goes"; on the board this is untested).
 4. **The boot report**, for example (values are what the ROM leaves; these
    are the first real measurements of the board; since 2026-12-04 it is in
    `/dev/kmesg` only, and the measured lines need `T41_BOOT_MEASURE = 1`):

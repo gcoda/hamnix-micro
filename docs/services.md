@@ -109,10 +109,15 @@ hamsh$ init default 5            # this board boots to 5 from now on (below)
 * **Directories on the card.** `mkdir` works on `/sd` since 2026-12-11
   (`fs/fat.ad`, `fat_mkdir`; it was "read-only file system"): the new
   directory's name may be long, as a file's (`My Projects`; 8.3 only
-  until the home directory moved to the card the same day). Removing a directory from the card is still not
-  supported. The driver does not keep FAT32's free-cluster hint up to date
-  (it never did, for files either): `fsck.fat` reports "Free cluster
-  summary wrong" and nothing else on a card it has written.
+  until the home directory moved to the card the same day). A directory is
+  removed with `rmdir` or `rm -r` since 2026-12-12 (`fat_rmdir`), and since
+  that day the driver keeps FAT32's count of free clusters (the FSInfo
+  sector, written once at the end of every operation that took or freed a
+  cluster) and looks for a free cluster from where it found the last one:
+  `fsck.fat` has nothing to say about a card the device has written. The
+  count is believed as it is found on the card; one that was wrong before
+  (every card an older build wrote) stays wrong by as much until a PC's
+  `fsck.fat -a` sets it right once.
 * **Entering a level** (not 0 or 6): `/etc/rc.d/rc.N` is run in the boot
   shell if it exists (it must not call `init`: that is ignored while a
   level is being entered); every definition in `/etc/services.d` is read

@@ -89,18 +89,29 @@ def _blk_ok(slot: int32, lba: uint64, count: uint64) -> uint32:
     return 1
 
 
+# Reads and writes that failed, on any device: the file system above asks
+# the board whether the card is still there when this has moved.
+blk_io_errors: uint32 = 0
+
+
 def blk_read_sectors(slot: int32, lba: uint64, count: uint64, buf: Ptr[uint8]) -> int32:
     if _blk_ok(slot, lba, count) == 0:
         return -1
     blkdevs[slot].rd_sectors = blkdevs[slot].rd_sectors + count
-    return blkdevs[slot].read(lba, count, cast[uint64](buf))
+    r: int32 = blkdevs[slot].read(lba, count, cast[uint64](buf))
+    if r != 0:
+        blk_io_errors = blk_io_errors + 1
+    return r
 
 
 def blk_write_sectors(slot: int32, lba: uint64, count: uint64, buf: Ptr[uint8]) -> int32:
     if _blk_ok(slot, lba, count) == 0:
         return -1
     blkdevs[slot].wr_sectors = blkdevs[slot].wr_sectors + count
-    return blkdevs[slot].write(lba, count, cast[uint64](buf))
+    r: int32 = blkdevs[slot].write(lba, count, cast[uint64](buf))
+    if r != 0:
+        blk_io_errors = blk_io_errors + 1
+    return r
 
 
 def blk_capacity_sectors(slot: int32) -> uint64:
@@ -109,14 +120,76 @@ def blk_capacity_sectors(slot: int32) -> uint64:
     return blkdevs[slot].capacity
 
 
+# Another medium in the device's socket: its size (0: none).
+def blk_set_capacity(slot: int32, capacity_sectors: uint64):
+    if slot >= 0 and slot < cast[int32](BLKDEV_MAX) and blkdevs[slot].used != 0:
+        blkdevs[slot].capacity = capacity_sectors
+
+
 # ---- the RAM disk ------------------------------------------------------------
+# A card that is pulled out and put in, for the emulator (2026-12-12; the
+# Teensy's card is found again on the next access: fs/hvfs.ad _fat_check).
+# The RAM disk is the socket; the test harness is the hand.  It writes the
+# eight bytes "NOCARD\0\0" at the RAM disk's start for an empty socket (at
+# boot with QEMU's loader, later through QEMU's debugger port), and a card
+# image there to put a card in.  As with a real card, nothing is read or
+# written while the socket is empty, and after the card was changed nothing
+# until the card is identified again (blk_ram_probe; an SD card answers no
+# command of the session before it): the model knows a card by the sum of
+# its first sector, which the file system never writes.
+ram_card_id: uint32 = 0
+ram_socket: uint32 = 0              # 1: this boot began with an empty socket
+
+
+def _ram_absent() -> uint32:
+    p: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](&__ramdisk_start))
+    if p[0] == 78 and p[1] == 79 and p[2] == 67 and p[3] == 65 and p[4] == 82 and p[5] == 68 and p[6] == 0 and p[7] == 0:
+        return 1
+    return 0
+
+
+def _ram_id() -> uint32:
+    p: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](&__ramdisk_start))
+    v: uint32 = 0x9E3779B9
+    i: uint32 = 0
+    while i < 512:
+        v = (v ^ cast[uint32](p[i])) * 16777619
+        i = i + 1
+    return v
+
+
+# Is the card that was identified last still in the socket?
+def blk_ram_ok() -> uint32:
+    if _ram_absent() != 0 or _ram_id() != ram_card_id:
+        return 0
+    return 1
+
+
+# Identify what is in the socket.  0, or -1: nothing.
+def blk_ram_probe() -> int32:
+    if _ram_absent() != 0:
+        return -1
+    ram_card_id = _ram_id()
+    return 0
+
+
+def blk_ram_socket() -> uint32:
+    return ram_socket
+
+
 def _ram_read(lba: uint64, count: uint64, buf: uint64) -> int32:
+    if blk_ram_ok() == 0:
+        return -1
     rt_memcpy(buf, cast[uint64](&__ramdisk_start) + lba * SECTOR_SIZE, count * SECTOR_SIZE)
     return 0
 
 
 def _ram_write(lba: uint64, count: uint64, buf: uint64) -> int32:
+    if blk_ram_ok() == 0:
+        return -1
     rt_memcpy(cast[uint64](&__ramdisk_start) + lba * SECTOR_SIZE, buf, count * SECTOR_SIZE)
+    if lba == 0:
+        ram_card_id = _ram_id()         # (the card exported to a PC and formatted there)
     return 0
 
 
@@ -126,4 +199,6 @@ def blk_init() -> int32:
     while i < BLKDEV_MAX:
         blkdevs[i].used = 0
         i = i + 1
+    ram_socket = _ram_absent()
+    blk_ram_probe()
     return register_blockdev("ram0", cast[uint64](&__ramdisk_size) / SECTOR_SIZE, _ram_read, _ram_write)

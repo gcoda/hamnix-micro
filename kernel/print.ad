@@ -96,6 +96,10 @@ def kquiet(on: uint32):
     kquiet_on = on
 
 
+def kquiet_is() -> uint32:
+    return kquiet_on
+
+
 def kputc(c: uint32):
     kmesg_put(c)
     if kquiet_on != 0:

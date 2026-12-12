@@ -76,13 +76,45 @@ card in the socket is a file in `home/` on the card: there after a
 restart, and readable on a PC. It is a plain bind, not a union: the ROM
 ships nothing in `/home`, so there is nothing of the RAM file system's to
 keep visible. Names on the card may be long and directories can be made
-there (`mkdir ~/My Projects`; `fs/fat.ad`). A card put in after the boot
-is not looked at; while the card is exported to a PC as a USB drive
+there (`mkdir ~/My Projects`; `fs/fat.ad`). What happens when the card
+is pulled or put in later is the next section; while the card is exported to a PC as a USB drive
 ([`usb.md`](usb.md)) `/home` answers "no FAT volume" as `/sd` does, and
 is the card's again when the PC lets go. `/etc` stays memory on such a
 board (the default runlevel is read from `/sd/etc/runlevel`:
 [`services.md`](services.md)). To have a memory `/home` for a session
 although a card is in: `bind '#t/home' /home`.
+
+### The card comes and goes
+
+A card may be pulled out, put in or changed while the system runs
+(2026-12-12; `fs/hvfs.ad`, `_fat_check`). The Teensy 4.1's socket has no
+card-detect switch, so the kernel asks: before every use of a name on the
+card it asks the card for its status (one short command, at most every
+250 ms, and at once after a read or write failed), and while the socket is
+empty it looks for a card at the next use of such a name, at most once a
+second. A card that was changed is never taken for the one before: a card
+just put in has no address yet and does not answer what the old one would.
+
+| What happened | `/sd` | `/home`, when it was bound to the card at boot | Files that were open on the card |
+|--|--|--|--|
+| the card is pulled | "no card in the socket"; `/dev/sd/ctl`: `state no card`; the console: `sd: the card was removed` | the same answer: the bind stays, there is nothing behind it | dead: a read or write fails with an I/O error, "the card was removed" |
+| a card is put in (the same or another) | mounted at the next use of a name on it; the console: `sd: a card was put in: /sd, and /home on it` | the new card's `home`, made if it has none | stay dead, so nothing meant for the old card reaches the new one |
+| something that is no FAT32 volume is put in | "no FAT volume on the card"; said once on the console | the same | – |
+
+`/sd` is in the boot namespace from the start where the board has a
+socket, with or without a card. **A system that came up without a card
+keeps `/home` in memory until the next boot**, also when a card is put in:
+the console says `sd: a card was put in: /sd (/home stays in memory until
+the next boot)`. The namespace is not changed under running programs, and
+what they saved in `/home` is not hidden behind a bind; copy it to
+`/sd/home` if it should last (or `bind '#f/home' /home` by hand). The
+driver holds no sector in memory between two calls, so there is nothing of
+an old card to write to a new one; but a write that the pull cut in half
+is cut in half on the card (FAT has no journal), so pull a card when
+nothing writes to it. Tested in the emulator only: the QEMU boards' RAM
+disk models the socket (`tests/sd/swap_card.py`), and the SD driver's
+status question and re-identification run against QEMU's SD card model
+with its medium ejected and changed (`tests/imxrt/usdhc_qemu.sh`).
 
 ### bind
 
