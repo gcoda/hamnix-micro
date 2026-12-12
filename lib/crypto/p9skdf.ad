@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- "hamnix-9ps v1" (docs/9p.md, "Encryption between
+# machines"): the exchange hash and the two keys from the exchange's values.
+# No system call in here: lib/p9s.ad (the exchange on a call) uses it, and
+# the known-answer tests (lib/crypto/kat.ad) run it on the PC too.
+#
+#   H     SHA-256(string("hamnix-9ps v1") || string(service) || string(Ks)
+#                 || string(Qc) || string(Qs) || mpint(K))        SSH's encodings
+#   keys  caller -> called: K1 = SHA-256(mpint(K) || H || "C" || H),
+#                           then K1 || SHA-256(mpint(K) || H || K1): 64 bytes
+#         called -> caller: the same with "D"
+#   (RFC 4253 7.2 with the session identifier H: there is one exchange.)
+
+from lib.crypto.sha2 import Sha256, sha256_init, sha256_update, sha256_final
+
+p9s_H: Array[32, uint8]             # the exchange hash of this connection
+p9s_hexH: Array[65, uint8]          # ... in hex, with a NUL (what the 9P authentication signs: v2)
+p9s_kcs: Array[64, uint8]           # the key caller -> called ("C")
+p9s_ksc: Array[64, uint8]           # the key called -> caller ("D")
+
+
+def p9s_cpy(d: Ptr[uint8], s: Ptr[uint8], n: uint32):
+    i: uint32 = 0
+    while i < n:
+        d[i] = s[i]
+        i = i + 1
+
+
+def p9s_hex(d: Ptr[uint8], s: Ptr[uint8], n: uint32):
+    hx: Ptr[uint8] = "0123456789abcdef"
+    i: uint32 = 0
+    while i < n:
+        d[2 * i] = hx[(cast[uint32](s[i]) >> 4) & 15]
+        d[2 * i + 1] = hx[cast[uint32](s[i]) & 15]
+        i = i + 1
+
+
+def p9s_be32(p: Ptr[uint8], v: uint32):
+    p[0] = cast[uint8](v >> 24)
+    p[1] = cast[uint8](v >> 16)
+    p[2] = cast[uint8](v >> 8)
+    p[3] = cast[uint8](v)
+
+
+def p9s_hstr(h: Ptr[Sha256], p: Ptr[uint8], n: uint32):
+    l: Array[4, uint8]
+    p9s_be32(&l[0], n)
+    sha256_update(h, &l[0], 4)
+    sha256_update(h, p, cast[uint64](n))
+
+
+# SSH's mpint of the X25519 result k (32 bytes) into m; its length (at most 37).
+def p9s_mpint(m: Ptr[uint8], k: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while i < 31 and k[i] == 0:
+        i = i + 1
+    o: uint32 = 4
+    if (k[i] & 0x80) != 0:
+        m[4] = 0
+        o = 5
+    p9s_cpy(&m[o], &k[i], 32 - i)
+    n: uint32 = o + 32 - i
+    p9s_be32(m, n - 4)
+    return n
+
+
+# H and the two keys from the exchange's values.  -1 if K is all zero.
+def p9s_derive(service: uint32, ks: Ptr[uint8], qc: Ptr[uint8], qs: Ptr[uint8], k: Ptr[uint8]) -> int32:
+    z: uint32 = 0
+    i: uint32 = 0
+    while i < 32:
+        z = z | cast[uint32](k[i])
+        i = i + 1
+    if z == 0:
+        return -1
+    m: Array[40, uint8]
+    mn: uint32 = p9s_mpint(&m[0], k)
+    sv: Array[1, uint8]
+    sv[0] = cast[uint8](service)
+    h: Sha256
+    sha256_init(&h)
+    p9s_hstr(&h, "hamnix-9ps v1", 13)
+    p9s_hstr(&h, &sv[0], 1)
+    p9s_hstr(&h, ks, 32)
+    p9s_hstr(&h, qc, 32)
+    p9s_hstr(&h, qs, 32)
+    sha256_update(&h, &m[0], cast[uint64](mn))
+    sha256_final(&h, &p9s_H[0])
+    p9s_hex(&p9s_hexH[0], &p9s_H[0], 32)
+    p9s_hexH[64] = 0
+    d: uint32 = 0
+    while d < 2:
+        key: Ptr[uint8] = &p9s_kcs[0]
+        x: Array[1, uint8]
+        x[0] = 67                           # "C"
+        if d == 1:
+            key = &p9s_ksc[0]
+            x[0] = 68                       # "D"
+        sha256_init(&h)
+        sha256_update(&h, &m[0], cast[uint64](mn))
+        sha256_update(&h, &p9s_H[0], 32)
+        sha256_update(&h, &x[0], 1)
+        sha256_update(&h, &p9s_H[0], 32)
+        sha256_final(&h, key)
+        sha256_init(&h)
+        sha256_update(&h, &m[0], cast[uint64](mn))
+        sha256_update(&h, &p9s_H[0], 32)
+        sha256_update(&h, key, 32)
+        sha256_final(&h, &key[32])
+        d = d + 1
+    return 0

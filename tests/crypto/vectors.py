@@ -71,7 +71,56 @@ sha256_1000=hashlib.sha256(long1000).hexdigest(); sha512_1000=hashlib.sha512(lon
 # x25519 iterated once from 9
 k=u=(9).to_bytes(32,'little')
 r=x25519(k,u); assert r.hex()=="422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079"
+# "hamnix-9ps v1" (docs/9p.md, "Encryption between machines"; lib/crypto/p9skdf.ad,
+# tools/hm9psec.py): the exchange hash and the two keys from the exchange's
+# values, computed here from the document's formulas with hashlib alone,
+# and compared with the PC tool's functions.  Three exchanges: K with its
+# top bit set (the mpint gets a zero byte in front), K with its top bit
+# clear, K that starts with a zero byte (the mpint is shorter).  And a
+# record: SSH's chacha20-poly1305 packet without padding.
+import os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
+import hm9psec
+def sstr(b): return struct.pack(">I", len(b)) + b
+def mpint(k):
+    k = k.lstrip(b"\0")
+    if k[0] & 0x80: k = b"\0" + k
+    return sstr(k)
+p9s = []
+want = {"top": lambda k: k[0] & 0x80, "clear": lambda k: 0 < k[0] < 0x80, "zero": lambda k: k[0] == 0}
+n = 0
+for kind in ("top", "clear", "zero"):
+    while True:
+        n += 1
+        cs = hashlib.sha256(b"p9s caller %d" % n).digest()
+        ss = hashlib.sha256(b"p9s called %d" % n).digest()
+        qc = raw(X25519PrivateKey.from_private_bytes(cs).public_key())
+        qs = raw(X25519PrivateKey.from_private_bytes(ss).public_key())
+        kk = x25519(cs, qs)
+        assert kk == x25519(ss, qc)
+        if want[kind](kk):
+            break
+    ks = raw(Ed25519PrivateKey.from_private_bytes(hashlib.sha256(b"p9s host %d" % n).digest()).public_key())
+    svc = b"9" if kind != "clear" else b"c"
+    hh = hashlib.sha256(sstr(b"hamnix-9ps v1") + sstr(svc) + sstr(ks) + sstr(qc) + sstr(qs) + mpint(kk)).digest()
+    keys = []
+    for letter in (b"C", b"D"):
+        k1 = hashlib.sha256(mpint(kk) + hh + letter + hh).digest()
+        keys.append(k1 + hashlib.sha256(mpint(kk) + hh + k1).digest())
+    assert hm9psec.exchange_hash(svc, ks, qc, qs, kk) == hh
+    assert hm9psec.derive(kk, hh, b"C") == keys[0] and hm9psec.derive(kk, hh, b"D") == keys[1]
+    p9s.append(dict(kind=kind, service=svc[0], ks=ks.hex(), qc=qc.hex(), qs=qs.hex(), k=kk.hex(), h=hh.hex(), kcs=keys[0].hex(), ksc=keys[1].hex()))
+# a record of 300 bytes, number 5, under the first exchange's caller key
+rk = bytes.fromhex(p9s[0]["kcs"]); rseq = 5
+rdata = bytes((i * 29 + 3) & 255 for i in range(300))
+rpkt = struct.pack(">I", len(rdata)) + rdata
+renc = cc(rk[32:], 0, rseq, rpkt[:4]) + cc(rk[:32], 1, rseq, rpkt[4:])
+rec = renc + Poly1305.generate_tag(cc(rk[:32], 0, rseq, bytes(32)), renc)
+assert hm9psec.seal(rk, rseq, rdata) == rec and hm9psec.open_record(rk, rseq, rec) == rdata
+assert hm9psec.record_length(rk, rseq, rec[:4]) == 300
+# ... and the PC tool's cipher against the OpenSSH packet above (a packet is a record with padding in it)
+assert hm9psec.seal(K, seq, payload) == sshpkt and hm9psec.open_record(K, seq, sshpkt) == payload
 import json
-json.dump(dict(sha=sha,s5=s5,sha256_1000=sha256_1000,sha512_1000=sha512_1000,ed=ed,blk=blk.hex(),polyall=polyall,
+json.dump(dict(p9s=p9s, rec=dict(k=rk.hex(), seq=rseq, data=rdata.hex(), rec=rec.hex()),sha=sha,s5=s5,sha256_1000=sha256_1000,sha512_1000=sha512_1000,ed=ed,blk=blk.hex(),polyall=polyall,
   K=K.hex(),seq=seq,payload=payload.hex(),sshpkt=sshpkt.hex()),open(__import__("sys").argv[1],"w"))
 print("vectors ok")

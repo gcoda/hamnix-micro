@@ -44,7 +44,7 @@ w("""# SPDX-License-Identifier: AGPL-3.0-or-later
 from lib.crypto.sha2 import Sha256, Sha512, sha256_init, sha256_update, sha256_final, sha512_init, sha512_update, sha512_final, sha256, sha512
 from lib.crypto.c25519 import x25519, x25519_base, ed25519_pubkey, ed25519_sign, ed25519_verify
 from lib.crypto.chacha import chacha20_block, poly1305, ccp_seal, ccp_open, ccp_length
-
+""" + ("" if MINI else "from lib.crypto.p9skdf import p9s_derive, p9s_H, p9s_hexH, p9s_kcs, p9s_ksc\n") + """
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 
 _fails: int32 = 0
@@ -166,5 +166,45 @@ w("    _check(cast[uint32](ccp_open(%s, %d, &pkt[0], %d) == 0 and _eq(&pkt[4], p
 w("    ccp_seal(%s, %d, &pkt[0], %d)" % (s(d["K"]), d["seq"], len(pl) // 2))
 w("    pkt[9] = pkt[9] ^ 1")
 w("    _check(cast[uint32](ccp_open(%s, %d, &pkt[0], %d) == -1), \"chacha20-poly1305@openssh.com: a changed packet is refused\")" % (s(d["K"]), d["seq"], len(pl) // 2))
+if not MINI:
+    # "hamnix-9ps v1": the exchange hash and the keys (lib/crypto/p9skdf.ad), a record (netd's: ccp_seal without padding)
+    for v in d["p9s"]:
+        what = {"top": "K's top bit set", "clear": "service c", "zero": "K starts with a zero byte"}[v["kind"]]
+        w("    _check(cast[uint32](p9s_derive(%d, %s, %s, %s, %s) == 0) & _eq(&p9s_H[0], %s, 32), \"hamnix-9ps v1: the exchange hash (%s)\")"
+          % (v["service"], s(v["ks"]), s(v["qc"]), s(v["qs"]), s(v["k"]), s(v["h"]), what))
+        w("    _check(_eq(&p9s_kcs[0], %s, 64) & _eq(&p9s_ksc[0], %s, 64), \"hamnix-9ps v1: the two keys (%s)\")" % (s(v["kcs"]), s(v["ksc"]), what))
+        w("    _check(_eq(&p9s_hexH[0], \"%s\", 64), \"hamnix-9ps v1: the hash in hex, as the authentication signs it (%s)\")" % (v["h"], what))
+    w("    zk: Array[32, uint8]")
+    w("    k = 0")
+    w("    while k < 32:")
+    w("        zk[k] = 0")
+    w("        k = k + 1")
+    v = d["p9s"][0]
+    w("    _check(cast[uint32](p9s_derive(57, %s, %s, %s, &zk[0]) == -1), \"hamnix-9ps v1: an exchange that gives zero is refused\")" % (s(v["ks"]), s(v["qc"]), s(v["qs"])))
+    r = d["rec"]
+    n = len(r["data"]) // 2
+    w("    rec: Array[%d, uint8]" % (n + 20))
+    w("    rd: Ptr[uint8] = %s" % s(r["data"]))
+    w("    rec[0] = 0")
+    w("    rec[1] = 0")
+    w("    rec[2] = %d" % (n >> 8))
+    w("    rec[3] = %d" % (n & 255))
+    w("    k = 0")
+    w("    while k < %d:" % n)
+    w("        rec[4 + k] = rd[k]")
+    w("        k = k + 1")
+    w("    ccp_seal(%s, %d, &rec[0], %d)" % (s(r["k"]), r["seq"], n))
+    w("    _check(_eq(&rec[0], %s, %d), \"hamnix-9ps v1: a record of %d bytes, number %d, sealed\")" % (s(r["rec"]), n + 20, n, r["seq"]))
+    w("    _check(cast[uint32](ccp_length(%s, %d, &rec[0]) == %d and ccp_open(%s, %d, &rec[0], %d) == 0 and _eq(&rec[4], rd, %d) != 0), \"hamnix-9ps v1: the record's length, and the record opened\")"
+      % (s(r["k"]), r["seq"], n, s(r["k"]), r["seq"], n, n))
+    for what, idx in (("its length", 2), ("its data", 150), ("its tag", n + 4 + 9)):
+        w("    ccp_seal(%s, %d, &rec[0], %d)" % (s(r["k"]), r["seq"], n))
+        w("    rec[%d] = rec[%d] ^ 4" % (idx, idx))
+        w("    _check(cast[uint32](ccp_open(%s, %d, &rec[0], %d) == -1), \"hamnix-9ps v1: a record with a changed bit in %s is refused\")" % (s(r["k"]), r["seq"], n, what))
+        w("    rec[%d] = rec[%d] ^ 4" % (idx, idx))
+        w("    ccp_open(%s, %d, &rec[0], %d)" % (s(r["k"]), r["seq"], n))
+    w("    ccp_seal(%s, %d, &rec[0], %d)" % (s(r["k"]), r["seq"], n))
+    w("    _check(cast[uint32](ccp_open(%s, %d, &rec[0], %d) == -1), \"hamnix-9ps v1: a record under another number (sent twice, out of order) is refused\")" % (s(r["k"]), r["seq"] + 1, n))
+    w("    _check(cast[uint32](ccp_open(%s, %d, &rec[0], %d) == -1), \"hamnix-9ps v1: a record under the other direction's key is refused\")" % (s(d["p9s"][0]["ksc"]), r["seq"], n))
 w("    return _fails")
 open(sys.argv[2], "w").write("\n".join(L) + "\n")
