@@ -14,6 +14,7 @@ from kernel.proc import PROC_ARG_MAX
 from drivers.tty.console import console_init, uart0_rx_handler
 from fs.hvfs import vfs_init, vfs_fat_mount
 from drivers.devfiles import devfiles_init
+from drivers.timefiles import time_files_init
 from kernel.power import power_init
 from kernel.boottime import boot_mark
 
@@ -40,3 +41,4 @@ def kernel_init():
     vfs_fat_mount()
     boot_mark("kernel: the card looked at (/sd)")
     devfiles_init()
+    time_files_init()                   # /dev/time, /dev/timezone

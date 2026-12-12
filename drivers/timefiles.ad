@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the clock and the time zone as files (2026-12-12;
+# docs/handbook.md, "Time").
+#
+#   /dev/time      read: "SECONDS NANOSECONDS TICKS HZ\n", as Plan 9's
+#                  /dev/time: seconds and nanoseconds since 1970 (UTC), the
+#                  kernel's own clock and its rate (milliseconds since
+#                  start, 1000).  The first two are 0 while the clock is
+#                  not set.
+#                  write: "SECONDS" or "SECONDS.FRACTION" sets the clock,
+#                  and the board's clock chip if it has one, so the time is
+#                  there after a restart (drivers/rtc/cmos.ad).
+#   /dev/timezone  read: the zone, a POSIX TZ string and a line feed
+#                  ("UTC0" until one is given).
+#                  write: a TZ string sets the zone now, for the card's
+#                  file times and for every program that asks (date, ls),
+#                  and is written to /etc/timezone, where the kernel takes
+#                  it from at the next boot.  One that is no TZ string is
+#                  refused and nothing changes.
+#
+# /proc/realtime stays (Hamnix's: an ISO date in UTC and the seconds).
+# time_boot() is called once, by init, when /etc is what it will be: the
+# zone is the first line of /etc/timezone, or of /sd/etc/timezone on a
+# board whose /etc is memory and whose card has one.
+
+from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_u, dt_c, dt_s
+from fs.hvfs import vfs_open, vfs_read, vfs_write, vfs_close, vfs_mkdir, OREAD, OWRITE, OTRUNC, OCREATE
+from kernel.sched.core import sched_now
+from drivers.rtc.cmos import rtc_is_set, rtc_read_unix_time, rtc_read_unix_ns, rtc_set_unix_ms, rtc_zone_set, rtc_zone_str
+
+
+def _time_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    text: Array[96, uint8]
+    o: DtOut
+    o.p = &text[0]
+    o.n = 0
+    o.cap = 96
+    if rtc_is_set != 0:
+        ns: uint64 = cast[uint64](rtc_read_unix_ns())
+        dt_u(&o, ns / 1000000000)
+        dt_c(&o, 32)
+        dt_u(&o, ns)
+    else:
+        dt_s(&o, "0 0")
+    dt_c(&o, 32)
+    dt_u(&o, sched_now())
+    dt_s(&o, " 1000\n")
+    return devtree_text(&text[0], o.n, buf, n, pos)
+
+
+def _time_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    i: uint64 = 0
+    while i < n and (buf[i] == 32 or buf[i] == 9):
+        i = i + 1
+    v: uint64 = 0
+    d: uint32 = 0
+    while i < n and buf[i] >= 48 and buf[i] <= 57 and d < 12:
+        v = v * 10 + cast[uint64](buf[i] - 48)
+        i = i + 1
+        d = d + 1
+    ms: uint64 = 0
+    if i < n and buf[i] == 46:
+        i = i + 1
+        scale: uint64 = 100
+        while i < n and buf[i] >= 48 and buf[i] <= 57:
+            ms = ms + cast[uint64](buf[i] - 48) * scale
+            scale = scale / 10
+            i = i + 1
+    while i < n and (buf[i] == 32 or buf[i] == 9 or buf[i] == 10 or buf[i] == 13):
+        i = i + 1
+    if d == 0 or i < n:
+        return dt_fail(-22, "time: write the seconds since 1970 (UTC), as 1797100800 or 1797100800.250")
+    rtc_set_unix_ms(cast[int64](v * 1000 + ms))
+    return cast[int64](n)
+
+
+def _zone_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    text: Array[72, uint8]
+    o: DtOut
+    o.p = &text[0]
+    o.n = 0
+    o.cap = 72
+    dt_s(&o, rtc_zone_str())
+    dt_c(&o, 10)
+    return devtree_text(&text[0], o.n, buf, n, pos)
+
+
+def _zone_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    t: Array[72, uint8]
+    i: uint64 = 0
+    while i < n and (buf[i] == 32 or buf[i] == 9):
+        i = i + 1
+    k: uint64 = 0
+    while i < n and k < 70 and buf[i] != 10 and buf[i] != 13 and buf[i] != 32:
+        t[k] = buf[i]
+        k = k + 1
+        i = i + 1
+    t[k] = 0
+    if rtc_zone_set(&t[0]) != 0:
+        return dt_fail(-22, "timezone: not a POSIX TZ string (as UTC0, CST6CDT,M3.2.0,M11.1.0 or CET-1CEST,M3.5.0,M10.5.0/3)")
+    # kept for the next boot, as far as /etc keeps anything on this board
+    t[k] = 10
+    fd: int32 = vfs_open("/etc/timezone", OWRITE | OTRUNC | OCREATE)
+    if fd >= 0:
+        vfs_write(fd, &t[0], k + 1)
+        vfs_close(fd)
+    return cast[int64](n)
+
+
+def _zone_from(path: Ptr[uint8]) -> uint32:
+    fd: int32 = vfs_open(path, OREAD)
+    if fd < 0:
+        return 0
+    t: Array[72, uint8]
+    got: int64 = vfs_read(fd, &t[0], 71, 0)
+    vfs_close(fd)
+    if got <= 0:
+        return 0
+    t[got] = 0
+    if rtc_zone_set(&t[0]) != 0:
+        return 0
+    return 1
+
+
+def time_files_init():
+    devtree_add("time", cast[uint64](&_time_rd), cast[uint64](&_time_wr), 0)
+    devtree_add("timezone", cast[uint64](&_zone_rd), cast[uint64](&_zone_wr), 0)
+
+
+# The zone for this boot.  1 when a file gave it.
+def time_boot() -> uint32:
+    if _zone_from("/etc/timezone") != 0:
+        return 1
+    return _zone_from("/sd/etc/timezone")

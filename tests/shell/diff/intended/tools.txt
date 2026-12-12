@@ -593,24 +593,24 @@ touched2
 m1
 m2
 --- status 0
-@ 197 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
+@ 197 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made ls -l of a directory prints a long line for each name since 2026-12-12 (mode, owner, size, and the date when the file has one; 0.8 printed the names alone).
 === ls -l /tmp
 hamsh$ ls -l /tmp
-long
-tee1
-t1
-touched
-d1
-d2
-copy3
-touched2
-m1
-m2
+-rw-r--r-- hmicro 282	long
+-rw-r--r-- hmicro 282	tee1
+-rw-r--r-- hmicro 2	t1
+-rw-r--r-- hmicro 0	touched
+drwxr-xr-x hmicro 0	d1
+drwxr-xr-x hmicro 0	d2
+-rw-r--r-- hmicro 282	copy3
+-rw-r--r-- hmicro 0	touched2
+drwxr-xr-x hmicro 0	m1
+drwxr-xr-x hmicro 0	m2
 --- status 0
-@ 198 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. Since 2026-12-04 /tmp/d1 also holds the file long (cp into a directory). /bin has plumb since the plumber (2026-12-08).
+@ 198 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. Since 2026-12-04 /tmp/d1 also holds the file long (cp into a directory). /bin has plumb since the plumber (2026-12-08). sntp since 2026-12-12 (the clock from a time server).
 === ls /tmp/d1 /bin | grep -v flash | wc
 hamsh$ ls /tmp/d1 /bin | grep -v flash | wc
-61 60 328
+62 61 333
 --- status 0
 @ 199 | ls now lists a path as POSIX's ls does (2026-12-04): a missing path is "ls: PATH: no such file or directory" (0.8: "ls: listdir failed: PATH")
 === ls /nonexistent
@@ -641,13 +641,13 @@ touched2
 m1
 m2
 --- status 0
-@ 204 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
+@ 204 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made ls -l of a directory prints a long line for each name since 2026-12-12 (mode, owner, size, and the date when the file has one; 0.8 printed the names alone).
 === ls -la /tmp/d1
 hamsh$ ls -la /tmp/d1
-long
-inner
-sub
-renamed
+-rw-r--r-- hmicro 282	long
+-rw-r--r-- hmicro 282	inner
+drwxr-xr-x hmicro 0	sub
+-rw-r--r-- hmicro 282	renamed
 --- status 0
 @ 205 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
 === ls -z /tmp
@@ -700,7 +700,7 @@ fd
 hamsh$ ls /proc | wc
 17 17 102
 --- status 0
-@ 209 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. /bin has plumb since the plumber (2026-12-08).
+@ 209 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. /bin has plumb since the plumber (2026-12-08). sntp since 2026-12-12 (the clock from a time server).
 === ls /bin | grep -v flash
 hamsh$ ls /bin | grep -v flash
 hello
@@ -730,6 +730,7 @@ netd
 ping
 nc
 ssh
+sntp
 echo
 cat
 ls
@@ -757,6 +758,15 @@ cut
 seq
 vi
 p9srv_demo
+--- status 0
+@ 210 | ls -l of a directory prints a long line for each name since 2026-12-12 (mode, owner, size, and the date when the file has one; 0.8 printed the names alone)
+=== ls -l /bin | grep -v flash | head -5
+hamsh$ ls -l /bin | grep -v flash | head -5
+-r-xr-xr-x hmicro 1400	hello
+-r-xr-xr-x hmicro 4476	help
+-r-xr-xr-x hmicro 23028	ptest
+-r-xr-xr-x hmicro 1576	crel
+-r-xr-xr-x hmicro 1072	halt
 --- status 0
 @ 215 | /tmp/d2 is a real directory with files in it (cp -r, 2026-12-04), so rm (no -r) does not remove it, and since 2026-12-12 it says why and what does; 0.8's d2 was a file
 === rm /tmp/d2

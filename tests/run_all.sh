@@ -154,6 +154,14 @@ if B=$B/crypto-host ADDER=$ADDER bash tests/crypto/host.sh > $B/crypto-host.log 
 else
     bad "crypto: known-answer tests on the PC ($B/crypto-host.log)"; grep -v '^kat: ok' $B/crypto-host.log | tail -5
 fi
+# Time zones and the calendar (lib/tz.ad, which the kernel and date and ls
+# compile) on this PC, against the C library's answers for the same POSIX
+# TZ strings (tests/time/tz_host.sh)
+if B=$B/tz-host ADDER=$ADDER bash tests/time/tz_host.sh > $B/tz-host.log 2>&1; then
+    ok "time zones: $(sed -n 's/^\[tz\] ok: //p' $B/tz-host.log)"
+else
+    bad "time zones: lib/tz.ad against the C library on the PC ($B/tz-host.log)"; tail -5 $B/tz-host.log
+fi
 
 echo "[test] === 2b. third-party C code is unmodified, and C and Adder only meet through extern \"C\""
 nthird=0
@@ -1289,7 +1297,7 @@ expect "devices: ls /dev/sht4x" $S '^temperature$'
 expect "devices: text written to /dev/screen/text is on the screen (read back from /dev/screen/text)" $S '^Shown-On-Panel$'
 expect "devices: /dev/screen/data is the frame buffer, 48000 bytes" $S '^[0-9]+ [0-9]+ 48000$'
 expect "devices: text written to /dev/keys is typed on the emulated key matrix and runs as a command" $S '^Typed-Via-Dev-Keys$'
-expect "devices: ls /dev: console, null, zero, ticks, consctl, kmesg, eia1, flash, flashctl, wctl and twelve driver directories and files (plumb and wctl since 2026-12-08, mux since milestone 8, gpioev since the robot files, sd since the card's export for USB, net since the LAN9118, kmesg since 2026-12-04)" $S '^22 22 [0-9]+$'
+expect "devices: ls /dev: console, null, zero, ticks, time, timezone, consctl, kmesg, eia1, flash, flashctl, wctl and twelve driver directories and files (time and timezone since 2026-12-12, plumb and wctl since 2026-12-08, mux since milestone 8, gpioev since the robot files, sd since the card's export for USB, net since the LAN9118, kmesg since 2026-12-04)" $S '^24 24 [0-9]+$'
 expect "help: /bin/help names the namespace commands" $S '^  namespace +bind \[-b\|-a\|-c\] SRC NAME +unmount NAME'
 expect "help: ... 9P and the device files" $S '^  9P +exportfs -s N DIR & +mount /srv/N NAME'
 # milestone 5: 9P
@@ -1640,6 +1648,14 @@ python3 -I tests/sd/swap_card.py $B $MACHINE > $B/swap-card.txt 2>&1; swrc=$?
 cat $B/swap-card.txt
 nsw="$(grep -c '^\[swap\] ok: ' $B/swap-card.txt)"
 [ $swrc -eq 0 ] && [ "$nsw" -ge 23 ] && ok "a card pulled, put in and changed: $nsw checks" || bad "a card pulled, put in and changed: status $swrc, $nsw checks ok (23, or 27 where the PC has fsck.fat)"
+# The clock, the time zone, dates on files, SNTP (tests/time/time_test.py):
+# /dev/time and /dev/timezone, date, ls -l, the card's times read on the PC,
+# sntp against servers of the test's own on 127.0.0.1.
+echo "[test] --- 11h. the clock, the time zone, dates on files, sntp (tests/time/time_test.py)"
+python3 -I tests/time/time_test.py $B $MACHINE > $B/time-test.txt 2>&1; tirc=$?
+cat $B/time-test.txt
+nti="$(grep -c '^\[time\] ok: ' $B/time-test.txt)"
+[ $tirc -eq 0 ] && [ "$nti" -ge 21 ] && ok "the clock, the time zone, dates on files, sntp: $nti checks" || bad "the clock, the time zone, dates on files, sntp: status $tirc, $nti checks ok (21, or 22 where the PC has fsck.fat)"
 fi
 if want 12; then
 echo "[test] === 12. the shell and the programs answer as version 0.8 did; no limit is lower; memory refused (tests/shell/diff, tests/shell/oom_inject.sh)"

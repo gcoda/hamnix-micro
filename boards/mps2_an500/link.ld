@@ -122,6 +122,11 @@ SECTIONS
      * disk; boards/<board>/devices.ad and tests/flash/ use this address. */
     __flash_model_start = ORIGIN(RAM) + 0x100000;
     ASSERT(__fault_stack_top <= __flash_model_start, "kernel data runs into the flash model")
+    /* The battery of the on-chip clock's model (tests/imxrt/models/
+     * snvs_model.ad): 64 bytes just below the flash model, which a test
+     * keeps from one emulator to the next (tests/imxrt/rtc_test.py). */
+    __rtc_model_bat = __flash_model_start - 0x40;
+    ASSERT(__fault_stack_top <= __rtc_model_bat, "kernel data runs into the clock model's battery")
 
     __user_end = ORIGIN(XRAM) + LENGTH(XRAM);
     __user_start = __user_end - __user_size;

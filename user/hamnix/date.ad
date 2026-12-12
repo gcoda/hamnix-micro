@@ -3,26 +3,35 @@
 # this is ordinary source here and is changed where needed (docs/PROVENANCE.md).
 # user/date.ad
 #
-# Hamnix `date`: opens /proc/realtime and prints the ISO-8601 UTC
-# timestamp from line 1. fs/procfs.ad::render_realtime() formats the
-# wall clock as "<YYYY-MM-DDTHH:MM:SSZ> <epoch>\n" using the RTC boot
-# epoch (drivers/rtc/cmos.ad) plus the TSC monotonic delta, so what
-# we print here is the live wall clock — not a uptime stand-in.
+# Hamnix Micro (2026-12-12): date shows and sets the clock, in the zone.
 #
-# Output (no flags, default form):
+#   date                 2026-12-12 14:30:05 CST   (the zone's time and name)
+#   date -u              ... UTC
+#   date +FORMAT         %Y %m %d %H %M %S %Z %z %s %a %b %e %j %u %w %F %T
+#                        %R %D %n %t %%; anything else is printed as it is
+#   date -s 'YYYY-MM-DD HH:MM[:SS]'   set the clock: the zone's time (-u:
+#   date -s HH:MM[:SS]                UTC); today's date when only a time
+#   date -s @SECONDS                  is given; seconds since 1970
 #
-#     YYYY-MM-DD HH:MM:SS UTC
-#
-# When the kernel reports the wall clock as "unavailable" (RTC was
-# unreadable at boot — drivers/rtc/cmos.ad couldn't seed the boot
-# epoch), we print a one-line diagnostic to stderr and exit 1 instead
-# of fabricating an epoch-0 date. The diagnostic mentions /proc/realtime
-# explicitly so the user knows where the data comes from.
+# The clock is /dev/time (Plan 9's: "SECONDS NANOSECONDS TICKS HZ"; writing
+# the seconds sets it and the board's clock chip).  The zone is $TZ if the
+# command has one, else /dev/timezone, the kernel's (the line of
+# /etc/timezone): a POSIX TZ string, lib/tz.ad.  While the clock is not set
+# date says so and its status is 1, as before (Hamnix's date read
+# /proc/realtime, which is still there).
 
 extern def sys_open(path: Ptr[char]) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_close(fd: int32) -> int32
+extern def hmicro_getenv(name: Ptr[uint8]) -> Ptr[uint8]
+
+from lib.tz import TzInfo, tz_parse, tz_offset, tz_civil, tz_from_civil, tz_local_to_utc, tz_abbr
+
+zone: TzInfo
+out: Array[256, uint8]
+on: uint64 = 0
 
 
 def _strlen(s: Ptr[uint8]) -> uint64:
@@ -36,63 +45,305 @@ def _wstr(fd: int32, s: Ptr[uint8]):
     sys_write(fd, s, _strlen(s))
 
 
-def main() -> int32:
-    fd: int32 = sys_open("/proc/realtime")
+def _c(c: uint32):
+    if on < 255:
+        out[on] = cast[uint8](c)
+        on = on + 1
+
+
+def _s(s: Ptr[uint8]):
+    i: uint64 = 0
+    while s[i] != 0:
+        _c(cast[uint32](s[i]))
+        i = i + 1
+
+
+# v in decimal, at least `width` digits (zeros, or blanks when pad is 32).
+def _num(v: int64, width: uint32, pad: uint32):
+    d: Array[24, uint8]
+    k: uint32 = 0
+    if v < 0:
+        _c(45)
+        v = 0 - v
+    if v == 0:
+        d[0] = 48
+        k = 1
+    while v > 0:
+        d[k] = cast[uint8](48 + v % 10)
+        v = v / 10
+        k = k + 1
+    while k < width:
+        d[k] = cast[uint8](pad)
+        k = k + 1
+    while k > 0:
+        k = k - 1
+        _c(cast[uint32](d[k]))
+
+
+def _three(names: Ptr[uint8], i: int32):
+    k: uint64 = cast[uint64](i) * 3
+    _c(cast[uint32](names[k]))
+    _c(cast[uint32](names[k + 1]))
+    _c(cast[uint32](names[k + 2]))
+
+
+# The clock: seconds since 1970, or 0 while it is not set, or -1.
+def read_clock() -> int64:
+    fd: int32 = sys_open("/dev/time")
     if fd < 0:
-        _wstr(2, "date: /proc/realtime unavailable\n")
-        return 1
-    # The render is two lines, ~50 bytes total. 128 is comfortable
-    # headroom for a future third line without re-tuning the buffer.
-    buf: Array[128, uint8]
-    n: int64 = sys_read(fd, &buf[0], 128)
+        return -1
+    b: Array[96, uint8]
+    n: int64 = sys_read(fd, &b[0], 95)
     sys_close(fd)
     if n <= 0:
-        _wstr(2, "date: /proc/realtime empty\n")
+        return -1
+    v: int64 = 0
+    i: uint64 = 0
+    while i < cast[uint64](n) and b[i] >= 48 and b[i] <= 57:
+        v = v * 10 + cast[int64](b[i] - 48)
+        i = i + 1
+    return v
+
+
+def load_zone(utc: int32):
+    z: Array[72, uint8]
+    z[0] = 0
+    if utc == 0:
+        e: Ptr[uint8] = hmicro_getenv("TZ")
+        if cast[uint64](e) != 0 and e[0] != 0:
+            if tz_parse(e, &zone) == 0:
+                return
+            _wstr(2, "date: $TZ is not a POSIX TZ string; using the system's zone\n")
+        fd: int32 = sys_open("/dev/timezone")
+        if fd >= 0:
+            n: int64 = sys_read(fd, &z[0], 71)
+            sys_close(fd)
+            if n > 0:
+                z[cast[uint64](n)] = 0
+                if tz_parse(&z[0], &zone) == 0:
+                    return
+    tz_parse("UTC0", &zone)
+
+
+def show(t: int64, fmt: Ptr[uint8]):
+    c: Array[8, int32]
+    off: int32 = tz_offset(&zone, t, cast[Ptr[uint32]](0))
+    tz_civil(t + cast[int64](off), &c[0])
+    on = 0
+    i: uint64 = 0
+    while fmt[i] != 0:
+        ch: uint8 = fmt[i]
+        i = i + 1
+        if ch != 37 or fmt[i] == 0:
+            _c(cast[uint32](ch))
+            continue
+        f: uint8 = fmt[i]
+        i = i + 1
+        if f == 89:                             # Y
+            _num(cast[int64](c[0]), 4, 48)
+        elif f == 109:                          # m
+            _num(cast[int64](c[1]), 2, 48)
+        elif f == 100:                          # d
+            _num(cast[int64](c[2]), 2, 48)
+        elif f == 101:                          # e
+            _num(cast[int64](c[2]), 2, 32)
+        elif f == 72:                           # H
+            _num(cast[int64](c[3]), 2, 48)
+        elif f == 77:                           # M
+            _num(cast[int64](c[4]), 2, 48)
+        elif f == 83:                           # S
+            _num(cast[int64](c[5]), 2, 48)
+        elif f == 106:                          # j
+            _num(cast[int64](c[7]) + 1, 3, 48)
+        elif f == 119:                          # w
+            _num(cast[int64](c[6]), 1, 48)
+        elif f == 117:                          # u
+            _num(cast[int64]((c[6] + 6) % 7) + 1, 1, 48)
+        elif f == 115:                          # s
+            _num(t, 1, 48)
+        elif f == 97:                           # a
+            _three("SunMonTueWedThuFriSat", c[6])
+        elif f == 98:                           # b
+            _three("JanFebMarAprMayJunJulAugSepOctNovDec", c[1] - 1)
+        elif f == 90:                           # Z
+            _s(tz_abbr(&zone, t))
+        elif f == 122:                          # z
+            o: int32 = off
+            if o < 0:
+                _c(45)
+                o = 0 - o
+            else:
+                _c(43)
+            _num(cast[int64](o / 3600), 2, 48)
+            _num(cast[int64]((o % 3600) / 60), 2, 48)
+        elif f == 70:                           # F
+            _num(cast[int64](c[0]), 4, 48)
+            _c(45)
+            _num(cast[int64](c[1]), 2, 48)
+            _c(45)
+            _num(cast[int64](c[2]), 2, 48)
+        elif f == 84 or f == 82:                # T, R
+            _num(cast[int64](c[3]), 2, 48)
+            _c(58)
+            _num(cast[int64](c[4]), 2, 48)
+            if f == 84:
+                _c(58)
+                _num(cast[int64](c[5]), 2, 48)
+        elif f == 68:                           # D
+            _num(cast[int64](c[1]), 2, 48)
+            _c(47)
+            _num(cast[int64](c[2]), 2, 48)
+            _c(47)
+            _num(cast[int64](c[0] % 100), 2, 48)
+        elif f == 110:                          # n
+            _c(10)
+        elif f == 116:                          # t
+            _c(9)
+        elif f == 37:
+            _c(37)
+        else:
+            _c(37)
+            _c(cast[uint32](f))
+    _c(10)
+    sys_write(1, &out[0], on)
+
+
+# Up to `max` digits at s[i[0]]: the number, or -1 when there is none.
+def _digits(s: Ptr[uint8], i: Ptr[uint64], max: uint32) -> int64:
+    v: int64 = 0
+    k: uint32 = 0
+    while s[i[0]] >= 48 and s[i[0]] <= 57 and k < max:
+        v = v * 10 + cast[int64](s[i[0]] - 48)
+        i[0] = i[0] + 1
+        k = k + 1
+    if k == 0:
+        return -1
+    return v
+
+
+# What -s was given, as seconds since 1970; -1: not understood; -2: a time
+# alone while the clock is not set.
+def parse_set(s: Ptr[uint8], now: int64) -> int64:
+    i: uint64 = 0
+    if s[0] == 64:                              # @SECONDS
+        i = 1
+        v: int64 = _digits(s, &i, 12)
+        if v < 0 or s[i] != 0:
+            return -1
+        return v
+    y: int64 = 0
+    mo: int64 = 0
+    d: int64 = 0
+    a: int64 = _digits(s, &i, 4)
+    if a < 0:
+        return -1
+    have_date: uint32 = 0
+    if s[i] == 45:                              # YYYY-MM-DD
+        i = i + 1
+        y = a
+        mo = _digits(s, &i, 2)
+        if mo < 1 or mo > 12 or s[i] != 45:
+            return -1
+        i = i + 1
+        d = _digits(s, &i, 2)
+        if d < 1 or d > 31 or y < 1970 or y > 2105:
+            return -1
+        have_date = 1
+        while s[i] == 32 or s[i] == 84:         # a blank, or ISO's T
+            i = i + 1
+        if s[i] == 0:
+            return tz_local_to_utc(&zone, tz_from_civil(y, mo, d, 0, 0, 0))
+        a = _digits(s, &i, 2)
+        if a < 0:
+            return -1
+    if s[i] != 58 or a > 23:
+        return -1
+    i = i + 1
+    mi: int64 = _digits(s, &i, 2)
+    if mi < 0 or mi > 59:
+        return -1
+    se: int64 = 0
+    if s[i] == 58:
+        i = i + 1
+        se = _digits(s, &i, 2)
+        if se < 0 or se > 59:
+            return -1
+    if s[i] != 0:
+        return -1
+    if have_date == 0:
+        if now <= 0:
+            return -2
+        c: Array[8, int32]
+        tz_civil(now + cast[int64](tz_offset(&zone, now, cast[Ptr[uint32]](0))), &c[0])
+        y = cast[int64](c[0])
+        mo = cast[int64](c[1])
+        d = cast[int64](c[2])
+    return tz_local_to_utc(&zone, tz_from_civil(y, mo, d, a, mi, se))
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    utc: int32 = 0
+    fmt: Ptr[uint8] = "%Y-%m-%d %H:%M:%S %Z"
+    setarg: Array[64, uint8]
+    setting: int32 = 0
+    i: int32 = 1
+    while i < argc:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[cast[uint64](i)])
+        if a[0] == 45 and a[1] == 117 and a[2] == 0:            # -u
+            utc = 1
+        elif a[0] == 45 and a[1] == 115 and a[2] == 0:          # -s WORDS...
+            setting = 1
+            k: uint64 = 0
+            i = i + 1
+            while i < argc:
+                w: Ptr[uint8] = cast[Ptr[uint8]](argv[cast[uint64](i)])
+                if w[0] == 43 or (w[0] == 45 and w[1] == 117 and w[2] == 0):
+                    i = i - 1
+                    break
+                if k != 0 and k < 63:
+                    setarg[k] = 32
+                    k = k + 1
+                j: uint64 = 0
+                while w[j] != 0 and k < 63:
+                    setarg[k] = w[j]
+                    k = k + 1
+                    j = j + 1
+                i = i + 1
+            setarg[k] = 0
+            if k == 0:
+                _wstr(2, "date: -s needs a time: 'YYYY-MM-DD HH:MM[:SS]', HH:MM[:SS] or @SECONDS\n")
+                return 2
+        elif a[0] == 43:                                        # +FORMAT
+            fmt = &a[1]
+        else:
+            _wstr(2, "usage: date [-u] [+FORMAT] [-s 'YYYY-MM-DD HH:MM[:SS]' | -s HH:MM[:SS] | -s @SECONDS]\n")
+            return 2
+        i = i + 1
+    load_zone(utc)
+    now: int64 = read_clock()
+    if now < 0:
+        _wstr(2, "date: /dev/time unavailable\n")
         return 1
-
-    nu: uint64 = cast[uint64](n)
-
-    # Sentinel: the kernel emits "unavailable 0\n" on line 1 when the
-    # boot RTC read failed. Anything else starts with a digit (the
-    # year), so a quick first-byte check disambiguates.
-    if nu >= 1 and buf[0] == 117:                  # 'u' for "unavailable"
+    if setting != 0:
+        t: int64 = parse_set(&setarg[0], now)
+        if t == -2:
+            _wstr(2, "date: the clock is not set: give the date too, as 'YYYY-MM-DD HH:MM'\n")
+            return 1
+        if t < 0:
+            _wstr(2, "date: not a time: ")
+            _wstr(2, &setarg[0])
+            _wstr(2, " (as 'YYYY-MM-DD HH:MM[:SS]', HH:MM[:SS] or @SECONDS)\n")
+            return 2
+        on = 0
+        _num(t, 1, 48)
+        fd: int32 = sys_open_write("/dev/time")
+        if fd < 0 or sys_write(fd, &out[0], on) < 0:
+            _wstr(2, "date: the clock could not be set (/dev/time)\n")
+            return 1
+        sys_close(fd)
+        now = t
+    if now == 0:
         _wstr(2, "date: RTC unavailable (boot epoch unset)\n")
         return 1
-
-    # Line 1 layout, byte-exact from render_realtime():
-    #
-    #     YYYY-MM-DDTHH:MM:SSZ SP epoch... LF
-    #     0123456789012345678901
-    #
-    # We reshape it for human display: replace 'T' with ' ', drop
-    # the 'Z' + epoch, append " UTC\n".
-    #
-    # An ISO-8601 line is 20 bytes long (4+1+2+1+2+1+2+1+2+1+2+1 = 20),
-    # so the 'T' lives at offset 10. We assert that explicitly rather
-    # than scanning so a future format change surfaces as a test
-    # failure instead of a silent garbled print.
-    if nu < 20:
-        _wstr(2, "date: /proc/realtime truncated\n")
-        return 1
-    if buf[10] != 84:                              # 'T'
-        _wstr(2, "date: /proc/realtime format unexpected\n")
-        return 1
-
-    out: Array[32, uint8]
-    i: uint64 = 0
-    while i < 10:
-        out[i] = buf[i]
-        i = i + 1
-    out[10] = 32                                   # ' '
-    i = 11
-    while i < 19:                                  # HH:MM:SS — 8 bytes
-        out[i] = buf[i]
-        i = i + 1
-    # " UTC\n"
-    out[19] = 32                                   # ' '
-    out[20] = 85                                   # 'U'
-    out[21] = 84                                   # 'T'
-    out[22] = 67                                   # 'C'
-    out[23] = 10                                   # '\n'
-    sys_write(1, &out[0], 24)
+    show(now, fmt)
     return 0

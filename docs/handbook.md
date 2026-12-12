@@ -1346,7 +1346,9 @@ while it runs: [`shell-memory.md`](shell-memory.md), section 6).
   ps rm seq sort tail tee touch tr uniq vi wc` (from Hamnix; `rm -r` and
   `rm -f` since 2026-12-12: one listing buffer of 1 KB for a whole tree, no
   recursion), `rmdir` (2026-12-12), `sleep
-  setdate halt suspend idlestat mkflashfs exportfs help`, and since
+  setdate halt suspend idlestat mkflashfs exportfs help` (`date` shows and
+  sets the clock in the zone, `sntp` sets it from a server, `ls -l` shows
+  dates: section 8.8), and since
   2026-12-01 `uptime` (`12:00:05 UTC up 1 day, 21:42, 3 processes, idle
   97.4%`: the clock when it is set, the processes now running and the share
   of the time the processor was idle, from `/proc/uptime`; there is no load
@@ -1556,6 +1558,89 @@ language; Ctrl-C interrupts a loop of the language as it does a program.
 MicroPython programs run with small edits at most (`import machine` works
 over the device files). The Feather keeps the shell's earlier language
 until the engine fits there.
+
+### 8.8 Time
+
+Since 2026-12-12 (until then `date` could show UTC, nothing kept the time
+and every file the device made was dated 1980-00-00).
+
+**The clock is a file**, Plan 9's way. `/dev/time` reads `SECONDS
+NANOSECONDS TICKS HZ`: seconds and nanoseconds since 1970 (UTC), the
+kernel's own clock and its rate (milliseconds since start, 1000). Writing
+seconds to it (`1797100800`, or `1797100800.250`) sets the clock.
+`/proc/realtime` (Hamnix's) is still there. **The clock is not set until
+somebody sets it**, or a clock chip gives the time at boot. While it is
+not set `/dev/time` reads `0 0 ...`, `date` says so with status 1, and
+files get no time (memory, flash) or FAT's first day, 1980-01-01 00:00:00
+(the card: a date every system reads, and one no clock that was ever set
+gives).
+
+**The Teensy 4.1's on-chip clock** (SNVS's 32.768 kHz counter,
+`soc/imxrt1062/snvs.ad`) is read at boot and set whenever the clock is
+set, so the time is there after a restart or a new image, and after a
+power-off if a coin cell is on the VBAT pad (without one the counter stops
+with the power, reads "unset" at the next boot, and the clock is not set).
+`/dev/rtc` reads its seconds (or `unset`); a number written there sets the
+chip alone. The counter is taken as UTC. PJRC's Teensy Loader also writes
+this counter when it uploads, with the PC's LOCAL time: after an upload
+with that tool the clock may be off by the zone's offset until `date -s`
+or `sntp` sets it. Emulator-tested only (a register model with a battery
+that the test carries from one emulator to the next).
+
+**`date`** shows the zone's time and name (`2026-12-12 14:30:05 CST`);
+`date -u` UTC; `date +FORMAT` (`%Y %m %d %H %M %S %Z %z %s %a %b %e %j %u
+%w %F %T %R %D %n %t %%`). `date -s 'YYYY-MM-DD HH:MM[:SS]'` sets the
+clock to that time in the zone (`-u`: UTC), `date -s HH:MM[:SS]` keeps
+today's date, `date -s @SECONDS` takes seconds since 1970. `setdate
+SECONDS` is still there.
+
+**`sntp SERVER[:PORT]`** asks an NTP server through `/net` (netd; UDP port
+123) and sets the clock from its answer, to the millisecond (the server's
+transmit time plus half the trip): `sntp: 192.168.7.1: 2026-12-12 20:30:05
+UTC; the clock was 2.350 s behind; set`. `sntp -q` asks without setting.
+An answer is believed only if it answers this request, from a server that
+says it has the time (not stratum 0, not "clock not synchronised"). Over
+the USB network the PC is the nearest server (192.168.7.1, if it runs
+one); a name goes through `/net/cs` (`/etc/ndb`, DNS). There is no daemon:
+to keep the clock right, a line in `/etc/hamsh.rc`, or a service.
+
+**The time zone** is one line, a POSIX TZ string (`lib/tz.ad`):
+
+```
+hamsh$ echo 'CST6CDT,M3.2.0,M11.1.0' > /dev/timezone     # US Central, with its summer time rule
+hamsh$ cat /dev/timezone /etc/timezone
+hamsh$ TZ=CET-1CEST,M3.5.0,M10.5.0/3 date                # another zone for one command
+```
+
+`std offset [dst [offset] [,start[/time],end[/time]]]`: the offset is
+hours WEST of Greenwich (what is added to local time to get UTC); the
+rule's dates are `Mmonth.week.day` (week 5 = the last, day 0 = Sunday).
+`UTC0` is the zone until one is given. Writing `/dev/timezone` sets the
+zone at once, for every program that asks and for the card's file times,
+and writes it to `/etc/timezone`, which the kernel reads at boot (or
+`/sd/etc/timezone` on the card, when `/etc` has none), so it lasts as long
+as `/etc` does on the board. A string that is no zone is refused. `$TZ`,
+if a command has it, is that command's zone (`date`, `ls`).
+Why a POSIX string and a file, not Plan 9's `/env/timezone` table or a
+zone database: the string carries its own summer-time rule in thirty
+bytes, needs no data files in an 8 MB image, and the same two hundred
+lines parse it in the kernel and in the programs; and a file reaches every
+program whoever started it, where an environment variable reaches only a
+shell's children. What it cannot do: a zone whose rule changed over the
+years has today's rule for every year. Why the kernel knows the zone at
+all: FAT keeps local time, so the card's file times are written and read
+through it (as every system does that writes FAT).
+
+**Files.** `ls -l` shows when a file was last written, in the zone, as
+POSIX's does: `Dec 12 14:30`, or `Dec 12  2025` for a time more than half
+a year ago; a file without a time shows none. `ls -l DIR` prints a long
+line for each name (it printed the names alone). On the card the entry's
+creation time, write time and last-access date are written (the write
+time at every write, the creation time once); a file made while the clock
+was not set is created 1980-01-01 00:00:00 and keeps whatever write time
+it has until it is written with the clock set. On the card times are the
+zone's wall clock at the moment of writing, which is what a PC shows;
+changing the zone afterwards moves them, as on any FAT volume.
 
 ## 9. Namespaces
 

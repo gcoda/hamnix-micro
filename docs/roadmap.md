@@ -45,7 +45,7 @@ months, it is fast.
 | Item | Why |
 |--|--|
 | A log-structured, power-safe file system for the card and flash (long names, permissions, crash safety) | FAT loses data on a power cut; norfs is small-flash only |
-| Time: RTC kept, NTP over the network, time zones | correct dates on files and in `ls -l` |
+| Time: RTC kept, NTP over the network, time zones — **done 2026-12-12, emulator only** | correct dates on files and in `ls -l`. `/dev/time` (Plan 9's) and `/dev/timezone` (a POSIX TZ string, kept in `/etc/timezone`); the Teensy's on-chip clock read at boot and set with the clock (`/dev/rtc`); `date` shows and sets, `sntp SERVER` sets from the network; the card's file times written and read in the zone; `ls -l` shows dates ([handbook 8.8](handbook.md)). Left: the board (does the SNVS counter keep time across a restart, and with a coin cell across a power-off), an NTP daemon |
 | `scp`/`sftp`, `hget` (HTTP client), a small web server serving the namespace | moving files and talking to the web |
 | Audio mixer (several players), recording | Music plus notification sounds; the mic on v2 |
 | Users and permissions (Plan 9's host owner and `none`) | a remote login that is not the owner |

@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- i.MX RT1062 SNVS: the on-chip clock that keeps the time
+# while the system is restarted, re-imaged, or (with a coin cell on the
+# Teensy 4.1's VBAT pad) switched off (2026-12-12; docs/handbook.md, "Time").
+#
+# The SNVS low-power domain has a 47-bit counter of 1/32768 s, the SRTC
+# (LPSRTCMR: its upper 15 bits, LPSRTCLR: the lower 32), which runs from
+# the 32.768 kHz crystal while LPCR's SRTC_ENV is set and VDD_SNVS has
+# power (the 3.3 V rail, or VBAT).  Seconds are the count >> 15.
+#   - snvs_read: -1 when SRTC_ENV is clear (nobody started the clock since
+#     the domain last lost power: it holds no time); else the seconds, the
+#     two registers read until two readings agree (the counter runs while
+#     it is read), as NXP's SNVS_LP_SRTC_GetSeconds does.
+#   - snvs_set: SRTC_ENV cleared and waited for (the counter can only be
+#     written while it stands), the two registers written, SRTC_ENV set and
+#     waited for: NXP's SNVS_LP_SRTC_SetSeconds, PJRC's rtc_set.  The other
+#     bits of LPCR (the power button's, the PMIC's) are left as they are.
+# The time in the counter is UTC, as the system clock.  Other software
+# (PJRC's Teensy Loader sets this counter when it uploads; an Arduino
+# sketch's Time library reads it) may have put LOCAL time there: it is then
+# off by the zone's offset until the clock is set here once (date -s, sntp).
+# snvs_gates turns the clock gates on.  drivers/rtc/snvsdev.ad hands the
+# counter to the system clock and makes /dev/rtc.
+# UNTESTED ON HARDWARE: tests/imxrt/models/snvs_model.ad only.
+
+from soc.imxrt.reg import reg_rd, reg_wr
+from soc.imxrt.delay import delay_us
+from soc.imxrt1062.soc import ccm_gate_on
+
+SNVS_BASE: uint64 = 0x400D4000
+SNVS_LPCR: uint64 = 0x38
+SNVS_LPCR_SRTC_ENV: uint32 = 0x1
+SNVS_LPSRTCMR: uint64 = 0x50
+SNVS_LPSRTCLR: uint64 = 0x54
+CCM_GATE_SNVS_HP: uint32 = 0x051C   # kCLOCK_SnvsHp
+CCM_GATE_SNVS_LP: uint32 = 0x051E   # kCLOCK_SnvsLp
+SNVS_WAIT_US: uint32 = 100000       # unchecked: this driver's bound on the wait for SRTC_ENV to follow (a few 32 kHz periods)
+SNVS_READS: uint32 = 16             # unchecked: this driver's bound on re-reading the running counter
+
+snvs_timeouts: uint32 = 0
+
+
+def _snvs_wait(want: uint32) -> int32:
+    waited: uint32 = 0
+    while (reg_rd(SNVS_BASE + SNVS_LPCR) & SNVS_LPCR_SRTC_ENV) != want:
+        if waited >= SNVS_WAIT_US:
+            snvs_timeouts = snvs_timeouts + 1
+            return -1
+        delay_us(10)
+        waited = waited + 10
+    return 0
+
+
+# Seconds since 1970 in the counter, or -1: it was never started.
+def snvs_read() -> int64:
+    if (reg_rd(SNVS_BASE + SNVS_LPCR) & SNVS_LPCR_SRTC_ENV) == 0:
+        return -1
+    hi: uint32 = reg_rd(SNVS_BASE + SNVS_LPSRTCMR)
+    lo: uint32 = reg_rd(SNVS_BASE + SNVS_LPSRTCLR)
+    k: uint32 = 0
+    while k < SNVS_READS:
+        hi2: uint32 = reg_rd(SNVS_BASE + SNVS_LPSRTCMR)
+        lo2: uint32 = reg_rd(SNVS_BASE + SNVS_LPSRTCLR)
+        if hi2 == hi and lo2 == lo:
+            break
+        hi = hi2
+        lo = lo2
+        k = k + 1
+    return cast[int64]((cast[uint64](hi & 0x7FFF) << 17) | cast[uint64](lo >> 15))
+
+
+# Set the counter to t seconds since 1970 and let it run.  0, or -1 when
+# SRTC_ENV did not follow (the counter is then as it was, or stands).
+def snvs_set(t: int64) -> int32:
+    if t < 0:
+        return -1
+    a: uint64 = SNVS_BASE + SNVS_LPCR
+    reg_wr(a, reg_rd(a) & (0xFFFFFFFF ^ SNVS_LPCR_SRTC_ENV))
+    if _snvs_wait(0) != 0:
+        return -1
+    u: uint64 = cast[uint64](t)
+    reg_wr(SNVS_BASE + SNVS_LPSRTCMR, cast[uint32]((u >> 17) & 0x7FFF))
+    reg_wr(SNVS_BASE + SNVS_LPSRTCLR, cast[uint32]((u << 15) & 0xFFFFFFFF))
+    reg_wr(a, reg_rd(a) | SNVS_LPCR_SRTC_ENV)
+    return _snvs_wait(SNVS_LPCR_SRTC_ENV)
+
+
+def snvs_gates():
+    ccm_gate_on(CCM_GATE_SNVS_HP)
+    ccm_gate_on(CCM_GATE_SNVS_LP)

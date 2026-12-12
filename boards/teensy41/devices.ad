@@ -60,6 +60,7 @@ from soc.imxrt1062.soc import nvic_enable
 from soc.imxrt1062.mqs import mqs_init, mqs_start, mqs_stop, MQS_BLOCK, MQS_RATE_MIN, MQS_RATE_MAX, DMA0_DMA16_IRQ
 from drivers.audio.audio import audio_init, audio_fill
 from soc.imxrt1062.trng import trng_init, trng_rd
+from drivers.rtc.snvsdev import snvs_start
 from fs.devtree import devtree_add
 
 extern def __audio_mem_start()
@@ -194,6 +195,12 @@ def board_devices_start() -> int32:
     _audio_start()
     trng_init()
     devtree_add("random", cast[uint64](&trng_rd), 0, 0)
+    # the on-chip clock: the system clock is set from it if it holds a
+    # time, and it is set whenever the system clock is; /dev/rtc
+    if snvs_start() != 0:
+        kputs("rtc: the clock is set from the on-chip clock (cat /dev/time; date)\n")
+    else:
+        kputs("rtc: the on-chip clock holds no time: the clock is not set (date -s, sntp)\n")
     if t41_i2c_init(T41_I2C_HZ) == 0:
         i2c_set_controller(_i2c_wr, _i2c_rd)
         i2c_up = 1

@@ -83,6 +83,8 @@ from drivers.input.ft6336 import ft6336_start
 from tests.imxrt.models.st7796_model import sm_reset, sm_px, sm_pixels, sm_errors, sm_overrun, sm_madctl, SM_W, SM_H, sm_asleep, sm_shown, sm_orphans, sm_unselected
 from tests.imxrt.models.ft6336_model import ftm_reset, ftm_touch, ftm_lift, ftm_start, ftm_write, ftm_read, ftm_answers, ftm_down
 from soc.imxrt.reg import reg_rd
+from drivers.rtc.snvsdev import snvs_start
+from tests.imxrt.models.snvs_model import msn_reset, msn_clock_fn, msn_clock_set
 from soc.imxrt1062.mqs import mqs_init, mqs_start, mqs_stop, mqs_irqs, mqs_fifo_errors, mqs_dma_errors, MQS_BLOCK, MQS_RATE_MIN, MQS_RATE_MAX
 from drivers.audio.audio import audio_init, audio_fill, au_head, au_tail, au_cap, au_on
 from tests.imxrt.models.sai_model import msa_tick, msa_fs, msa_mqs_ok, msa_out_fn, msa_out_set, msa_tcsr, msa_frames, msa_empty, msa_unserved, msa_overflow, msa_badcfg
@@ -729,7 +731,22 @@ def _audio_start():
     devtree_add("model/audio", cast[uint64](&_audio_rd), cast[uint64](&_audio_wr), 0)
 
 
+# The on-chip clock (soc/imxrt1062/snvs.ad) over its model, whose battery
+# is four words of the emulator's memory that a test keeps from one
+# emulator to the next (tests/imxrt/rtc_test.py), and whose time is the
+# kernel's clock.
+extern def __rtc_model_bat()
+
+
+def _rtc_clock() -> uint64:
+    return sched_now()
+
+
 def board_devices_start() -> int32:
+    msn_reset(cast[Ptr[uint32]](0), cast[Ptr[uint32]](cast[uint64](&__rtc_model_bat)))
+    msn_clock_fn = _rtc_clock
+    msn_clock_set = 1
+    snvs_start()
     _audio_start()
     mmio_write32(0x40005010, 16)         # UART1: the fastest divider the model takes
     mmio_write32(0x40005008, 1)          # TX_EN

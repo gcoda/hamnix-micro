@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Model of the i.MX RT1062 SNVS low-power clock for the driver test and the
+# kit's system image (soc/imxrt1062/snvs.ad).  My reading of NXP's
+# MIMXRT1062.h, fsl_snvs_lp.c's use of the registers and the RT1060
+# reference manual's SNVS chapter; not an independent oracle.
+#
+#   LPCR      SRTC_ENV (bit 0): the counter runs.  It follows a write only
+#             after msn_lag reads of LPCR (the real bit is synchronised to
+#             the 32 kHz clock: the driver must wait for it).  The other
+#             bits are kept as written.
+#   LPSRTCMR  the upper 15 bits of the 47-bit count of 1/32768 s,
+#   LPSRTCLR  the lower 32.  A write while the counter runs (or before
+#             SRTC_ENV has read back 0) is not taken and is counted in
+#             msn_bad.  A read gives the count now; msn_tear makes the
+#             next reading of the pair inconsistent once (the count moves
+#             on between the two reads), which the driver must notice.
+# Time: the model's milliseconds are msn_ms, which a test moves, plus what
+# msn_clock_fn gives when a system image plugs its clock in.
+# The battery: msn_bat, when a test gives it one, is four words that
+# outlive the system (the kit test's emulator memory, kept from one
+# emulator to the next): a mark, LPCR, and the count as it was at the last
+# access.  msn_reset takes the registers from there if the mark is set.
+# The clock gates (CCGR5 CG14 and CG15) must be on for any access, or
+# msn_ungated counts it.
+
+MSN_MARK: uint32 = 0x534E5653       # "SVNS"
+
+msn_lpcr: uint32 = 0
+msn_env_want: uint32 = 0            # SRTC_ENV as last written
+msn_lag: uint32 = 3
+msn_left: uint32 = 0                # LPCR reads until SRTC_ENV follows
+msn_count: uint64 = 0               # the count at msn_at
+msn_at: uint64 = 0
+msn_ms: uint64 = 0
+msn_clock_fn: Fn[uint64]
+msn_clock_set: uint32 = 0
+msn_bad: uint32 = 0
+msn_ungated: uint32 = 0
+msn_tear: uint32 = 0
+msn_sets: uint32 = 0                # times the counter was written whole (MR and LR)
+msn_gate: Ptr[uint32]               # the CCGR5 word of the CCM model
+msn_bat: Ptr[uint32]
+
+
+def _msn_now() -> uint64:
+    if msn_clock_set != 0:
+        f: Fn[uint64] = msn_clock_fn
+        return msn_ms + f()
+    return msn_ms
+
+
+def _msn_cur() -> uint64:
+    if (msn_lpcr & 1) == 0:
+        return msn_count
+    return (msn_count + ((_msn_now() - msn_at) * 32768) / 1000) & 0x7FFFFFFFFFFF
+
+
+def _msn_keep():
+    if cast[uint64](msn_bat) == 0:
+        return
+    c: uint64 = _msn_cur()
+    msn_bat[0] = MSN_MARK
+    msn_bat[1] = msn_lpcr
+    msn_bat[2] = cast[uint32](c & 0xFFFFFFFF)
+    msn_bat[3] = cast[uint32](c >> 32)
+
+
+# ccgr5: the CCM model's CCGR5 word (0: gates not checked); bat: the
+# battery's four words (0: none: the domain starts without power's memory).
+def msn_reset(ccgr5: Ptr[uint32], bat: Ptr[uint32]):
+    msn_lpcr = 0
+    msn_env_want = 0
+    msn_lag = 3
+    msn_left = 0
+    msn_count = 0
+    msn_ms = 0
+    msn_at = _msn_now()
+    msn_bad = 0
+    msn_ungated = 0
+    msn_tear = 0
+    msn_sets = 0
+    msn_gate = ccgr5
+    msn_bat = bat
+    if cast[uint64](bat) != 0 and bat[0] == MSN_MARK:
+        msn_lpcr = bat[1]
+        msn_env_want = bat[1] & 1
+        msn_count = cast[uint64](bat[2]) | (cast[uint64](bat[3]) << 32)
+
+
+def _msn_gated():
+    if cast[uint64](msn_gate) == 0:
+        return
+    if (msn_gate[0] & 0xF0000000) != 0xF0000000:
+        msn_ungated = msn_ungated + 1
+
+
+def msn_rd(off: uint64) -> uint32:
+    _msn_gated()
+    v: uint32 = 0
+    if off == 0x38:
+        if msn_left > 0:
+            msn_left = msn_left - 1
+            if msn_left == 0:
+                c: uint64 = _msn_cur()
+                msn_count = c
+                msn_at = _msn_now()
+                msn_lpcr = (msn_lpcr & 0xFFFFFFFE) | msn_env_want
+        v = msn_lpcr
+    elif off == 0x50:
+        v = cast[uint32](_msn_cur() >> 32)
+        if msn_tear != 0:
+            v = v ^ 1                   # the pair read across a carry
+    elif off == 0x54:
+        v = cast[uint32](_msn_cur() & 0xFFFFFFFF)
+        if msn_tear != 0:
+            msn_tear = 0
+    _msn_keep()
+    return v
+
+
+def msn_wr(off: uint64, v: uint32):
+    _msn_gated()
+    if off == 0x38:
+        msn_lpcr = (msn_lpcr & 1) | (v & 0xFFFFFFFE)
+        if (v & 1) != msn_env_want:
+            msn_env_want = v & 1
+            msn_left = msn_lag
+    elif off == 0x50 or off == 0x54:
+        if (msn_lpcr & 1) != 0 or msn_left != 0:
+            msn_bad = msn_bad + 1
+        elif off == 0x50:
+            msn_count = (msn_count & 0xFFFFFFFF) | (cast[uint64](v & 0x7FFF) << 32)
+        else:
+            msn_count = (msn_count & 0x7FFF00000000) | cast[uint64](v)
+            msn_sets = msn_sets + 1
+    _msn_keep()

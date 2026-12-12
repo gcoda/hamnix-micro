@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the i.MX RT1062's on-chip clock (soc/imxrt1062/snvs.ad) as
+# the system's clock chip, and as a file (2026-12-12).
+#
+# snvs_start, called once by the board's devices: the clock gates on, the
+# counter handed to the system clock (drivers/rtc/cmos.ad: it is read
+# here, at boot, and set whenever the system clock is set).
+#   /dev/rtc   read: the counter's seconds since 1970 and a line feed, or
+#              "unset" (it was never started since its domain last lost
+#              power); write: seconds: set the counter alone, not the
+#              system clock (writing /dev/time sets both).
+
+from soc.imxrt1062.snvs import snvs_gates, snvs_read, snvs_set
+from drivers.rtc.cmos import rtc_hw_register
+from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_u, dt_c, dt_s
+
+
+def _rtc_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    text: Array[24, uint8]
+    o: DtOut
+    o.p = &text[0]
+    o.n = 0
+    o.cap = 24
+    t: int64 = snvs_read()
+    if t < 0:
+        dt_s(&o, "unset")
+    else:
+        dt_u(&o, cast[uint64](t))
+    dt_c(&o, 10)
+    return devtree_text(&text[0], o.n, buf, n, pos)
+
+
+def _rtc_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    v: uint64 = 0
+    i: uint64 = 0
+    while i < n and buf[i] >= 48 and buf[i] <= 57 and i < 12:
+        v = v * 10 + cast[uint64](buf[i] - 48)
+        i = i + 1
+    if i == 0 or (i < n and buf[i] != 10 and buf[i] != 32):
+        return dt_fail(-22, "rtc: write the seconds since 1970 (UTC); writing /dev/time sets the system clock and this one")
+    if snvs_set(cast[int64](v)) != 0:
+        return dt_fail(-5, "rtc: the clock did not take the time")
+    return cast[int64](n)
+
+
+# 1 when the counter held a time and the system clock is set from it.
+def snvs_start() -> uint32:
+    snvs_gates()
+    devtree_add("rtc", cast[uint64](&_rtc_rd), cast[uint64](&_rtc_wr), 0)
+    return rtc_hw_register(snvs_read, snvs_set)

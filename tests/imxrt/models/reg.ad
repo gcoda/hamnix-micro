@@ -25,6 +25,7 @@ from tests.imxrt.models.gpt_model import gm_rd, gm_wr, gm_nvic_pend
 from tests.imxrt.models.flexpwm_model import pm_rd16, pm_wr16
 from tests.imxrt.models.sai_model import msa_rd, msa_wr, msa_req_fn, msa_req_set
 from tests.imxrt.models.trng_model import tm_rd, tm_wr
+from tests.imxrt.models.snvs_model import msn_rd, msn_wr
 from tests.imxrt.models.cache_model import mc_in, mc_rd, mc_wr
 from tests.imxrt.models.edma_model import mdm_rd, mdm_wr, mdm_rd16, mdm_wr16, mmx_rd, mmx_wr, mdm_request, mdm_wr_fn
 
@@ -47,6 +48,7 @@ M_SAI3: uint64 = 0x4038C000
 M_DMA0: uint64 = 0x400E8000
 M_DMAMUX: uint64 = 0x400EC000
 M_TRNG: uint64 = 0x400CC000
+M_SNVS: uint64 = 0x400D4000
 M_PLL_AUDIO: uint64 = 0x400D8070      # reads LOCK while powered and enabled
 M_SRC_SAI3_TX: uint32 = 84            # SAI3's transmit request at the DMAMUX
 
@@ -153,6 +155,8 @@ def reg_rd(addr: uint64) -> uint32:
         return mmx_rd(addr - M_DMAMUX)
     if addr >= M_TRNG and addr < M_TRNG + 0x100:
         return tm_rd(addr - M_TRNG)
+    if addr >= M_SNVS and addr < M_SNVS + 0xC00:
+        return msn_rd(addr - M_SNVS)
     if mc_in(addr) != 0:
         return mc_rd(addr)
     p: Ptr[uint32] = _mem(addr)
@@ -219,6 +223,9 @@ def reg_wr(addr: uint64, v: uint32):
         return
     if addr >= M_TRNG and addr < M_TRNG + 0x100:
         tm_wr(addr - M_TRNG, v)
+        return
+    if addr >= M_SNVS and addr < M_SNVS + 0xC00:
+        msn_wr(addr - M_SNVS, v)
         return
     if mc_in(addr) != 0:
         mc_wr(addr, v)

@@ -1,0 +1,199 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- lib/tz.ad as a program for the PC (tests/time/tz_host.sh):
+# for each zone of the list and a few thousand seconds between 2024 and
+# 2031 it prints what the library says (the offset, summer time or not, the
+# zone's name, the calendar date, and the UTC second it gives back for that
+# wall clock), one line each; tests/time/tz_check.py compares every line
+# with the C library's answer for the same TZ string.  Then the strings
+# that are no TZ strings, and a zone with summer time and no rule against
+# the same zone with the United States' rule written out.
+
+from lib.tz import TzInfo, tz_parse, tz_offset, tz_civil, tz_from_civil, tz_local_to_utc, tz_abbr
+
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+ob: Array[4096, uint8]
+on: uint64 = 0
+
+
+def flush():
+    if on > 0:
+        sys_write(1, &ob[0], on)
+        on = 0
+
+
+def pc(c: uint32):
+    if on >= 4096:
+        flush()
+    ob[on] = cast[uint8](c)
+    on = on + 1
+
+
+def ps(s: Ptr[uint8]):
+    i: uint64 = 0
+    while s[i] != 0:
+        pc(cast[uint32](s[i]))
+        i = i + 1
+
+
+def pn(v: int64):
+    d: Array[24, uint8]
+    k: uint32 = 0
+    if v < 0:
+        pc(45)
+        v = 0 - v
+    if v == 0:
+        d[0] = 48
+        k = 1
+    while v > 0:
+        d[k] = cast[uint8](48 + v % 10)
+        v = v / 10
+        k = k + 1
+    while k > 0:
+        k = k - 1
+        pc(cast[uint32](d[k]))
+    pc(32)
+
+
+def zone_name(i: uint32) -> Ptr[uint8]:
+    if i == 0:
+        return "UTC0"
+    if i == 1:
+        return "CST6CDT,M3.2.0,M11.1.0"
+    if i == 2:
+        return "CET-1CEST,M3.5.0,M10.5.0/3"
+    if i == 3:
+        return "AEST-10AEDT,M10.1.0,M4.1.0/3"
+    if i == 4:
+        return "<+0530>-5:30"
+    if i == 5:
+        return "NZST-12NZDT,M9.5.0,M4.1.0/3"
+    if i == 6:
+        return "<-03>3"
+    if i == 7:
+        return "GMT0BST,M3.5.0/1,M10.5.0"
+    if i == 8:
+        return "XXX3YYY,J60/0,J300/1:30"
+    if i == 9:
+        return "AAA-2BBB,59,299"
+    if i == 10:
+        return "NST3:30NDT,M3.2.0,M11.1.0"
+    if i == 11:
+        return "PST8PDT7,M3.2.0/2:00:00,M11.1.0/2:00:00"
+    return cast[Ptr[uint8]](0)
+
+
+def bad_name(i: uint32) -> Ptr[uint8]:
+    if i == 0:
+        return ""
+    if i == 1:
+        return "UT0"
+    if i == 2:
+        return "UTC"
+    if i == 3:
+        return "CST6CDT,M13.2.0,M11.1.0"
+    if i == 4:
+        return "CST6CDT,M3.2.0"
+    if i == 5:
+        return "CST6CDT,M3.6.0,M11.1.0"
+    if i == 6:
+        return "CST25"
+    if i == 7:
+        return "America/Chicago"
+    if i == 8:
+        return "CST6CDT,M3.2.7,M11.1.0"
+    if i == 9:
+        return "<+05"
+    if i == 10:
+        return "CST6:61"
+    if i == 11:
+        return "CST6CDT,J366,J1"
+    if i == 12:
+        return "6CST"
+    return cast[Ptr[uint8]](0)
+
+
+def main() -> int32:
+    z: TzInfo
+    c: Array[8, int32]
+    zi: uint32 = 0
+    while cast[uint64](zone_name(zi)) != 0:
+        if tz_parse(zone_name(zi), &z) != 0:
+            ps("noparse ")
+            ps(zone_name(zi))
+            pc(10)
+            zi = zi + 1
+            continue
+        # 2024-01-01 .. 2031-01-01, a step that walks through the hours,
+        # and every 59 minutes for two weeks around the turn of each
+        # March, April, September, October and November of 2026 and 2027
+        t: int64 = 1704067200
+        while t < 1925000000:
+            dst: uint32 = 0
+            off: int32 = tz_offset(&z, t, &dst)
+            tz_civil(t + cast[int64](off), &c[0])
+            ps("z ")
+            pn(cast[int64](zi))
+            pn(t)
+            pn(cast[int64](off))
+            pn(cast[int64](dst))
+            ps(tz_abbr(&z, t))
+            pc(32)
+            k: uint32 = 0
+            while k < 8:
+                pn(cast[int64](c[k]))
+                k = k + 1
+            pn(tz_local_to_utc(&z, tz_from_civil(cast[int64](c[0]), cast[int64](c[1]), cast[int64](c[2]), cast[int64](c[3]), cast[int64](c[4]), cast[int64](c[5]))))
+            pc(10)
+            step: int64 = 22633
+            m: int32 = c[1]
+            if (c[0] == 2026 or c[0] == 2027) and (m == 3 or m == 4 or m == 9 or m == 10 or m == 11) and (c[2] <= 15 or c[2] >= 24):
+                step = 3541
+            t = t + step
+        zi = zi + 1
+    bi: uint32 = 0
+    while cast[uint64](bad_name(bi)) != 0:
+        ps("bad ")
+        pn(cast[int64](bi))
+        pn(cast[int64](tz_parse(bad_name(bi), &z)))
+        pn(cast[int64](z.std_off))
+        pn(cast[int64](z.has_dst))
+        pc(10)
+        bi = bi + 1
+    # no rule: the United States'
+    a: TzInfo
+    b: TzInfo
+    tz_parse("EST5EDT", &a)
+    tz_parse("EST5EDT,M3.2.0,M11.1.0", &b)
+    same: int64 = 1
+    t2: int64 = 1704067200
+    while t2 < 1925000000:
+        if tz_offset(&a, t2, cast[Ptr[uint32]](0)) != tz_offset(&b, t2, cast[Ptr[uint32]](0)):
+            same = 0
+        t2 = t2 + 3541
+    ps("norule ")
+    pn(same)
+    pc(10)
+    # before 1970 and far ahead: the calendar alone
+    tz_civil(-1, &c[0])
+    ps("civil -1 ")
+    k2: uint32 = 0
+    while k2 < 8:
+        pn(cast[int64](c[k2]))
+        k2 = k2 + 1
+    pc(10)
+    tz_civil(4102444800, &c[0])
+    ps("civil 4102444800 ")
+    k2 = 0
+    while k2 < 8:
+        pn(cast[int64](c[k2]))
+        k2 = k2 + 1
+    pc(10)
+    ps("back ")
+    pn(tz_from_civil(1969, 12, 31, 23, 59, 59))
+    pn(tz_from_civil(2100, 1, 1, 0, 0, 0))
+    pn(tz_from_civil(2028, 2, 29, 12, 0, 0))
+    pc(10)
+    flush()
+    return 0

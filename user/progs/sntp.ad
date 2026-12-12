@@ -1,0 +1,310 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- sntp [-q] SERVER[:PORT]: set the clock from a time server
+# (SNTP, RFC 4330; docs/handbook.md, "Time"; docs/net.md).
+#
+# One request to SERVER's UDP port 123 (or PORT) through /net (netd), up to
+# three times, each waited for two seconds.  The answer is taken when it is
+# the answer to this request (its originate timestamp is the one sent), from
+# a server that says it has the time (mode 4, stratum 1..15, not "clock not
+# synchronised", a transmit time that is not zero).  The time is the
+# server's transmit time plus half of how long the answer took (this
+# system's own clock, /dev/time's ticks).  It is written to /dev/time,
+# which sets the system clock and the board's clock chip.
+#
+#   sntp 192.168.7.1         sntp: 192.168.7.1: 2026-12-12 20:30:05 UTC; the clock was not set; set
+#   sntp pool.ntp.org        ...; the clock was 2.350 s behind; set   (a name: /net/cs, /etc/ndb or DNS)
+#   sntp -q SERVER           the same line with "not set (-q)": ask only
+#
+# Status 0 when the server answered (and the clock was set, without -q).
+# Seconds since 1900 wrap in 2036: a time before 2026 is taken as after it.
+
+from lib.net.dial import NetConn, net_dial, net_read, net_write, net_close, net_err
+
+extern def sys_open(path: Ptr[char]) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_sleep_ms(ms: uint64) -> int32
+extern def hmicro_ticks_us() -> uint64
+
+NTP_UNIX: uint64 = 2208988800           # 1970-01-01 in seconds since 1900
+NTP_ERA: uint64 = 4294967296
+T_2026: uint64 = 1767225600
+
+req: Array[48, uint8]
+ans: Array[128, uint8]
+line: Array[160, uint8]
+ln: uint64 = 0
+addr: Array[96, uint8]
+
+
+def say(s: Ptr[uint8]):
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    sys_write(2, s, n)
+
+
+def _c(c: uint32):
+    if ln < 159:
+        line[ln] = cast[uint8](c)
+        ln = ln + 1
+
+
+def _s(s: Ptr[uint8]):
+    i: uint64 = 0
+    while s[i] != 0:
+        _c(cast[uint32](s[i]))
+        i = i + 1
+
+
+def _num(v: uint64, width: uint32):
+    d: Array[24, uint8]
+    k: uint32 = 0
+    if v == 0:
+        d[0] = 48
+        k = 1
+    while v > 0:
+        d[k] = cast[uint8](48 + v % 10)
+        v = v / 10
+        k = k + 1
+    while k < width:
+        d[k] = 48
+        k = k + 1
+    while k > 0:
+        k = k - 1
+        _c(cast[uint32](d[k]))
+
+
+# The system clock in milliseconds since 1970; 0 while it is not set.
+def clock_ms() -> uint64:
+    fd: int32 = sys_open("/dev/time")
+    if fd < 0:
+        return 0
+    b: Array[96, uint8]
+    n: int64 = sys_read(fd, &b[0], 95)
+    sys_close(fd)
+    if n <= 0:
+        return 0
+    i: uint64 = 0
+    while i < cast[uint64](n) and b[i] != 32:
+        i = i + 1
+    i = i + 1
+    ns: uint64 = 0
+    while i < cast[uint64](n) and b[i] >= 48 and b[i] <= 57:
+        ns = ns * 10 + cast[uint64](b[i] - 48)
+        i = i + 1
+    return ns / 1000000
+
+
+def be32(p: Ptr[uint8]) -> uint64:
+    return (cast[uint64](p[0]) << 24) | (cast[uint64](p[1]) << 16) | (cast[uint64](p[2]) << 8) | cast[uint64](p[3])
+
+
+# A date in UTC (Howard Hinnant's algorithm).
+def put_date(t: uint64):
+    days: uint64 = t / 86400
+    rem: uint64 = t % 86400
+    z: uint64 = days + 719468
+    era: uint64 = z / 146097
+    doe: uint64 = z - era * 146097
+    yoe: uint64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    y: uint64 = yoe + era * 400
+    doy: uint64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp: uint64 = (5 * doy + 2) / 153
+    d: uint64 = doy - (153 * mp + 2) / 5 + 1
+    m: uint64 = mp + 3
+    if mp >= 10:
+        m = mp - 9
+    if m <= 2:
+        y = y + 1
+    _num(y, 4)
+    _c(45)
+    _num(m, 2)
+    _c(45)
+    _num(d, 2)
+    _c(32)
+    _num(rem / 3600, 2)
+    _c(58)
+    _num((rem % 3600) / 60, 2)
+    _c(58)
+    _num(rem % 60, 2)
+    _s(" UTC")
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    query: uint32 = 0
+    host: Ptr[uint8] = cast[Ptr[uint8]](0)
+    i: int32 = 1
+    while i < argc:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[cast[uint64](i)])
+        if a[0] == 45 and a[1] == 113 and a[2] == 0:
+            query = 1
+        elif a[0] == 45 or host != cast[Ptr[uint8]](0):
+            host = cast[Ptr[uint8]](0)
+            break
+        else:
+            host = a
+        i = i + 1
+    if host == cast[Ptr[uint8]](0):
+        say("usage: sntp [-q] SERVER[:PORT]   (set the clock from an NTP server; -q: ask only)\n")
+        return 2
+    # udp!SERVER!PORT
+    o: uint32 = 0
+    pre: Ptr[uint8] = "udp!"
+    while pre[o] != 0:
+        addr[o] = pre[o]
+        o = o + 1
+    k: uint32 = 0
+    bang: uint32 = 0
+    while host[k] != 0 and o < 88:
+        addr[o] = host[k]
+        if host[k] == 33 or host[k] == 58:      # SERVER!PORT, or SERVER:PORT as mount takes it
+            bang = 1
+            addr[o] = 33
+        o = o + 1
+        k = k + 1
+    if bang == 0:
+        suf: Ptr[uint8] = "!123"
+        k = 0
+        while suf[k] != 0:
+            addr[o] = suf[k]
+            o = o + 1
+            k = k + 1
+    addr[o] = 0
+    c: NetConn
+    if net_dial(&c, &addr[0]) < 0:
+        say("sntp: ")
+        say(host)
+        say(": ")
+        say(&net_err[0])
+        say("\n")
+        return 1
+    tries: uint32 = 0
+    got: uint32 = 0
+    t1: uint64 = 0
+    t4: uint64 = 0
+    why: Ptr[uint8] = "no answer"
+    while tries < 3 and got == 0:
+        k = 0
+        while k < 48:
+            req[k] = 0
+            k = k + 1
+        req[0] = 0x23                           # no warning, version 4, mode 3: a client
+        # the transmit timestamp: this request's mark, which the answer
+        # must bring back (the clock's ticks: it need not be the time)
+        t1 = hmicro_ticks_us()
+        mark: uint64 = t1 ^ (cast[uint64](tries + 1) << 40) ^ 0x5DEECE66D
+        k = 0
+        while k < 8:
+            req[40 + k] = cast[uint8]((mark >> (56 - 8 * k)) & 255)
+            k = k + 1
+        if net_write(&c, &req[0], 48) < 0:
+            why = "the request could not be sent"
+            break
+        while hmicro_ticks_us() - t1 < 2000000 and got == 0:
+            r: int64 = net_read(&c, &ans[0], 128, 1)
+            if r == -2:
+                sys_sleep_ms(5)
+                continue
+            if r <= 0:
+                why = "the conversation ended"
+                tries = 3
+                break
+            t4 = hmicro_ticks_us()
+            if r < 48:
+                continue
+            same: uint32 = 1
+            k = 0
+            while k < 8:
+                if ans[24 + k] != req[40 + k]:
+                    same = 0
+                k = k + 1
+            if same == 0:
+                continue                        # an answer to another request
+            mode: uint32 = cast[uint32](ans[0]) & 7
+            li: uint32 = cast[uint32](ans[0]) >> 6
+            if mode != 4:
+                why = "the answer is not a server's"
+            elif ans[1] == 0 or ans[1] > 15:
+                why = "the server refuses (stratum 0: it has no time to give, or asks to be left alone)"
+            elif li == 3:
+                why = "the server's own clock is not synchronised"
+            elif be32(&ans[40]) == 0:
+                why = "the server sent no time"
+            else:
+                got = 1
+            if got == 0:
+                tries = 3
+                break
+        tries = tries + 1
+    net_close(&c)
+    if got == 0:
+        say("sntp: ")
+        say(host)
+        say(": ")
+        say(why)
+        say("\n")
+        return 1
+    # the server's transmit time, in Unix milliseconds, plus half the trip
+    sec: uint64 = be32(&ans[40])
+    frac: uint64 = be32(&ans[44])
+    if sec < NTP_UNIX + T_2026:
+        sec = sec + NTP_ERA                     # past 2036
+    ms: uint64 = (sec - NTP_UNIX) * 1000 + ((frac * 1000) >> 32) + (t4 - t1) / 2000
+    before: uint64 = clock_ms()
+    ln = 0
+    _s("sntp: ")
+    _s(host)
+    _s(": ")
+    put_date(ms / 1000)
+    if before == 0:
+        _s("; the clock was not set")
+    else:
+        d: uint64 = 0
+        if ms >= before:
+            d = ms - before
+        else:
+            d = before - ms
+        _s("; the clock was ")
+        _num(d / 1000, 1)
+        _c(46)
+        _num(d % 1000, 3)
+        if ms >= before:
+            _s(" s behind")
+        else:
+            _s(" s ahead")
+    rc: int32 = 0
+    if query != 0:
+        _s("; not set (-q)\n")
+    else:
+        ln2: uint64 = ln
+        ln = 0
+        saved: Array[160, uint8]
+        k = 0
+        while cast[uint64](k) < ln2:
+            saved[k] = line[k]
+            k = k + 1
+        _num(ms / 1000, 1)
+        _c(46)
+        _num(ms % 1000, 3)
+        fd: int32 = sys_open_write("/dev/time")
+        ok: uint32 = 0
+        if fd >= 0:
+            if sys_write(fd, &line[0], ln) > 0:
+                ok = 1
+            sys_close(fd)
+        k = 0
+        while cast[uint64](k) < ln2:
+            line[k] = saved[k]
+            k = k + 1
+        ln = ln2
+        if ok != 0:
+            _s("; set\n")
+        else:
+            _s("; the clock could NOT be set (/dev/time)\n")
+            rc = 1
+    sys_write(1, &line[0], ln)
+    return rc

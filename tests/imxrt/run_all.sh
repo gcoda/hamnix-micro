@@ -32,6 +32,9 @@
 #      checked bit for bit; the Music app                        (kitsys.sh)
 #  9b. the kit booted straight into runlevel 5 from the card: flick started
 #      while the panel is still being set up                  (kitboot5.sh)
+#  9c. the on-chip clock keeps the time across a restart: the kit's image
+#      with the SNVS model, whose battery the test carries from one
+#      emulator to the next                                    (rtc_test.py)
 #  10. what playback costs, in instructions under -icount     (audioload.sh)
 #  11. the USB device controller driver against the register model of the
 #      RT1062's controller: register level, the test playing core and
@@ -120,6 +123,7 @@ step t41mods python3 -I tests/pycompat/bench.py --dir tests/pycompat/ondev --elf
 step t41subshell python3 -I tests/shell/subshell_test.py --elf build/imxrt/t41mem-psram/hmicro.elf --img build/imxrt/t41bench/card.img --out build/imxrt/t41subshell
 step kitsys bash tests/imxrt/kitsys.sh
 step kitboot5 bash tests/imxrt/kitboot5.sh
+step rtc python3 -I tests/imxrt/rtc_test.py build/imxrt/kitsys $B
 step audioload bash tests/imxrt/audioload.sh
 step usbdc bash tests/imxrt/usbdctest.sh
 step usbsys bash tests/imxrt/usbsys.sh

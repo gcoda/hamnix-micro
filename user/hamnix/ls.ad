@@ -33,11 +33,13 @@ extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_close(fd: int32) -> int32
 extern def sys_stat_p9(path: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64) -> int64
+extern def hmicro_getenv(name: Ptr[uint8]) -> Ptr[uint8]
+from lib.tz import TzInfo, tz_parse, tz_offset, tz_civil
 from lib.p9 import (
     p9_listdir, p9_chan_dir_mode, p9_dir_decode_at,
     DIR_CUR_NAME, DIR_CUR_NAME_LEN,
     DIR_CUR_UID, DIR_CUR_UID_LEN,
-    DIR_CUR_MODE, DIR_CUR_LENGTH, DIR_CUR_QTYPE,
+    DIR_CUR_MODE, DIR_CUR_LENGTH, DIR_CUR_QTYPE, DIR_CUR_MTIME,
 )
 from lib.p9dir import P9_DMDIR
 from lib.9p.9p import P9_QTDIR
@@ -172,6 +174,79 @@ def render_mode(qtype: uint8, mode: uint32, out: Ptr[uint8]):
     out[10] = 0
 
 
+# ---- the date of a long line (Hamnix Micro, 2026-12-12) -----------------------
+# When the file was last written, in the zone ($TZ if this command has
+# one, else the kernel's, /dev/timezone: lib/tz.ad), as POSIX's ls -l shows
+# it: " Dec 12 14:30" for a time in the last half year, " Dec 12  2025" for
+# an older one or one in the future.  A file without a time (0: written
+# while the clock was not set, or on a file system that keeps none) gets
+# no date at all, so a system that never had its clock set lists as before.
+ls_zone: TzInfo
+ls_zone_ready: int32 = 0
+ls_now: int64 = 0
+
+
+def ls_time_setup():
+    ls_zone_ready = 1
+    z: Array[72, uint8]
+    ok: int32 = 0
+    e: Ptr[uint8] = hmicro_getenv("TZ")
+    if cast[uint64](e) != 0 and e[0] != 0:
+        if tz_parse(e, &ls_zone) == 0:
+            ok = 1
+    if ok == 0:
+        fd: int32 = sys_open("/dev/timezone")
+        if fd >= 0:
+            n: int64 = sys_read(fd, &z[0], 71)
+            sys_close(fd)
+            if n > 0:
+                z[cast[uint64](n)] = 0
+                if tz_parse(&z[0], &ls_zone) == 0:
+                    ok = 1
+    if ok == 0:
+        tz_parse("UTC0", &ls_zone)
+    fd2: int32 = sys_open("/dev/time")
+    if fd2 >= 0:
+        n2: int64 = sys_read(fd2, &z[0], 71)
+        sys_close(fd2)
+        k: uint64 = 0
+        while n2 > 0 and k < cast[uint64](n2) and z[k] >= 48 and z[k] <= 57:
+            ls_now = ls_now * 10 + cast[int64](z[k] - 48)
+            k = k + 1
+
+
+def ls_two(v: int32, pad: uint8):
+    b: Array[2, uint8]
+    b[0] = pad
+    if v >= 10:
+        b[0] = cast[uint8](48 + v / 10)
+    b[1] = cast[uint8](48 + v % 10)
+    sys_write(1, &b[0], 2)
+
+
+def ls_date(mtime: uint32):
+    if mtime == 0:
+        return
+    if ls_zone_ready == 0:
+        ls_time_setup()
+    t: int64 = cast[int64](mtime)
+    c: Array[8, int32]
+    tz_civil(t + cast[int64](tz_offset(&ls_zone, t, cast[Ptr[uint32]](0))), &c[0])
+    mon: Ptr[uint8] = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    sys_write(1, " ", 1)
+    sys_write(1, &mon[cast[uint64](c[1] - 1) * 3], 3)
+    sys_write(1, " ", 1)
+    ls_two(c[2], 32)
+    sys_write(1, " ", 1)
+    if ls_now != 0 and t <= ls_now + 3600 and ls_now - t < 15778800:
+        ls_two(c[3], 48)
+        sys_write(1, ":", 1)
+        ls_two(c[4], 48)
+    else:
+        sys_write(1, " ", 1)
+        write_dec(1, cast[uint64](c[0]))
+
+
 def ls_long(target: Ptr[char]) -> int32:
     # F10-6 followup: open the directory, flip into Dir-record mode,
     # read records back via sys_read. The dir-fd's read backing carries
@@ -184,14 +259,44 @@ def ls_long(target: Ptr[char]) -> int32:
         write_str(2, "\n")
         return 1
     if p9_chan_dir_mode(fd, 1, target) != 0:
-        # Backing doesn't support Dir-record mode yet. Fall back to the
-        # cheap line-stream path (which is the legacy ls behaviour).
+        # Backing doesn't support Dir-record mode yet.
+        # Hamnix Micro (2026-12-12): the names are listed and each one is
+        # asked about (stat), for a long line of each as `ls -l FILE`
+        # prints.  (Until then `ls -l DIR` printed the names alone.)
         sys_close(fd)
         n_fb: int64 = ls_listdir(target)
         if n_fb < 0:
             write_str(2, "ls: listdir failed\n")
             return 1
-        sys_write(1, &ls_buf[0], cast[uint64](n_fb))
+        pl: uint64 = 0
+        while target[pl] != 0 and pl < 250:
+            ls_path[pl] = cast[uint8](target[pl])
+            pl = pl + 1
+        if pl > 0 and ls_path[pl - 1] != 47:
+            ls_path[pl] = 47
+            pl = pl + 1
+        a: uint64 = 0
+        while a < cast[uint64](n_fb):
+            e: uint64 = a
+            while e < cast[uint64](n_fb) and ls_buf[e] != 10:
+                e = e + 1
+            if e >= ls_cap:
+                break                           # (a name the buffer cut)
+            ls_buf[e] = 0
+            if e > a and pl + (e - a) < 511:
+                j: uint64 = 0
+                while j <= e - a:
+                    ls_path[pl + j] = ls_buf[a + j]
+                    j = j + 1
+                if ls_kind(&ls_path[0]) >= 0:
+                    ls_line(&ls_buf[a])
+                else:
+                    write_str(1, &ls_buf[a])
+                    sys_write(1, "\n", 1)
+            a = e + 1
+        if ls_nomem != 0:
+            write_str(2, "ls: out of memory: the listing is NOT complete\n")
+            return 1
         return 0
     # Drain the Dir-record stream into ls_buf.
     total: uint64 = 0
@@ -226,6 +331,7 @@ def ls_long(target: Ptr[char]) -> int32:
             sys_write(1, "-", 1)
         sys_write(1, " ", 1)
         write_dec(1, DIR_CUR_LENGTH)
+        ls_date(DIR_CUR_MTIME)
         sys_write(1, "\t", 1)
         sys_write(1, &DIR_CUR_NAME[0], DIR_CUR_NAME_LEN)
         sys_write(1, "\n", 1)
@@ -237,6 +343,8 @@ def ls_long(target: Ptr[char]) -> int32:
 
 
 ls_st: Array[512, uint8]
+ls_path: Array[512, uint8]
+ls_mtime: uint32 = 0
 ls_qtype: uint8 = 0
 ls_mode: uint32 = 0
 ls_len: uint64 = 0
@@ -258,6 +366,7 @@ def ls_kind(path: Ptr[uint8]) -> int32:
     ls_qtype = ls_st[8]
     ls_mode = ls_u32(21)
     ls_len = cast[uint64](ls_u32(33)) | (cast[uint64](ls_u32(37)) << 32)
+    ls_mtime = ls_u32(29)
     nl: uint64 = cast[uint64](ls_st[41]) | (cast[uint64](ls_st[42]) << 8)
     ls_uid_off = 43 + nl + 2
     ls_uid_len = 0
@@ -281,6 +390,7 @@ def ls_line(name: Ptr[uint8]):
         sys_write(1, "-", 1)
     sys_write(1, " ", 1)
     write_dec(1, ls_len)
+    ls_date(ls_mtime)
     sys_write(1, "\t", 1)
     write_str(1, name)
     sys_write(1, "\n", 1)

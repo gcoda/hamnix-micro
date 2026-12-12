@@ -19,6 +19,7 @@ from kernel.printk.printk import printk0, printk1, printk2, printk3
 from kernel.proc import proc_spawn, proc_waitpid
 from drivers.tty.console import console_rx_enable
 from drivers.flash.flashfs import flashfs_start, flashfs_profile
+from drivers.timefiles import time_boot
 from fs.hvfs import vfs_card_home, vfs_open_stdio, vfs_open, vfs_write, vfs_close, vfs_mkdir, OWRITE, OTRUNC, OCREATE
 
 init_argv: Array[3, uint64]
@@ -74,6 +75,7 @@ def init_main(arg: uint64) -> int64:
             printk0("home: /home is in memory (no card): what is saved there is lost at a restart\n")
         else:
             printk0("home: /home is in memory (/sd/home could not be made on the card: is it full, is home a file?): what is saved there is lost at a restart\n")
+    time_boot()                         # the time zone: /etc/timezone (drivers/timefiles.ad)
     _usb_conf()                         # the USB port's functions, if /etc/usb.conf names them (docs/usb.md)
     # (the console stays cooked: the shell asks for raw mode itself, through
     # /dev/consctl, as any program that wants it does)

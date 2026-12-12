@@ -34,6 +34,7 @@ from kernel.printk.printk import (
 from fs.vfs_mount import vfs_mount_fat
 from mm.slab import kmalloc, kfree
 from kernel.sched.core import current_task_uid
+from drivers.rtc.cmos import rtc_fat_now, rtc_fat_to_unix
 
 extern def memcpy(dst: Ptr[uint8], src: Ptr[uint8], n: uint64) -> Ptr[uint8]
 
@@ -872,6 +873,33 @@ def fat_listdir(path: Ptr[char], buf: Ptr[uint8],
     return cast[int64](pos)
 
 
+def fat_stat(path: Ptr[char], out_cluster: Ptr[uint64], out_size: Ptr[uint64],
+             out_is_dir: Ptr[uint32], out_mtime: Ptr[uint32]) -> int32:
+    # Hamnix Micro (2026-12-12): what `path` is, with one walk: 1 and its
+    # first cluster, size, whether it is a directory, and when it was last
+    # written (seconds since 1970 through the zone, FAT's being local
+    # time; 0: the entry has no date, or the date a file gets while the
+    # clock is not set).  0: not there.  "" is the volume's root.
+    out_cluster[0] = fat_root_cluster
+    out_size[0] = 0
+    out_is_dir[0] = 1
+    out_mtime[0] = 0
+    if path[0] == 0:
+        return 1
+    leaf: Array[256, uint8]
+    parent_cluster: uint64 = _fat_resolve_parent_dir(path, &leaf[0])
+    if parent_cluster == 0:
+        return 0
+    if leaf[0] == 0:
+        return 1                                # "dir/": the directory itself
+    d_lba: uint64 = 0
+    d_off: uint64 = 0
+    if _fat_find_leaf(parent_cluster, &leaf[0], &d_lba, &d_off, out_cluster, out_size, out_is_dir) == 0:
+        return 0
+    out_mtime[0] = rtc_fat_to_unix(_fd_wdate, _fd_wtime)
+    return 1
+
+
 def fat_open(name: Ptr[char]) -> int32:
     # Look up the path under /mnt/ (caller has already stripped the
     # prefix) and allocate an open-file slot for it. Returns slot
@@ -1164,6 +1192,16 @@ def _fat_write_dir_entry(lba: uint64, off: uint64, name83: Ptr[uint8],
     # Read-modify-write a 32-byte directory entry at (lba, off). The
     # rest of the sector — sibling entries — is preserved. Returns 0
     # on success, -1 on I/O error.
+    # Its times (2026-12-12; they were all zero, "1980-00-00"), from the
+    # system clock in the zone's local time, which is what FAT keeps
+    # (drivers/rtc/cmos.ad rtc_fat_now):
+    #  - a new entry (the slot held another name, or none): created,
+    #    written and last used now.  While the clock is not set that is
+    #    FAT's first day, 1980-01-01 00:00:00: a date every system reads
+    #    and one no clock that was ever set gives.
+    #  - the same name written again (the file grew, was truncated, was
+    #    written to): its creation time stays; written and last used now,
+    #    or, while the clock is not set, left as they were.
     if blk_read_sectors(fat_blockdev_slot, lba, 1,
                         &fat_sector_buf[0]) != 0:
         return -1
@@ -1172,27 +1210,33 @@ def _fat_write_dir_entry(lba: uint64, off: uint64, name83: Ptr[uint8],
     # The same name rewritten (a write that grew the file): its case flags
     # (byte 12, _fat_set_case) stay.
     keep: uint8 = ep[12]
+    fresh: uint32 = 0
     i: uint64 = 0
     while i < 11:
         if ep[i] != name83[i]:
             keep = 0
+            fresh = 1
         ep[i] = name83[i]
         i = i + 1
     ep[11] = attr
-    # Bytes 12..19: reserved / case / creation time — zero them.
-    j: uint64 = 12
-    while j < 20:
-        ep[j] = 0
-        j = j + 1
     ep[12] = keep & 0x18
+    fdate: uint16 = 0
+    ftime: uint16 = 0
+    tenth: uint8 = 0
+    known: uint32 = rtc_fat_now(&fdate, &ftime, &tenth)
+    if fresh != 0:
+        # 0x0D: creation time's 10 ms; 0x0E, 0x10: creation time and date
+        ep[13] = tenth
+        _write_u16_le(cast[Ptr[uint8]](e + 14), ftime)
+        _write_u16_le(cast[Ptr[uint8]](e + 16), fdate)
+    if fresh != 0 or known != 0:
+        # 0x12: last access date; 0x16, 0x18: write time and date
+        _write_u16_le(cast[Ptr[uint8]](e + 18), fdate)
+        _write_u16_le(cast[Ptr[uint8]](e + 22), ftime)
+        _write_u16_le(cast[Ptr[uint8]](e + 24), fdate)
     # 0x14: high 16 bits of first cluster.
     _write_u16_le(cast[Ptr[uint8]](e + 20),
                   cast[uint16]((cluster >> 16) & 0xFFFF))
-    # 0x16..0x19: write time / date — zero (no RTC plumbing here).
-    ep[22] = 0
-    ep[23] = 0
-    ep[24] = 0
-    ep[25] = 0
     # 0x1A: low 16 bits of first cluster.
     _write_u16_le(cast[Ptr[uint8]](e + 26),
                   cast[uint16](cluster & 0xFFFF))
@@ -1257,6 +1301,8 @@ _fd_lfn_lba: Array[20, uint64]
 _fd_lfn_off: Array[20, uint64]
 _fd_nlfn: uint64 = 0
 _fd_name83: Array[11, uint8]
+_fd_wtime: uint16 = 0                   # the entry's write time and date
+_fd_wdate: uint16 = 0
 _fd_run_lba: Array[20, uint64]          # the LFN slots seen so far in the scan
 _fd_run_off: Array[20, uint64]
 
@@ -1321,6 +1367,8 @@ def _fat_find_leaf(dir_cluster: uint64, leaf: Ptr[uint8],
                         out_is_dir[0] = cast[uint32]((attr & 0x10) != 0)
                         out_lba[0] = lba
                         out_off[0] = ei * 32
+                        _fd_wtime = _read_u16_le(cast[Ptr[uint8]](cast[uint64](entry) + 22))
+                        _fd_wdate = _read_u16_le(cast[Ptr[uint8]](cast[uint64](entry) + 24))
                         k: uint64 = 0
                         while k < 11:
                             _fd_name83[k] = entry[k]
@@ -1708,8 +1756,15 @@ def _fat_write_op(path: Ptr[char], src: Ptr[uint8], pos: uint64,
                 break
             cluster = cast[uint64](nxt)
             off_in_cluster = 0
-    # Update the directory entry's size if the write grew the file.
-    if end_off > size:
+    # Update the directory entry: its size if the write grew the file, and
+    # its write time (which only a set clock gives: a write that neither
+    # grows the file nor has a time to record leaves the entry alone).
+    wd: uint16 = 0
+    wt: uint16 = 0
+    w10: uint8 = 0
+    if end_off > size or rtc_fat_now(&wd, &wt, &w10) != 0:
+        if end_off < size:
+            end_off = size
         if _fat_write_dir_entry(d_lba, d_off, &target83[0],
                                 0x20, first, end_off) != 0:
             return cast[int64](written)

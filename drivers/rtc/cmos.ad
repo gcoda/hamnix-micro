@@ -1,27 +1,175 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
-# Hamnix Micro -- wall-clock time under the name Hamnix code expects.
+# Hamnix Micro -- wall-clock time under the name Hamnix code expects (Hamnix
+# reads the PC's CMOS clock here).
 #
-# Hamnix reads the PC's CMOS clock here.  The emulated board has no clock that
-# Hamnix Micro drives yet, so time is a fixed epoch plus the uptime; the i.MX RT's
-# SNVS real-time clock replaces this on the target.  rtc_set_unix_time() lets
-# a console command or a test set it.
+# The system clock is a base, the Unix time in milliseconds at which the
+# kernel's own clock (sched_now, milliseconds since start) was 0, plus that
+# clock.  It is NOT SET until somebody sets it (rtc_is_set): a write to
+# /dev/time or /proc/realtime (date -s, setdate, sntp: drivers/timefiles.ad),
+# or, at boot, a board's clock chip that holds a time (rtc_hw_register: the
+# Teensy 4.1's SNVS, soc/imxrt1062/snvs.ad).  Setting the system clock sets
+# the clock chip too, so the time is there after a restart.  While the
+# clock is not set, files get no time (tmpfs, flash) or FAT's first day (the
+# card: see rtc_fat_now), `date` says so, and /dev/time reads 0.
+#
+# The time zone (2026-12-12) is a POSIX TZ string (lib/tz.ad), the line of
+# /etc/timezone, which the kernel is given at boot and through
+# /dev/timezone.  The kernel needs it for one thing: a FAT volume keeps
+# local time, so the card's file times are written and read through it.
 
-from kernel.sched.core import sched_now
+from kernel.sched.core import sched_now, sched_now_us
+from lib.tz import TzInfo, tz_parse, tz_offset, tz_civil, tz_from_civil, tz_local_to_utc
 
-rtc_base: int64 = 1795651200           # 2026-11-26 00:00:00 UTC
-
-
-# 0 until somebody has set the clock: no board has a clock Hamnix Micro reads yet,
-# so until then the time is a made-up epoch plus the uptime (file times use
-# it), and /proc/realtime says "unavailable" rather than show it as a date.
+rtc_base: int64 = 1795651200           # (seconds; 2026-11-26 00:00:00 UTC: what rtc_read_unix_time counts from while the clock is not set)
+rtc_base_ms: int64 = 0                  # the Unix time in ms when sched_now() was 0 (when set)
 rtc_is_set: uint32 = 0
 
+# A clock chip that keeps the time while the system is off: read gives
+# seconds since 1970 or a negative number (it holds no time); set returns 0.
+rtc_hw_have: uint32 = 0
+rtc_hw_read: Fn[int64]
+rtc_hw_set: Fn[int32, int64]
+RTC_SANE: int64 = 1767225600            # 2026-01-01: a clock chip that says less was never set
 
-def rtc_set_unix_time(t: int64):
-    rtc_base = t - cast[int64](sched_now() / 1000)
+rtc_zone: TzInfo
+rtc_zone_text: Array[64, uint8]
+rtc_zone_ready: uint32 = 0
+
+
+def _rtc_take(ms: int64):
+    rtc_base_ms = ms - cast[int64](sched_now())
+    rtc_base = rtc_base_ms / 1000
     rtc_is_set = 1
 
 
+# Set the system clock, and the clock chip if the board has one.
+def rtc_set_unix_ms(ms: int64):
+    _rtc_take(ms)
+    if rtc_hw_have != 0:
+        f: Fn[int32, int64] = rtc_hw_set
+        f(ms / 1000)
+
+
+def rtc_set_unix_time(t: int64):
+    rtc_set_unix_ms(t * 1000)
+
+
+# Seconds since 1970.  While the clock is not set this is a made-up day
+# plus the uptime (rtc_is_set says which).
 def rtc_read_unix_time() -> int64:
+    if rtc_is_set != 0:
+        return (rtc_base_ms + cast[int64](sched_now())) / 1000
     return rtc_base + cast[int64](sched_now() / 1000)
+
+
+# Nanoseconds since 1970 (0 while the clock is not set).
+def rtc_read_unix_ns() -> int64:
+    if rtc_is_set == 0:
+        return 0
+    return (rtc_base_ms * 1000 + cast[int64](sched_now_us())) * 1000
+
+
+# A board's clock chip.  If it holds a time the system clock is set from
+# it (returns 1); if not, the clock stays unset until somebody sets it,
+# which then sets the chip.
+def rtc_hw_register(rd: Fn[int64], wr: Fn[int32, int64]) -> uint32:
+    rtc_hw_read = rd
+    rtc_hw_set = wr
+    rtc_hw_have = 1
+    t: int64 = rd()
+    if t < RTC_SANE:
+        return 0
+    _rtc_take(t * 1000)
+    return 1
+
+
+# ---- the zone ----------------------------------------------------------------
+def _rtc_zone_default():
+    rtc_zone_text[0] = 85                   # "UTC0"
+    rtc_zone_text[1] = 84
+    rtc_zone_text[2] = 67
+    rtc_zone_text[3] = 48
+    rtc_zone_text[4] = 0
+    tz_parse(&rtc_zone_text[0], &rtc_zone)
+    rtc_zone_ready = 1
+
+
+# The zone from a TZ string (it ends at a NUL, a line feed or a blank; 63
+# bytes at most).  0, or -1 when it is not one (the zone stays as it was).
+def rtc_zone_set(s: Ptr[uint8]) -> int32:
+    if rtc_zone_ready == 0:
+        _rtc_zone_default()
+    n: uint32 = 0
+    while s[n] != 0 and s[n] != 10 and s[n] != 13 and s[n] != 32:
+        n = n + 1
+        if n > 62:
+            return -1
+    z: TzInfo
+    t: Array[64, uint8]
+    i: uint32 = 0
+    while i < n:
+        t[i] = s[i]
+        i = i + 1
+    t[n] = 0
+    if n == 0 or tz_parse(&t[0], &z) != 0:
+        return -1
+    tz_parse(&t[0], &rtc_zone)
+    i = 0
+    while i <= n:
+        rtc_zone_text[i] = t[i]
+        i = i + 1
+    return 0
+
+
+def rtc_zone_str() -> Ptr[uint8]:
+    if rtc_zone_ready == 0:
+        _rtc_zone_default()
+    return &rtc_zone_text[0]
+
+
+# ---- FAT's dates and times, which are local time -----------------------------
+# date: bits 15-9 the year from 1980, 8-5 the month, 4-0 the day; time: bits
+# 15-11 the hour, 10-5 the minute, 4-0 the second / 2; tenth: the odd
+# second and its hundredths (0-199), kept for the creation time only.
+#
+# Now, as the zone has it.  Returns 1.  While the clock is not set: 0, and
+# what is filled in is FAT's first day, 1980-01-01 00:00:00: a date every
+# system reads, and one no clock that was ever set shows (a file made
+# before the clock was set says so).  Years past 2107 are not FAT's.
+def rtc_fat_now(date: Ptr[uint16], time: Ptr[uint16], tenth: Ptr[uint8]) -> uint32:
+    date[0] = 0x0021
+    time[0] = 0
+    tenth[0] = 0
+    if rtc_is_set == 0:
+        return 0
+    if rtc_zone_ready == 0:
+        _rtc_zone_default()
+    ms: int64 = rtc_base_ms + cast[int64](sched_now())
+    t: int64 = ms / 1000
+    c: Array[8, int32]
+    tz_civil(t + cast[int64](tz_offset(&rtc_zone, t, cast[Ptr[uint32]](0))), &c[0])
+    if c[0] < 1980 or c[0] > 2107:
+        return 0
+    date[0] = cast[uint16](((c[0] - 1980) << 9) | (c[1] << 5) | c[2])
+    time[0] = cast[uint16]((c[3] << 11) | (c[4] << 5) | (c[5] / 2))
+    tenth[0] = cast[uint8]((c[5] % 2) * 100 + cast[int32]((ms % 1000) / 10))
+    return 1
+
+
+# A FAT date and time as seconds since 1970 (UTC, through the zone); 0 for
+# no date (a zero date field, as entries written before 2026-12-12 have),
+# for one that is no date, and for FAT's first day with time 0, which is
+# what a file gets while the clock is not set.
+def rtc_fat_to_unix(date: uint16, time: uint16) -> uint32:
+    d: int64 = cast[int64](date & 31)
+    m: int64 = cast[int64]((date >> 5) & 15)
+    y: int64 = cast[int64](date >> 9) + 1980
+    if d == 0 or m == 0 or m > 12:
+        return 0
+    if date == 0x0021 and time == 0:
+        return 0
+    if rtc_zone_ready == 0:
+        _rtc_zone_default()
+    local: int64 = tz_from_civil(y, m, d, cast[int64](time >> 11), cast[int64]((time >> 5) & 63), cast[int64](time & 31) * 2)
+    return cast[uint32](tz_local_to_utc(&rtc_zone, local))

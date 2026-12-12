@@ -20,6 +20,8 @@ from kernel.start import hmicro_start
 from kernel.fault import hmicro_fault
 from kernel.print import kputs, kputc, kput_u64, kput_hex32
 from soc.imxrt.reg import reg_rd, m_iomuxc, m_ccm, m_analog, m_gpr, m_unmodelled, m_unmodelled_addr
+from soc.imxrt1062.snvs import snvs_gates, snvs_read, snvs_set, snvs_timeouts
+from tests.imxrt.models.snvs_model import msn_reset, msn_wr, msn_lpcr, msn_ms, msn_bad, msn_sets, msn_tear, msn_lag, msn_ungated
 from soc.imxrt.delay import model_time_us, delay_us
 from tests.imxrt.models.lpuart_model import mu_reset_all, mu_rx_inject, mu_irq, mu_baud_hz, mu_wire, mu_wire_n, mu_tx_lost, mu_stuck, mu_cfg, mu_ctrl, mu_fifo, mu_baud, mu_flags, mu_tick
 from tests.imxrt.models.lpi2c_model import mi_reset_all, mi_mem, mi_busy, mi_log, mi_log_n, mi_nack_autostop, mi_arb_lose, mi_stall, mi_mcr, mi_mccr0, mi_cfg, mi_starts, mi_stops, mi_txn, mi_tx_lost
@@ -665,6 +667,60 @@ def test_trng():
     tm_dead = 0
 
 
+# The on-chip clock (soc/imxrt1062/snvs.ad) against
+# tests/imxrt/models/snvs_model.ad.
+snvs_bat: Array[4, uint32]
+
+
+def test_snvs():
+    m_ccm[0x7C >> 2] = 0
+    snvs_bat[0] = 0
+    msn_reset(&m_ccm[0x7C >> 2], &snvs_bat[0])
+    snvs_gates()
+    check(cast[uint32]((m_ccm[0x7C >> 2] & 0xF0000000) == 0xF0000000), "snvs: the gates of CCGR5 CG14 and CG15 are opened")
+    check(cast[uint32](snvs_read() == -1 and msn_sets == 0), "snvs: a counter that was never started holds no time (-1), and reading does not start it")
+    # the power button's and the PMIC's bits of LPCR must stay
+    msn_wr(0x38, 0x00000A60)
+    t0: uint64 = model_time_us
+    check(cast[uint32](snvs_set(1797085800) == 0 and msn_bad == 0 and msn_sets == 1 and (msn_lpcr & 0xFFFFFFFE) == 0x00000A60 and (msn_lpcr & 1) == 1),
+          "snvs: set: the counter stopped and waited for, written while it stood, started and waited for; the other bits of LPCR as they were")
+    check(cast[uint32](model_time_us - t0 < 1000), "snvs: ... in under a model millisecond of waiting")
+    check(cast[uint32](snvs_read() == 1797085800), "snvs: read: the seconds that were set (the 47-bit count >> 15)")
+    msn_ms = msn_ms + 5000
+    check(cast[uint32](snvs_read() == 1797085805), "snvs: five seconds of the model's time later: five more")
+    msn_ms = msn_ms + 999
+    check(cast[uint32](snvs_read() == 1797085805), "snvs: 999 ms more: the same second")
+    msn_ms = msn_ms + 1
+    msn_tear = 1
+    check(cast[uint32](snvs_read() == 1797085806 and msn_tear == 0), "snvs: a reading of the two registers across a carry is noticed and read again")
+    check(cast[uint32](snvs_bat[0] == 0x534E5653 and (snvs_bat[1] & 1) == 1), "snvs: (the model's battery holds the domain)")
+    # set while it runs, to a time past 2038 (more than 31 bits of seconds)
+    check(cast[uint32](snvs_set(4102444800) == 0 and msn_bad == 0 and snvs_read() == 4102444800), "snvs: set again while it runs, to 2100-01-01: nothing written to a running counter; 33 bits of seconds come back")
+    # a system that restarts: the domain kept its registers
+    snvs_set(1797085800)
+    msn_ms = msn_ms + 3000
+    snvs_read()
+    keep1: uint32 = snvs_bat[1]
+    keep2: uint32 = snvs_bat[2]
+    keep3: uint32 = snvs_bat[3]
+    msn_reset(&m_ccm[0x7C >> 2], &snvs_bat[0])
+    check(cast[uint32](snvs_bat[1] == keep1 and snvs_bat[2] == keep2 and snvs_bat[3] == keep3 and snvs_read() == 1797085803 and msn_sets == 0),
+          "snvs: after a restart (the model's registers from its battery) the counter is read without being set: the time went on")
+    # a domain that lost its power
+    snvs_bat[0] = 0
+    msn_reset(&m_ccm[0x7C >> 2], &snvs_bat[0])
+    check(cast[uint32](snvs_read() == -1), "snvs: after the battery was lost: no time again")
+    # a bit that never follows
+    snvs_set(1797085800)
+    msn_lag = 0x7FFFFFFF
+    t0 = model_time_us
+    e0: uint32 = snvs_timeouts
+    check(cast[uint32](snvs_set(1797085900) == -1 and snvs_timeouts == e0 + 1 and msn_bad == 0 and model_time_us - t0 >= 100000 and model_time_us - t0 < 110000),
+          "snvs: SRTC_ENV that never follows: given up after 100 ms, counted, the counter not written")
+    check(cast[uint32](msn_ungated == 0), "snvs: nothing was touched with the clock gates off")
+    msn_lag = 3
+
+
 def main() -> int32:
     kputs("\nHamnix Micro i.MX RT driver test (register models, QEMU mps2-an500)\n")
     test_lpuart()
@@ -674,6 +730,7 @@ def main() -> int32:
     test_lpspi()
     test_mqs()
     test_trng()
+    test_snvs()
     check(cast[uint32](m_unmodelled == 0), "every register access was to a modelled block")
     if m_unmodelled != 0:
         kputs("unmodelled access at ")

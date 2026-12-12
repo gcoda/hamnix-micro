@@ -128,7 +128,7 @@ from board.config import TMPFS_MAX_FILES, TMPFS_CHUNK_SIZE, TMPFS_MAX_CHUNKS, TM
 # mtime, judges the index file stale, and DROPS it as a download source
 # -> "Can't find a source to download version". A stable mtime fixes the
 # cross-invocation index<->source binding.
-from drivers.rtc.cmos import rtc_read_unix_time
+from drivers.rtc.cmos import rtc_read_unix_time, rtc_is_set
 # Per-backend errstr: tmpfs failure sites pass a literal "tmpfs: <reason>"
 # to set_current_errstr so SYS_ERRSTR consumers (errstr(2), userland
 # perror) can identify the failing backend.
@@ -1047,6 +1047,10 @@ def _tmpfs_now() -> uint64:
     # falls back to 0 rather than inventing a bogus advancing time — the
     # WHOLE POINT is a value that does NOT change between two stats of an
     # unchanged file, so a stable 0 is strictly better than jiffies.
+    # Hamnix Micro (2026-12-12): while the clock is not set a file has no
+    # time (0; ls -l shows none), not the made-up day plus the uptime.
+    if rtc_is_set == 0:
+        return 0
     t: int64 = rtc_read_unix_time()
     if t < 0:
         return 0
