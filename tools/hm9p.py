@@ -7,8 +7,9 @@ library only.
 
     hm9p.py ls /                        the device's files, in one line
     hm9p.py mount ~/hm                  ... as a directory of this PC (FUSE, no root)
+    hm9p.py --ssh hamnix@192.168.7.2 ls /       ... over the network, through ssh (encrypted)
 
-With no --tty, --cmd, --tcp or --bridge the device is looked for: the
+With no --tty, --cmd, --tcp, --ssh or --bridge the device is looked for: the
 serial port of a plugged-in Hamnix Micro whose USB interface is named
 "Hamnix Micro 9P", which is there when the device's USB port offers its 9P
 line (on the device: `usb set serial 9p`, which serves /; or `exportfs
@@ -41,6 +42,19 @@ Several commands can be given in one session, separated by a lone `--`.
                (`hmterm.py --tty ... --9p PATH`), which shares the console
                line between its terminal and this: nothing is typed, the
                shell there is not disturbed.
+--ssh HOST     instead of --tty: 9P through the device's ssh server (docs/9p.md,
+               "9P through ssh").  This PC's ssh logs in to HOST ([user@]name
+               or address, as you would type it to ssh: any user name, the
+               key decides) and runs `exportfs -r /` there; 9P is spoken to
+               that program's input and output, so everything on the
+               network is inside ssh: encrypted, the device known by its
+               host key, you by a key listed in its
+               /etc/ssh/authorized_keys.  Every command works, mount too;
+               --root DIR exports DIR.  The device needs netd and its ssh
+               listener (the default); nothing is typed at its console.
+--ssh-opt OPT  with --ssh: an option for ssh, before HOST (repeat it:
+               --ssh-opt -p --ssh-opt 2222 --ssh-opt -i --ssh-opt KEYFILE).
+               $HM9P_SSH names another ssh program.
 --no-start     exportfs is already serving (do not type the command)
 --raw          the line carries nothing but 9P: the USB port's 9P line of a
                device whose USB functions include 9p (`usb set serial 9p`;
@@ -150,10 +164,25 @@ class Transport:
         return t
 
     @classmethod
-    def command(cls, argv):
+    def command(cls, argv, stderr=subprocess.DEVNULL):
         p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, bufsize=0)
+                             stderr=stderr, bufsize=0)
         return cls(p.stdout.fileno(), p.stdin.fileno(), p)
+
+    @classmethod
+    def ssh(cls, host, opts=(), root="/"):
+        """9P through the device's ssh server: this PC's ssh runs `exportfs
+        -r ROOT` on the device (an exec request: the device's shell starts
+        it on two pipes, no terminal) and its input and output are the 9P
+        line.  ssh's own messages (a refused key, a changed host key, a
+        password prompt) go to this program's standard error and terminal."""
+        if any(c in root for c in "'\n\r"):
+            raise P9Error("--root: a name without quotes or line ends")
+        prog = os.environ.get("HM9P_SSH", "ssh")
+        try:
+            return cls.command([prog] + list(opts) + ["-T", "--", host, "exportfs -r '%s'" % root], stderr=None)
+        except OSError as e:
+            raise P9Error("cannot start %s: %s" % (prog, e))
 
     def write(self, data):
         while data:
@@ -226,12 +255,14 @@ class Client:
     authenticates first (Tauth, the device's challenge signed with the key:
     lib/auth9p.ad)."""
 
-    def __init__(self, tr, msize=8192, key=None, uname=b"pc"):
+    def __init__(self, tr, msize=8192, key=None, uname=b"pc", first=10.0):
+        # first: seconds the answer to Tversion may take (through ssh the
+        # login comes before it)
         self.tr = tr
         self.nextfid = 1
         self.calls = 0
         self.iounit = 0                 # of the last open or create (0: msize - 24)
-        r = self._rpc(TVERSION, struct.pack("<I", msize) + _s(b"9P2000"), tag=0xFFFF)
+        r = self._rpc(TVERSION, struct.pack("<I", msize) + _s(b"9P2000"), tag=0xFFFF, timeout=first)
         self.msize, = struct.unpack_from("<I", r, 0)
         vl, = struct.unpack_from("<H", r, 4)
         if r[6:6 + vl] != b"9P2000":
@@ -547,7 +578,8 @@ def listen(tr, where):
 
 
 def main(argv):
-    tty = cmd = tcp = unix = where = key = None
+    tty = cmd = tcp = unix = where = key = ssh = None
+    ssh_opts = []
     baud, root, start, idle, raw = 115200, "/", True, None, False
     i = 0
     while i < len(argv) and argv[i].startswith("--") and argv[i] != "--":
@@ -565,6 +597,12 @@ def main(argv):
             i += 2
         elif argv[i] == "--bridge":
             unix = argv[i + 1]
+            i += 2
+        elif argv[i] == "--ssh" and i + 1 < len(argv):
+            ssh = argv[i + 1]
+            i += 2
+        elif argv[i] == "--ssh-opt" and i + 1 < len(argv):
+            ssh_opts.append(argv[i + 1])
             i += 2
         elif argv[i] == "--root":
             root = argv[i + 1]
@@ -591,6 +629,30 @@ def main(argv):
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import hmcpu
         return hmcpu.main(argv[i + 1:], where=tcp, key=key)
+    if ssh is not None:
+        # 9P through ssh: nothing but 9P on ssh's pipes; the login is ssh's
+        if [tty, cmd, tcp, unix].count(None) != 4 or i >= len(argv) or where or key or raw or ssh.startswith("-"):
+            raise SystemExit("hm9p: --ssh HOST takes --root and --ssh-opt, and commands (the key is ssh's: --ssh-opt -i --ssh-opt FILE)")
+        tr = None
+        try:
+            tr = Transport.ssh(ssh, ssh_opts, root)
+            run_commands(Client(tr, first=180.0), argv[i:])
+            tr.close()
+            return 0
+        except (OSError, P9Error) as e:
+            st = None
+            if tr is not None:
+                tr.close()
+                st = tr.proc.poll()
+            if st not in (None, 0):
+                sys.stderr.write("hm9p: ssh %s ended with status %d before 9P was done (%s)\n" % (ssh, st, e))
+            else:
+                sys.stderr.write("hm9p: %s\n" % e)
+            return 1
+        except KeyboardInterrupt:
+            if tr is not None:
+                tr.close()
+            return 130
     if [tty, cmd, tcp, unix].count(None) == 4 and (i < len(argv) or where):
         # no transport named: the plugged-in device's USB 9P line
         ports = find_9p_port()

@@ -1448,14 +1448,17 @@ cat $B/mux.txt
 nm="$(grep -c '^\[mux\] ok: ' $B/mux.txt)"
 [ $mrc -eq 0 ] && [ "$nm" = 33 ] && ok "mux: the shared console line: $nm checks" || bad "mux: the shared console line: status $mrc, $nm of 33 checks ok"
 
-echo "[test] === 9c. 9P across machines over TCP: network mounts and cpu (tests/9p/net9p_test.py, tools/hm9pd.py, tools/hmcpu.py)"
+echo "[test] === 9c. 9P across machines over TCP: network mounts and cpu; 9P through ssh (tests/9p/net9p_test.py, tools/hm9pd.py, tools/hmcpu.py, tools/hm9p.py --ssh)"
 # The board's LAN9118 on QEMU's user-mode network (no root: the PC's
 # 127.0.0.1 is 192.168.7.1 to the device); netd, raw streams, the kernel's
 # 9P client over TCP, fauth, cpu -R with the PC's tree at /mnt/term.
 python3 -I tests/9p/net9p_test.py --qemu "$QEMU $QFLAGS -kernel $B/hmicro.elf" $B $B/net9p > $B/net9p.txt 2>&1; nrc=$?
 cat $B/net9p.txt
 nn="$(grep -c '^\[net9p\] ok: ' $B/net9p.txt)"
-[ $nrc -eq 0 ] && [ "$nn" = 29 ] && ok "net9p: network mounts and cpu over TCP: $nn checks" || bad "net9p: network mounts and cpu over TCP: status $nrc, $nn of 29 checks ok"
+# (an image with /bin/ssh, the Cortex-M7 board's: an ssh session, 4 checks,
+# and 9P through ssh, tools/hm9p.py --ssh, 6 checks, when this PC has ssh)
+wn=29; [ -e $B/user/ssh ] && command -v ssh >/dev/null && wn=39
+[ $nrc -eq 0 ] && [ "$nn" = $wn ] && ok "net9p: network mounts and cpu over TCP: $nn checks" || bad "net9p: network mounts and cpu over TCP: status $nrc, $nn of $wn checks ok"
 fi
 if want 10; then
 echo "[test] === 10. out of memory: / filled until the kernel refuses, a burst of background jobs; the session goes on"

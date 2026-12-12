@@ -116,6 +116,10 @@ address:
 | 564 | 127.0.0.1:5640 (`--9p-port N`) | `exportfs -a -n /`: `tools/hm9p.py --tcp 127.0.0.1:5640 --raw --key KEY ls /` |
 | 17013 | 127.0.0.1:17013 (`--cpu-port N`) | `cpu -R`: `tools/hm9p.py --tcp 127.0.0.1:17013 --key KEY cpu` |
 
+Its files through ssh, encrypted, without the 9P port
+([`9p.md`](9p.md), "The device's files over the network, through ssh"):
+`tools/hm9p.py --ssh hamnix@127.0.0.1 --ssh-opt -p --ssh-opt 2222 ls /`.
+
 All three take only callers whose ed25519 public key is listed in the
 system's `/etc/ssh/authorized_keys`, which is empty at the first start
 (other users of the PC can reach 127.0.0.1 too). Put a key there from

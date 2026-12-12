@@ -28,8 +28,10 @@ device's signature (none, a key not listed, the right key: fauth); cpu -c
 device does not know refused, an interactive session (typed commands,
 Ctrl-C ends a running program, exit status), the device proving itself to
 the PC (fauth with its key) and failing to with a key the PC does not
-know; a plain program as a raw listener (cat as an echo server); nothing
-left running afterwards.  Throwaway keys are made in OUT.
+know; a plain program as a raw listener (cat as an echo server); where
+the image has /bin/ssh: an ssh session, and 9P through ssh (tools/hm9p.py
+--ssh: the tree read, a file of every byte value there and back, --root, a
+key not listed refused); nothing left running afterwards.  Throwaway keys are made in OUT.
 Prints "[net9p] ok:" / "FAIL:" lines; exit status 1 on any failure, 77
 when the emulator (Renode, passt) is not there.
 """
@@ -286,6 +288,55 @@ def ssh_session(kd, port, slow):
     check(ok4 and rc == 4, "ssh: Ctrl-D on an empty line ends the session's shell and the session, with the last command's status, 4 (%s)" % rc)
 
 
+def ssh_9p(con, kd, port, out, slow):
+    """9P through the device's ssh server (docs/9p.md, "9P through ssh"):
+    tools/hm9p.py --ssh runs `exportfs -r` on the device through this PC's
+    OpenSSH and speaks 9P to its input and output."""
+    if shutil.which("ssh") is None:
+        info("no ssh client on this PC: 9P through ssh is not tried")
+        return
+    so = ["-p", str(port), "-F", "/dev/null", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+          "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=120"]
+
+    def hm(key, *words, root=None):
+        argv = [sys.executable, "-I", os.path.join(ROOT, "tools/hm9p.py"), "--ssh", "hamnix@127.0.0.1"]
+        for o in so + ["-i", os.path.join(kd, key)]:
+            argv += ["--ssh-opt", o]
+        if root:
+            argv += ["--root", root]
+        try:
+            p = subprocess.run(argv + list(words), stdin=subprocess.DEVNULL, capture_output=True, timeout=600 * slow)
+        except subprocess.TimeoutExpired as e:
+            return None, e.stdout or b"", (e.stderr or b"").decode("latin-1")
+        return p.returncode, p.stdout, p.stderr.decode("latin-1")
+    rc, o, e = hm("pc", "cat", "/proc/version", "--", "ls", "/")
+    names = o.decode("latin-1").split("\n")
+    check(rc == 0 and names[0].startswith("Hamnix Micro") and "bin" in " ".join(names[1:]).split() and "proc" in " ".join(names[1:]).split(),
+          "9P through ssh: tools/hm9p.py --ssh hamnix@HOST cat /proc/version -- ls /: the device's tree, through its ssh server (%r %r)" % (names[:1], e.strip()[-200:]))
+    blob = bytes((i * 197 + 11) & 255 for i in range(20000)) + b"\r\n\x00\xff\x04\x03\x1a\r\n"
+    src, back = os.path.join(out, "ssh9p.src"), os.path.join(out, "ssh9p.back")
+    open(src, "wb").write(blob)
+    if os.path.exists(back):
+        os.unlink(back)
+    rc, o, e = hm("pc", "put", src, "/tmp/ssh9p.bin", "--", "get", "/tmp/ssh9p.bin", back, "--", "stat", "/tmp/ssh9p.bin")
+    try:
+        got = open(back, "rb").read()
+    except OSError:
+        got = None
+    check(rc == 0 and got == blob, "9P through ssh: %d bytes of every value written to the device and read back are the same: ssh's exec channel passes them unchanged both ways (%r)"
+          % (len(blob), e.strip()[-200:]))
+    t = con.sh("wc -c /tmp/ssh9p.bin ; rm /tmp/ssh9p.bin", 60 * slow)
+    check(t is not None and re.search(r"^%d " % len(blob), t, re.M) is not None, "... and the file on the device has that length")
+    rc, o, e = hm("pc", "cat", "/version", root="/proc")
+    check(rc == 0 and o.decode("latin-1").startswith("Hamnix Micro"), "9P through ssh: --root /proc exports that directory (cat /version) (%r)" % e.strip()[-200:])
+    rc, o, e = hm("other", "cat", "/proc/version")
+    check(rc == 1 and not o and "hm9p: ssh hamnix@127.0.0.1 ended with status 255" in e,
+          "9P through ssh: a key the device does not list: ssh refuses, hm9p says so and ends with status 1 (%r)" % e.strip()[-200:])
+    time.sleep(2 * slow)
+    t = con.sh("ps", 30 * slow)
+    check(t is not None and not re.search(r" (exportfs|ssh)$", t, re.M), "9P through ssh: afterwards no exportfs and no ssh is left running on the device")
+
+
 def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
     DIAG[0] = con
     kd = keys(out)
@@ -433,6 +484,7 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
         check(ok6 and rc == 5, "cpu: Ctrl-D on an empty line ends the session's shell and the session, with the last command's status, 5 (%s)" % rc)
         if ssh_port is not None:
             ssh_session(kd, ssh_port, slow)
+            ssh_9p(con, kd, ssh_port, out, slow)
         rc, o, e, dt = hmcpu(cpu_where, kd, "pc", share, "echo device-proved-itself", devices=os.path.join(out, "devices"))
         check(rc == 0 and "device-proved-itself" in o, "cpu --devices: the device proves itself with its key (fauth, Tauth to the PC's server)")
         open(os.path.join(out, "devices2"), "w").write(pub(kd, "dev2") + "\n")
@@ -494,8 +546,13 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
 def qemu_main(argv):
     cmdline, build, out = argv[0].split(), argv[1], argv[2]
     os.makedirs(out, exist_ok=True)
-    cpu_port, echo_port = _free_ports(2)
+    cpu_port, echo_port, ssh_port = _free_ports(3)
     nic = "user,net=192.168.7.0/24,host=192.168.7.1,hostfwd=tcp:127.0.0.1:%d-192.168.7.2:17013,hostfwd=tcp:127.0.0.1:%d-192.168.7.2:7007" % (cpu_port, echo_port)
+    # an image with /bin/ssh (the Cortex-M7 board's, since 2026-12-12): an
+    # ssh session and 9P through ssh too
+    has_ssh = os.path.exists(os.path.join(build, "user", "ssh"))
+    if has_ssh:
+        nic += ",hostfwd=tcp:127.0.0.1:%d-192.168.7.2:22" % ssh_port
     k = cmdline.index("-kernel")
     cmdline[k:k] = ["-nic", nic]
     con = QemuConsole(cmdline, out)
@@ -507,9 +564,7 @@ def qemu_main(argv):
         t = con.sh("mount -a /srv/net /net ; cat /net/ipifc ; cat /net/ether0/ctl", 60)
         check(t is not None and "listen tcp 17013 raw /bin/cpu -R" in t and "lan9118" in t,
               "netd on the LAN9118 (/net/ether0): its default listeners include cpu -R on 17013, a raw stream")
-        # (no ssh session here: the QEMU boards' images have no /bin/ssh; the
-        # Teensy's has, and net9p_usb.py passes a port for it)
-        run_checks(con, "127.0.0.1:%d" % cpu_port, "127.0.0.1:%d" % echo_port, out, build)
+        run_checks(con, "127.0.0.1:%d" % cpu_port, "127.0.0.1:%d" % echo_port, out, build, ssh_port=ssh_port if has_ssh else None)
     finally:
         open(os.path.join(out, "console.txt"), "wb").write(con.buf)
         con.close()
