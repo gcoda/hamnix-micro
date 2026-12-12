@@ -128,6 +128,7 @@ class Piped:
         t = clean(self.buf)[start:]
         if not m:
             return None, t
+        t = clean(self.buf)[start:m.end()]      # (up to the mark's line: what comes behind it is the next prompt, whole or in part)
         return int(re.findall(r"^%s(\d+)$" % mark, t, re.M)[-1]), [l for l in t.split("\n") if l and not l.startswith("hamsh$") and not l.startswith(mark)]
 
 
