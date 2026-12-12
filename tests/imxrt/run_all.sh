@@ -120,6 +120,7 @@ step boot python3 -I tests/imxrt/check_boot.py $B/hmicro.elf $B/hmicro.bin $B/hm
 step rwpi rwpi
 step t41flash python3 -I tests/imxrt/t41flash_test.py $B/hmicro.elf $B/hmicro.hex
 step ramfunc python3 -I tests/imxrt/check_ramfunc.py $B/hmicro.elf
+step mpufs python3 -I tests/imxrt/check_mpu_flashfs.py $B/hmicro.elf
 step usdhc_qemu bash tests/imxrt/usdhc_qemu.sh
 [ -f tests/imxrt/drvtest.sh ] && step drvtest bash tests/imxrt/drvtest.sh
 step pwrtest bash tests/imxrt/pwrtest.sh

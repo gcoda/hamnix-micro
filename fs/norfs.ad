@@ -66,6 +66,16 @@ ST_META: uint32 = 1
 ST_DATA: uint32 = 2                 # a block of a file's committed state
 ST_SESS: uint32 = 3                 # taken, but nothing committed refers to it yet
 
+# A record's owner and mode (header bytes 6..7, zero until 2026-12-12):
+# NF_PERM_SET says the field is in use, NF_PERM_NONE that the owner is the
+# user none (else the host owner), the low nine bits are the mode.  A
+# record without NF_PERM_SET is from before files had owners: the host
+# owner's (fs/hvfs.ad gives a file of it rw-------, a directory rwxr-xr-x).
+NF_PERM_SET: uint32 = 0x8000
+NF_PERM_NONE: uint32 = 0x0200
+nf_perm_file: uint32 = 0            # what a file made next gets (fs/norvfs.ad sets both at every call)
+nf_perm_dir: uint32 = 0             # ... and a directory
+
 NF_WR: uint32 = 1                   # nf_open flags
 NF_CREATE: uint32 = 2
 NF_TRUNC: uint32 = 4
@@ -102,6 +112,7 @@ class NfRec:
     mtime: uint32
     repl: uint32
     pcrc: uint32
+    perm: uint32                    # header bytes 6..7: NF_PERM_SET | NF_PERM_NONE | the mode; 0 in a record from before 2026-12-12
 
 
 class NfSec:
@@ -412,6 +423,7 @@ def _parse(s: uint32, off: uint32, r: Ptr[NfRec]) -> uint32:
     r[0].typ = cast[uint32](b[1])
     r[0].nlen = cast[uint32](b[2])
     r[0].plen = _g16(&b[0], 4)
+    r[0].perm = _g16(&b[0], 6)
     r[0].id = _g32(&b[0], 8)
     r[0].parent = _g32(&b[0], 12)
     r[0].size = _g32(&b[0], 16)
@@ -546,7 +558,7 @@ def _walk(path: Ptr[uint8], r: Ptr[NfRec], pid: Ptr[uint32], lo: Ptr[uint32], ll
 # ---- appending a record to the head sector.  The caller has made room
 # (_room); the bytes after the header are written first, the header last:
 # a header that is valid says the whole record is there.
-def _ap_begin(typ: uint32, nlen: uint32, plen: uint32, id: uint32, parent: uint32, size: uint32, mtime: uint32, repl: uint32):
+def _ap_begin(typ: uint32, nlen: uint32, plen: uint32, id: uint32, parent: uint32, size: uint32, mtime: uint32, repl: uint32, perm: uint32):
     ap_base = nf_head * nf_S + nf_head_off
     ap_pos = 0
     ap_crc = 0xFFFFFFFF
@@ -555,7 +567,7 @@ def _ap_begin(typ: uint32, nlen: uint32, plen: uint32, id: uint32, parent: uint3
     ap_hdr[2] = cast[uint8](nlen)
     ap_hdr[3] = 0
     _p16(&ap_hdr[0], 4, plen)
-    _p16(&ap_hdr[0], 6, 0)
+    _p16(&ap_hdr[0], 6, perm)
     _p32(&ap_hdr[0], 8, id)
     _p32(&ap_hdr[0], 12, parent)
     _p32(&ap_hdr[0], 16, size)
@@ -738,7 +750,7 @@ def _ptr_at(addr: uint32, nlen: uint32, idx: uint32) -> uint32:
 def _repoint(r: Ptr[NfRec], idx: uint32, to: uint32) -> uint32:
     b: Array[4, uint8]
     old: uint32 = _addr(r)
-    _ap_begin(r[0].typ, r[0].nlen, r[0].plen, r[0].id, r[0].parent, r[0].size, r[0].mtime, 0)
+    _ap_begin(r[0].typ, r[0].nlen, r[0].plen, r[0].id, r[0].parent, r[0].size, r[0].mtime, 0, r[0].perm)
     _ap_flash(old + NF_RH, r[0].nlen + idx * 2)
     _p16(&b[0], 0, to)
     _ap_ram(&b[0], 2)
@@ -1153,7 +1165,7 @@ def nf_format(force: uint32) -> int32:
         _p32(&sb[0], 0, NF_VERSION)
         _p32(&sb[0], 4, nf_S)
         _p32(&sb[0], 8, nf_nsect)
-        _ap_begin(T_SUPER, 0, 12, 0, 0, 0, nf_time, 0)
+        _ap_begin(T_SUPER, 0, 12, 0, 0, 0, nf_time, 0, 0)
         _ap_ram(&sb[0], 12)
         _ap_end()
     kfree(cast[uint64](nf_map))
@@ -1229,7 +1241,7 @@ def nf_mkdir(path: Ptr[uint8]) -> int32:
         return k
     if k != 0:
         return NF_EEXIST
-    _ap_begin(T_DIR, ll, 0, nf_next_id, pid, 0, nf_time, 0)
+    _ap_begin(T_DIR, ll, 0, nf_next_id, pid, 0, nf_time, 0, nf_perm_dir)
     _ap_ram(_at(cast[uint64](path), lo), ll)
     _ap_end()
     nf_next_id = nf_next_id + 1
@@ -1331,7 +1343,7 @@ def nf_rename(a: Ptr[uint8], bpath: Ptr[uint8]) -> int32:
             up = t.parent
             depth = depth + 1
     old: uint32 = _addr(&r)
-    _ap_begin(r.typ, ll, r.plen, id, pid, r.size, r.mtime, repl)
+    _ap_begin(r.typ, ll, r.plen, id, pid, r.size, r.mtime, repl, r.perm)
     _ap_ram(_at(cast[uint64](bpath), lo), ll)
     _ap_flash(old + NF_RH + r.nlen, r.plen)
     new: uint32 = _ap_end()
@@ -1346,6 +1358,47 @@ def nf_rename(a: Ptr[uint8], bpath: Ptr[uint8]) -> int32:
         if nf_h[i].used != 0 and nf_h[i].id == id:
             nf_h[i].rec = new
             nf_h[i].nlen = ll
+        i = i + 1
+    if nf_io != 0:
+        return NF_EIO
+    _wl()
+    return 0
+
+
+# The owner and mode of a file or directory changed (perm: NF_PERM_*): its
+# record is written again with the new field, the old one made obsolete.
+def nf_chmod(path: Ptr[uint8], perm: uint32) -> int32:
+    r: NfRec
+    pid: uint32 = 0
+    lo: uint32 = 0
+    ll: uint32 = 0
+    if nf_mounted == 0:
+        return NF_ENODEV
+    k: int32 = _walk(path, &r, &pid, &lo, &ll)
+    if k == 2:
+        return NF_EBUSY                 # the root has no record
+    if k == 0:
+        return NF_ENOENT
+    if k < 0:
+        return k
+    id: uint32 = r.id
+    rc: int32 = _room(_rlen(r.nlen, r.plen))
+    if rc < 0:
+        return rc
+    if _find_id(id, &r) == 0:           # (making room may have moved it)
+        return NF_EIO
+    old: uint32 = _addr(&r)
+    _ap_begin(r.typ, r.nlen, r.plen, id, r.parent, r.size, r.mtime, 0, perm)
+    _ap_flash(old + NF_RH, r.nlen)
+    _ap_flash(old + NF_RH + r.nlen, r.plen)
+    new: uint32 = _ap_end()
+    if nf_io != 0:
+        return NF_EIO
+    _kill(old)
+    i: uint32 = 0
+    while i < NF_HANDLES:
+        if nf_h[i].used != 0 and nf_h[i].id == id:
+            nf_h[i].rec = new
         i = i + 1
     if nf_io != 0:
         return NF_EIO
@@ -1442,7 +1495,7 @@ def nf_open(path: Ptr[uint8], flags: uint32) -> int32:
             return NF_ENOENT
         if nf_head == NF_NONE or nf_S - nf_head_off < _rlen(ll, 0):
             return NF_ENOSPC
-        _ap_begin(T_INLINE, ll, 0, nf_next_id, pid, 0, nf_time, 0)
+        _ap_begin(T_INLINE, ll, 0, nf_next_id, pid, 0, nf_time, 0, nf_perm_file)
         _ap_ram(_at(cast[uint64](path), lo), ll)
         h[0].rec = _ap_end()
         if nf_io != 0:
@@ -1803,7 +1856,7 @@ def nf_commit(hi: int32) -> int32:
     hb: Array[36, uint8]
     old: uint32 = h[0].rec
     _rd(old, &hb[0], NF_RH)
-    _ap_begin(typ, h[0].nlen, plen, h[0].id, _g32(&hb[0], 12), h[0].w_size, nf_time, 0)
+    _ap_begin(typ, h[0].nlen, plen, h[0].id, _g32(&hb[0], 12), h[0].w_size, nf_time, 0, _g16(&hb[0], 6))
     _ap_flash(old + NF_RH, h[0].nlen)
     if plen != 0:
         _ap_ram(cast[Ptr[uint8]](h[0].w_mem), plen)

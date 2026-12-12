@@ -40,6 +40,8 @@ extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open(path: Ptr[uint8]) -> int32
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
 extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_chmod(path: Ptr[uint8], mode: uint32) -> int32
+from lib.user import ak_line, user_become_none, AK_OWNER, AK_NONE
 extern def sys_close(fd: int32) -> int32
 extern def sys_dup2(oldfd: int32, newfd: int32) -> int32
 extern def sys_mkdir(path: Ptr[uint8]) -> int32
@@ -128,6 +130,7 @@ rmax: uint32 = 0
 lused: uint32 = 0               # bytes of ours taken since the last adjust
 chopen: uint32 = 0
 pty: uint32 = 0
+login_as: uint32 = 0                # AK_OWNER or AK_NONE once a key was accepted (lib/user.ad)
 shpid: int32 = -1
 shin: int32 = -1
 shout: int32 = -1
@@ -724,6 +727,7 @@ def loadkey(path: Ptr[uint8], mk: uint32) -> int32:
     fd: int32 = sys_open_write(path)
     if fd < 0:
         return -1
+    sys_chmod(path, 0x180)              # rw-------, before the key is in it (docs/users.md)
     sys_write(fd, &t[0], 130)
     sys_close(fd)
     return 0
@@ -838,6 +842,11 @@ def shell(cmd: Ptr[uint8]) -> int32:
     if pid < 0:
         return -1
     if pid == 0:
+        # a key whose line says user=none: the session is none's from here
+        # (and if that cannot be done there is no session)
+        if login_as != AK_OWNER:
+            if login_as != AK_NONE or user_become_none() < 0:
+                sys_exit(126)
         sys_fdbind(0, 0, 2, a)
         sys_fdbind(0, 1, 3, b)
         sys_fdbind(0, 2, 3, b)
@@ -912,21 +921,26 @@ def pump_shell() -> uint32:
     return 1
 
 
-# Is the key blob p[0..n) in authorized_keys?
+# Is the key blob p[0..n) in authorized_keys?  0, or the user its line
+# names: AK_OWNER (a line that starts with the key's type), AK_NONE
+# ("user=none " before it); lib/user.ad.  Lines with other words in front
+# let nobody in.
 def authorized(p: Ptr[uint8], n: uint32) -> uint32:
     t: Array[1600, uint8]
     k: Array[64, uint8]
     l: int32 = readfile("/etc/ssh/authorized_keys", &t[0], 1600)
     i: int32 = 0
     while i < l:
-        # skip options we do not know: only lines that start with the type
-        if l - i > 12 and eqn(&t[i], "ssh-ed25519 ", 12) != 0:
-            got: uint32 = b64dec(&k[0], &t[i + 12], 64)
+        e: int32 = i
+        while e < l and t[e] != 10:
+            e = e + 1
+        ko: Array[1, uint32]
+        u: uint32 = ak_line(&t[i], cast[uint32](e - i), &ko[0])
+        if u != 0:
+            got: uint32 = b64dec(&k[0], &t[i + cast[int32](ko[0])], 64)
             if got == n and eqn(&k[0], p, n) != 0:
-                return 1
-        while i < l and t[i] != 10:
-            i = i + 1
-        i = i + 1
+                return u
+        i = e + 1
     return 0
 
 
@@ -953,7 +967,10 @@ def userauth():
             ap: Ptr[uint8] = g_str(&an)
             bn: uint32 = 0
             bp: Ptr[uint8] = g_str(&bn)
-            if streq(ap, an, "ssh-ed25519") != 0 and bn == 51 and authorized(bp, bn) != 0:
+            who: uint32 = 0
+            if streq(ap, an, "ssh-ed25519") != 0 and bn == 51:
+                who = authorized(bp, bn)
+            if who != 0:
                 if hs == 0:
                     p_start(M_UA_PK_OK)
                     p_str(ap, an)
@@ -972,11 +989,15 @@ def userauth():
                     pk: Array[32, uint8]
                     cpy(&pk[0], &bp[19], 32)
                     if ed25519_verify(&sg[19], &pk[0], &m[0], cast[uint64](36 + end)) != 0:
+                        login_as = who              # the user this session's shell runs as
                         p_start(M_UA_SUCCESS)
                         p_send()
                         say("sshd: ")
                         say(&user[0])
-                        say(" logged in with a key\n")
+                        if who == AK_NONE:
+                            say(" logged in with a key, as the user none\n")
+                        else:
+                            say(" logged in with a key\n")
                         return
         p_start(M_UA_FAILURE)
         p_cs("publickey")

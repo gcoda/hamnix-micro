@@ -164,7 +164,7 @@ def keys(out):
     kd = os.path.join(out, "keys")
     shutil.rmtree(kd, ignore_errors=True)
     os.makedirs(kd)
-    for nm in ("pc", "other", "dev", "dev2", "srv9p", "srv9p2"):      # srv9p, srv9p2: keys of the PC's 9P servers
+    for nm in ("pc", "other", "dev", "dev2", "srv9p", "srv9p2", "guest"):      # srv9p, srv9p2: keys of the PC's 9P servers; guest: logs in as the user none
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "net9p-" + nm, "-f", os.path.join(kd, nm)],
                        check=True)
     return kd
@@ -561,6 +561,79 @@ def sealed_checks(con, kd, out, share, echo_where, cpu_where, slow):
     check(t is not None and not re.search(r" (exportfs|srv)$", t, re.M), "afterwards no exportfs and no srv is left running")
 
 
+def users_checks(con, kd, out, share, echo_where, cpu_where, ssh_port, slow):
+    """A login that is not the owner (docs/users.md): a key whose line in
+    authorized_keys says user=none is the user none over 9P (exportfs -a),
+    over cpu and over ssh, and is refused what none is refused; the
+    owner's key is the owner, as before."""
+    DENIED = "permission denied"
+    # (the device's own key file was written by this test with echo: the
+    # owner makes it private, as ssh -k does for a key it makes)
+    t = con.sh("echo 'user=none %s' >> /etc/ssh/authorized_keys ; grep -c ssh-ed25519 /etc/ssh/authorized_keys ; chmod 600 /etc/ssh/id_ed25519 ; ls -l /etc/ssh ; "
+               "echo 'listen tcp 7007 raw /bin/exportfs -a -r /' > /net/ipifc" % pub(kd, "guest"), 60 * slow) or ""
+    hk = re.search(r"^(\S+) hmicro \d+.*\thost_ed25519$", t, re.M)
+    check(re.search(r"^2$", t, re.M) is not None and hk is not None and hk.group(1) == "-rw-------",
+          "users: a second key in authorized_keys, its line starting with user=none; the device's host key is the owner's alone (%s)" % (hk and hk.group(1)))
+    open(os.path.join(share, "guest.txt"), "w").write("the guest's own file\n")
+    open(os.path.join(out, "put.txt"), "w").write("put by the guest\n")
+
+    def hm(key, *words, tmo=180):
+        argv = [sys.executable, "-I", os.path.join(ROOT, "tools/hm9p.py"), "--net", echo_where, "--known-hosts", known_file(kd), "--key", os.path.join(kd, key)] + list(words)
+        try:
+            p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=tmo * slow)
+        except subprocess.TimeoutExpired as e:
+            return None, "", "timeout: %r" % (e.stderr or b"")[-200:]
+        return p.returncode, p.stdout, p.stderr
+    rc, o, e = hm("pc", "cat", "/dev/user")
+    rc2, o2, e2 = hm("pc", "cat", "/etc/ssh/host_ed25519")
+    check(rc == 0 and o == "hmicro\n" and rc2 == 0 and len(o2) >= 128, "users, 9P (hm9p.py --net --key): the owner's key is served as the host owner, and reads the host key file (%r %r)" % (o, e.strip()[-80:]))
+    rc, o, e = hm("guest", "cat", "/dev/user")
+    rc2, o2, e2 = hm("guest", "cat", "/etc/ssh/host_ed25519")
+    rc3, o3, e3 = hm("guest", "put", os.path.join(out, "put.txt"), "/etc/guest.txt")
+    rc4, o4, e4 = hm("guest", "put", os.path.join(out, "put.txt"), "/tmp/guest.txt")
+    rc5, o5, e5 = hm("guest", "cat", "/etc/passwd")
+    t = con.sh("ls -l /tmp ; ls /etc", 60 * slow) or ""
+    if not (rc == 0 and o == "none\n"):
+        info("users, 9P as guest: %r %r %r" % (rc, o, e[-300:]))
+    check(rc == 0 and o == "none\n" and rc5 == 0 and "none:" in o5, "users, 9P: the guest's key is served as the user none (the server process became none), and reads what everybody may")
+    check(rc2 not in (0, None) and "seed" not in o2 and len(o2) < 64 and DENIED in e2 and rc3 not in (0, None) and DENIED in e3 and not re.search(r"^guest.txt$", t, re.M),
+          "users, 9P as none: the host key and a new file in /etc are refused with `permission denied` (%r %r)" % (e2.strip()[-60:], e3.strip()[-60:]))
+    check(rc4 == 0 and re.search(r"^-rw-r--r-- none \d+.*\tguest.txt$", t, re.M) is not None, "users, 9P as none: a file put into /tmp is none's (%r)" % e4.strip()[-80:])
+    rc, o, e, dt = hmcpu(cpu_where, kd, "guest", share, "cat /dev/user ; cat /mnt/term/guest.txt ; cat /etc/ssh/host_ed25519 ; cat /etc/ssh/id_ed25519 ; echo x >> /etc/ssh/authorized_keys ; halt ; echo cpu-st-$status")
+    ol = o.split("\n")
+    if not (rc == 0 and ol[:2] == ["none", "the guest's own file"]):
+        info("users, cpu as guest: %r %r %r" % (rc, ol[-8:], e[-300:]))
+    check(rc == 0 and ol[:2] == ["none", "the guest's own file"] and "cpu-st-1" in ol,
+          "users, cpu: the guest's key gets a session of the user none, with the caller's own tree at /mnt/term (mounted by it as none)")
+    t = o + e
+    check("cannot open /etc/ssh/host_ed25519: " + DENIED in t and "cannot open /etc/ssh/id_ed25519: " + DENIED in t and "redirect: cannot open output file" in t
+          and "only the host owner" in t, "users, cpu as none: the device's two private keys, authorized_keys and halt are refused (%r)" % ol[2:8])
+    rc, o, e, dt = hmcpu(cpu_where, kd, "pc", share, "cat /dev/user")
+    check(rc == 0 and o.split("\n")[:1] == ["hmicro"], "users, cpu: the owner's key gets the owner's session, as before")
+    if ssh_port is not None and shutil.which("ssh") is not None:
+        def ssh(key, cmd):
+            argv = ["ssh", "-T", "-p", str(ssh_port), "-i", os.path.join(kd, key), "-F", "/dev/null", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                    "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=120", "hamnix@127.0.0.1", cmd]
+            try:
+                p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300 * slow)
+            except subprocess.TimeoutExpired as ex:
+                return None, "", "timeout %r" % (ex.stderr or b"")[-200:]
+            return p.returncode, clean(p.stdout), clean(p.stderr)
+        rc, o, e = ssh("guest", "cat /dev/user ; cat /etc/ssh/host_ed25519 ; echo x >> /etc/ssh/authorized_keys ; halt ; echo mine > /tmp/sg ; cat /tmp/sg ; exit 9")
+        ol = o.split("\n")
+        if not (rc == 9 and ol[:1] == ["none"]):
+            info("users, ssh as guest: %r %r %r" % (rc, ol, e[-300:]))
+        check(rc == 9 and ol[:1] == ["none"] and "mine" in ol, "users, ssh: the guest's key runs its command as the user none, which writes in /tmp")
+        t = o + e
+        check("cannot open /etc/ssh/host_ed25519: " + DENIED in t and "redirect: cannot open output file" in t and "only the host owner" in t,
+              "users, ssh as none: the host key, authorized_keys and halt are refused (%r)" % ol[1:5])
+        rc, o, e = ssh("pc", "cat /dev/user ; cat /etc/ssh/host_ed25519 | wc -c")
+        check(rc == 0 and o.split("\n")[:2] == ["hmicro", "130"], "users, ssh: the owner's key runs its command as the host owner, as before (%r)" % o)
+    t = con.sh("cat /dev/user ; grep -c . /etc/ssh/authorized_keys ; ps", 60 * slow) or ""
+    check(re.search(r"^hmicro$", t, re.M) is not None and re.search(r"^2$", t, re.M) is not None, "users: afterwards the console is the owner's, authorized_keys has its two lines, the system runs")
+    con.sh("rm /tmp/guest.txt /tmp/sg ; echo 'listen tcp 7007 raw /bin/exportfs -r -P /' > /net/ipifc", 60 * slow)
+
+
 def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
     DIAG[0] = con
     kd = keys(out)
@@ -772,6 +845,7 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
                 info("exportfs -r: %s" % ex)
             check(ok, "exportfs -r as a raw listener: the device's tree over TCP (encrypted: the default), and an attach of the sub-tree /proc (aname)")
             sealed_checks(con, kd, out, share, echo_where, cpu_where, slow)
+            users_checks(con, kd, out, share, echo_where, cpu_where, ssh_port, slow)
         time.sleep(2 * slow)
         t = con.sh("ps", 30)
         check(t is not None and not re.search(r" cpu$", t, re.M) and len(re.findall(r" hamsh$", t, re.M)) == 1,

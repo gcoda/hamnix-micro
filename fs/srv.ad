@@ -18,6 +18,7 @@
 # opens it gets a descriptor on that device, for mount to speak 9P over.
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from kernel.sched.core import current_thread
 from kernel.pipe import pipe_inc_reader, pipe_inc_writer, pipe_close_reader, pipe_close_writer
 
 SRV_MAX: uint32 = 8                 # = the dimension of srv_tab
@@ -30,9 +31,16 @@ class SrvEntry:
     rp: int32                       # the posted end reads this pipe
     wp: int32                       # ... and writes this one
     name: Array[24, uint8]
+    uid: uint32                     # who posted it: the entry is that user's alone (docs/users.md)
 
 
 srv_tab: Array[8, SrvEntry]
+
+
+def srv_uid(i: uint32) -> uint32:
+    if i >= SRV_MAX:
+        return 0
+    return srv_tab[i].uid
 
 
 def _eq(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
@@ -75,6 +83,7 @@ def srv_post(name: Ptr[uint8], rp: int32, wp: int32) -> int32:
         return -28
     srv_tab[i].rp = rp
     srv_tab[i].wp = wp
+    srv_tab[i].uid = current_thread()[0].uid
     k: uint32 = 0
     while k <= n:
         srv_tab[i].name[k] = name[k]

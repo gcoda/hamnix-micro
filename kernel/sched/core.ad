@@ -1255,7 +1255,10 @@ def _thread_common(t: Ptr[Thread], name: Ptr[uint8], prio: uint32, flags: uint32
     t[0].prio = prio
     t[0].base_prio = prio
     t[0].flags = flags
-    t[0].uid = 1
+    # its creator's user (kernel/user.ad): a process started by spawn or
+    # rfork is its parent's user's; before the scheduler runs, and for
+    # what kernel threads start, the host owner (1)
+    t[0].uid = current_task_uid()
     _copy_name(&t[0].name[0], name, 16)
     i: uint32 = 0
     while i < 16:

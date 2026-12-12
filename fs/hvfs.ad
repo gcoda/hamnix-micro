@@ -56,7 +56,7 @@ from board.board import board_storage_init, board_storage_ok, board_storage_prob
 from kernel.block.blk import blk_io_errors
 from kernel.printk.printk import printk0
 from kernel.print import kquiet
-from board.config import VFS_NR_OPEN, VFS_DIRBUF
+from board.config import VFS_NR_OPEN, VFS_DIRBUF, P9C_MAX
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import Thread, thr, threads, current_thread, thread_by_tid, sched_current, set_current_errstr, thread_dying, sched_exit_hook, sched_exit_hook_set, sched_spawn_hook, sched_spawn_hook_set, sched_thr_exit_hook, sched_thr_exit_hook_set, sched_now, T_UNUSED, THREAD_MAX, TF_PROC, PF_VFORK
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock, memcpy, memset, spinlock_lock, spinlock_unlock
@@ -67,7 +67,7 @@ from drivers.tty.console import console_read, console_write, console_owner_gone
 from fs.vfs_mount import vfs_mount, vfs_umount, vfs_fs_kind, vfs_fs_rel, FS_KIND_TMPFS, FS_KIND_DEVFS, FS_KIND_CPIO, FS_KIND_PROCFS, FS_KIND_FAT
 from fs.fat import fat_init, fat_lookup, fat_read, fat_listdir, fat_create, fat_write, fat_delete, fat_mkdir, fat_rmdir, fat_stat
 from kernel.block.blk import blk_init, blk_read_sectors, blk_write_sectors, blk_capacity_sectors
-from fs.ns import ns_init, ns_ref, ns_unref, ns_split, ns_add, ns_add_union, ns_remove, ns_set_label, ns_remove_label, ns_walk, ns_create_target, ns_children, ns_render, ns_line_in, MORDER, NS_BIND
+from fs.ns import ns_refs, ns_init, ns_ref, ns_unref, ns_split, ns_add, ns_add_union, ns_remove, ns_set_label, ns_remove_label, ns_walk, ns_create_target, ns_children, ns_render, ns_line_in, MORDER, NS_BIND
 from fs.p9c import p9c_init, p9c_connect, p9c_auth, p9c_same, p9c_discard, p9c_get, p9c_put, p9c_name, p9c_find_name, p9c_walk, p9c_open, p9c_create, p9c_read, p9c_write, p9c_clunk, p9c_forget, p9c_remove, p9c_stat, P9C_PIPES, P9C_DEVICE
 from fs.srv import srv_find, srv_post, srv_get, srv_remove, srv_name_of, srv_name, SRV_MAX, SRV_DEVICE
 from fs.ns import ns_conn_get, ns_conn_put, ns_conn_name, ns_conn_hooks, NS_MOUNT
@@ -78,7 +78,10 @@ from fs.procfs import PBuf, pb_s, pb_u, pb_c, proc_fd_pid, proc_threads_pid, pro
 from kernel.ktrace import trace_open, trace_close, trace_read, mem_read
 from kernel.power import power_ctl
 from kernel.pipe import pipe_init, pipe_alloc_chan, pipe_valid, pipe_owner, pipe_inc_reader, pipe_inc_writer, pipe_close_reader, pipe_close_writer, pipe_read, pipe_write, pipe_release_unbound
-from fs.norvfs import nv_kind, nv_stat, nv_list, nv_open, nv_close, nv_read, nv_write, nv_size, nv_mkdir, nv_unlink, nv_rename
+from fs.norvfs import nv_kind, nv_stat, nv_list, nv_open, nv_close, nv_read, nv_write, nv_size, nv_mkdir, nv_unlink, nv_rename, nv_chmod
+from kernel.user import user_cur, user_name, user_may, user_proc_as, user_dev_public, user_become_none, UID_OWNER, UID_NONE, PERM_R, PERM_W
+from fs.devtree import devtree_path
+from fs.srv import srv_uid
 from fs.tmpfs import tmpfs_lookup, tmpfs_open_for_write_t, tmpfs_read, tmpfs_write, tmpfs_size, tmpfs_ftruncate, tmpfs_unlink, tmpfs_rename, tmpfs_mkdir, tmpfs_listdir, tmpfs_path_is_dir, tmpfs_path_exists, tmpfs_mtime, tmpfs_is_dir, tmpfs_table, TmpfsEntry, TMPFS_MAX_FILES, tmpfs_file_cap
 
 # errno values (Linux numbering, as Hamnix returns them)
@@ -1267,16 +1270,29 @@ def _open_dir(canon: Ptr[uint8], key: Ptr[uint8]) -> int32:
         return _err(ENOMEM, "out of memory")
     bp: Ptr[uint8] = cast[Ptr[uint8]](buf)
     n: uint64 = 0
+    # a directory is listed by who may read it; of a union, the members the
+    # caller may read (refused only when it may read none of them)
+    seen: uint32 = 0
+    shown: uint32 = 0
     if canon[0] == 0:
-        n = _list_key(key, bp, cap, 0)
+        seen = 1
+        if _may(key, PERM_R) >= 0:
+            shown = 1
+            n = _list_key(key, bp, cap, 0)
     else:
         g: uint32 = _nsg()
         nth: uint32 = 0
         while ns_walk(g, canon, key, VFS_PATH_MAX - 4, nth, cast[Ptr[uint32]](0)) == 1:
             if _spec_inplace(key) == 0 and _key_kind(key) == 2:
-                n = _list_key(key, bp, cap, n)
+                seen = seen + 1
+                if _may(key, PERM_R) >= 0:
+                    shown = shown + 1
+                    n = _list_key(key, bp, cap, n)
             nth = nth + 1
         n = ns_children(g, canon, bp, cap, n)
+    if seen != 0 and shown == 0:
+        kfree(buf)
+        return _eperm()
     # keep only what the listing needs while the directory is open
     if n + 256 < cap:
         small: uint64 = kmalloc(n + 1)
@@ -1681,6 +1697,205 @@ def _p9_mkdir(key: Ptr[uint8]) -> int32:
     return r
 
 
+# ---------------------------------------------------------------- who may
+# The permission checks of the file layer (docs/users.md; the rule itself
+# is kernel/user.ad's user_may).  A file's owner and mode are what its stat
+# record says, so what ls -l shows is what is enforced: _may asks _stat_key
+# and nothing else, except for the two servers whose answer does not depend
+# on the file: the card (FAT has no owners: the host owner's, whole) and a
+# 9P mount (its files are the server's to guard; here they are open to the
+# user who mounted the connection and to nobody else).
+p9_uid: Array[P9C_MAX, uint8]       # who mounted connection n (vfs_mount_9p)
+
+
+def _eperm() -> int32:
+    return _err(EPERM, "permission denied")
+
+
+# The mode of device file `dev` (a number _dev_lookup gave).
+def _dev_mode(dev: int32) -> uint32:
+    if dev == DEV_NULL:
+        return MODE_DEV | 0x36                  # rw-rw-rw-
+    if dev == DEV_ZERO:
+        return MODE_DEV | 0x24                  # rw-r--r--
+    if dev >= DEV_TREE:
+        pub: uint32 = user_dev_public(devtree_path(cast[uint32](dev - DEV_TREE)))
+        return MODE_DEV | (pub << 3) | pub
+    return MODE_DEV                             # the console
+
+
+# The owner and mode of what server key `key` names.  1 with uid[0] and
+# mode[0] set (DMDIR in the mode for a directory), 0 when there is no such
+# file.  fs_lock is not held.
+def _perm_of(key: Ptr[uint8], uid: Ptr[uint32], mode: Ptr[uint32]) -> uint32:
+    kind: uint32 = _kind(key)
+    uid[0] = UID_OWNER
+    if kind == FS_KIND_FAT:
+        mode[0] = MODE_FAT_DIR                  # (a file's is the same for this question: nobody else gets in)
+        return 1
+    if kind == FS_KIND_9P:
+        n: uint32 = 0
+        i: uint32 = 3
+        while key[i] >= 48 and key[i] <= 57 and n < 1000:
+            n = n * 10 + cast[uint32](key[i]) - 48
+            i = i + 1
+        if n < P9C_MAX:
+            uid[0] = cast[uint32](p9_uid[n])
+        mode[0] = 0x1C0
+        return 1
+    sb: Array[128, uint8]
+    if _stat_key(key, "", &sb[0], 128) < 0:
+        return 0
+    uid[0] = stat_last_uid
+    mode[0] = _get32(&sb[0], 21)
+    return 1
+
+
+# May the caller do `want` (PERM_R | PERM_W) with the file `key` names?
+# 0, EPERM (said), or 1: there is no such file (the caller goes on to say
+# so, or to create it: _may_parent).
+def _may(key: Ptr[uint8], want: uint32) -> int32:
+    uid: Array[1, uint32]
+    mode: Array[1, uint32]
+    if _perm_of(key, &uid[0], &mode[0]) == 0:
+        return 1
+    me: uint32 = user_cur()
+    kind: uint32 = _kind(key)
+    if kind == FS_KIND_PROC:
+        me = user_proc_as(me, uid[0])
+    # Files the kernel makes up (devices, /proc, the programs in ROM, the
+    # /fd names) have the mode of what can be done with them, and are the
+    # host owner's or (a process's files) open to it: the host owner is not
+    # held to those bits here; the file itself refuses what it cannot do,
+    # with its own words ("read-only file system", a driver's reason).
+    if me == UID_OWNER and uid[0] == UID_OWNER and (kind == FS_KIND_PROC or kind == FS_KIND_DEVFS or kind == FS_KIND_ROM or kind == FS_KIND_FD):
+        return 0
+    if kind == FS_KIND_PROC and user_cur() == UID_OWNER:
+        return 0
+    if user_may(me, uid[0], mode[0], want) == 0:
+        return _eperm()
+    return 0
+
+
+# May the caller make, remove or rename the name `key` in its directory?
+# The directory must be writable for the caller; and a name that exists
+# (gone != 0: it is being renamed, 1, or removed, 2) must be the caller's own
+# unless the directory is: in /tmp, which everybody may write, nobody
+# removes another user's file.  A directory the server cannot say anything
+# about (the root of a server) is the host owner's, rwxr-xr-x.
+def _may_parent(key: Ptr[uint8], gone: uint32) -> int32:
+    uid: Array[1, uint32]
+    mode: Array[1, uint32]
+    n: uint32 = _slen(key)
+    while n > 0 and key[n - 1] != 47:
+        n = n - 1
+    me: uint32 = user_cur()
+    duid: uint32 = UID_OWNER
+    dmode: uint32 = 0x1ED
+    if n > 1:
+        key[n - 1] = 0
+        if _perm_of(key, &uid[0], &mode[0]) != 0:
+            duid = uid[0]
+            dmode = mode[0]
+        key[n - 1] = 47
+    # The host owner may remove any name (gone == 2: unlink), whoever owns
+    # it and its directory: it cannot read or write another user's file,
+    # but the machine's memory and flash are its to clear.
+    if gone == 2 and me == UID_OWNER:
+        return 0
+    # (in the trees the kernel makes up the host owner is not held to the
+    # bits, as in _may: /bin says "file does not exist" for a new name, as
+    # it always did)
+    pk: uint32 = _kind(key)
+    if me == UID_OWNER and (pk == FS_KIND_PROC or pk == FS_KIND_DEVFS or pk == FS_KIND_ROM or pk == FS_KIND_FD):
+        return 0
+    if user_may(me, duid, dmode, PERM_W) == 0:
+        return _eperm()
+    if gone != 0 and duid != me:
+        if _perm_of(key, &uid[0], &mode[0]) != 0 and uid[0] != me:
+            return _eperm()
+    return 0
+
+
+# What an open with `mode` needs of a file that exists.
+def _open_want(mode: uint32) -> uint32:
+    want: uint32 = 0
+    if (mode & 3) == OREAD or (mode & 3) == ORDWR:
+        want = PERM_R
+    if (mode & 3) != OREAD or (mode & (OTRUNC | OAPPEND)) != 0:
+        want = want | PERM_W
+    return want
+
+
+# The check of an open or a create by name: the file if it is there, its
+# directory if it is to be made.  0 or EPERM.
+def _may_open(key: Ptr[uint8], mode: uint32) -> int32:
+    r: int32 = _may(key, _open_want(mode))
+    if r == 1:
+        if (mode & OCREATE) != 0:
+            return _may_parent(key, 0)
+        return 0                                # not there: the open says so
+    return r
+
+
+# /dev/user: the calling process's user; "none" written makes the process
+# none, for good (Plan 9's).  Its namespace becomes its own copy, so that
+# what it binds from then on is not seen by the processes it shared a
+# namespace with.  /dev/hostowner: the host owner's name.
+def _user_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    t: Array[16, uint8]
+    o: DtOut
+    o.p = &t[0]
+    o.n = 0
+    o.cap = 16
+    if arg != 0:
+        dt_s(&o, user_name(UID_OWNER))
+    else:
+        dt_s(&o, user_name(user_cur()))
+    dt_s(&o, "\n")
+    return devtree_text(&t[0], o.n, buf, n, pos)
+
+
+def _user_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    k: uint64 = n
+    while k > 0 and (buf[k - 1] == 10 or buf[k - 1] == 13 or buf[k - 1] == 32):
+        k = k - 1
+    if k == 0:
+        return cast[int64](n)
+    if not (k == 4 and buf[0] == 110 and buf[1] == 111 and buf[2] == 110 and buf[3] == 101):
+        return dt_fail(-1, "user: only none can be written, and none is for good")
+    me: Ptr[Thread] = current_thread()
+    if me[0].uid == UID_NONE:
+        return cast[int64](n)
+    # Its namespace becomes its own: unless nobody else is in its group
+    # already, a copy is split off for the process's threads.  (The group
+    # they leave stays: others are in it, so a thread of this process that
+    # is in the middle of looking a name up there finishes on good ground.)
+    nthr: uint32 = 0
+    i: uint32 = 0
+    while i < THREAD_MAX:
+        if threads[i].state != T_UNUSED and threads[i].pid == me[0].pid:
+            nthr = nthr + 1
+        i = i + 1
+    old: uint32 = me[0].nsg
+    if old == 0 or ns_refs(old) != nthr:
+        g: int32 = ns_split(old, 0)
+        if g < 0:
+            return dt_fail(-12, "user: no namespace group is free for the process")
+        i = 0
+        first: uint32 = 1
+        while i < THREAD_MAX:
+            if threads[i].state != T_UNUSED and threads[i].pid == me[0].pid:
+                if first == 0:
+                    ns_ref(cast[uint32](g))
+                first = 0
+                threads[i].nsg = cast[uint32](g)
+                ns_unref(old)
+            i = i + 1
+    user_become_none()
+    return cast[int64](n)
+
+
 def _open_locked(canon: Ptr[uint8], mode: uint32) -> int32:
     kind: uint32 = _kind(canon)
     wants_write: uint32 = 0
@@ -1771,6 +1986,8 @@ def vfs_open(path: Ptr[uint8], mode: uint32) -> int32:
         return _open_dir(&canon[0], &key[0])
     if rc < 0:
         return rc
+    if _may_open(&key[0], mode) < 0:
+        return EPERM
     if _kind(&key[0]) == FS_KIND_9P:
         return _p9_open(&key[0], mode)
     if _kind(&key[0]) == FS_KIND_FLASH:
@@ -1840,10 +2057,30 @@ def vfs_close(fd: int32) -> int32:
 
 # ---------------------------------------------------------------- /fd names
 # Read through /fd/<fdn> of the calling process.  fs_lock not held.
+# A file of the memory file system or a device file bound at an /fd name:
+# fdbind takes a slot or a device number without a word on reading or
+# writing (a file opened for reading can be bound and then written), so the
+# file's mode is asked at each read and write through the name.  (A name
+# inherited from another user gives nothing by itself, then; pipes, the
+# console and files that are open-file entries, which carry the mode they
+# were opened with, are not asked again.)
+def _fdn_may(kind: int32, arg: int32, want: uint32) -> int32:
+    me: uint32 = user_cur()
+    if kind == DEVFD_FILE or kind == DEVFD_FILE_APPEND:
+        if user_may(me, tmpfs_table[arg].owner_uid, tmpfs_table[arg].mode, want) == 0:
+            return _eperm()
+    elif kind == DEVFD_CHAN and (arg & CHAN_DEV) != 0 and (arg & CHAN_OF) == 0 and me != UID_OWNER:
+        if user_may(me, UID_OWNER, _dev_mode(arg & 0xFFFF), want) == 0:
+            return _eperm()
+    return 0
+
+
 def _fdn_read(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
     t: Ptr[Thread] = current_thread()
     kind: int32 = t[0].px[0].fdn_kind[fdn]
     arg: int32 = t[0].px[0].fdn_arg[fdn]
+    if _fdn_may(kind, arg, PERM_R) < 0:
+        return cast[int64](EPERM)
     if kind == DEVFD_CONS:
         return console_read(buf, n, nonblock)
     if kind == DEVFD_PIPE_R:
@@ -1921,6 +2158,8 @@ def _fdn_write(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int6
     t: Ptr[Thread] = current_thread()
     kind: int32 = t[0].px[0].fdn_kind[fdn]
     arg: int32 = t[0].px[0].fdn_arg[fdn]
+    if _fdn_may(kind, arg, PERM_W) < 0:
+        return cast[int64](EPERM)
     if kind == DEVFD_CONS:
         console_write(buf, n)
         return cast[int64](n)
@@ -2213,7 +2452,19 @@ def vfs_fdbind(pid: int32, fdnum: int32, kind: int32, arg: int32) -> int32:
                 cok = 1
         if cok == 0:
             return _err(EBADF, "fdbind: not a device channel")
-    elif kind != DEVFD_CONS and kind != DEVFD_NONE:
+    elif kind == DEVFD_CONS:
+        # the console is the host owner's; another user binds it only where
+        # it holds it already (a shell that became none at the console)
+        if dup == 0 and me[0].uid != UID_OWNER and (me[0].flags & TF_PROC) != 0:
+            held: uint32 = 0
+            hn: uint32 = 0
+            while hn < DEVFD_SLOTS:
+                if me[0].px[0].fdn_kind[hn] == DEVFD_CONS:
+                    held = 1
+                hn = hn + 1
+            if held == 0:
+                return _err(EPERM, "fdbind: the console is the host owner's")
+    elif kind != DEVFD_NONE:
         return _err(EINVAL, "fdbind: unknown kind")
     # take the new reference before dropping the old one: rebinding the same
     # pipe end must not let its count touch zero
@@ -2272,6 +2523,14 @@ def vfs_openchan(path: Ptr[uint8], mode: int32) -> int32:
     rc: int32 = _resolve(path, &canon[0], &nsname[0], intent)
     if rc < 0:
         return rc
+    # the same check as an open: mode 0 reads, 1 writes anew, 2 appends
+    cm: uint32 = OREAD
+    if mode == 1:
+        cm = OWRITE | OCREATE | OTRUNC
+    elif mode != 0:
+        cm = OWRITE | OCREATE | OAPPEND
+    if _may_open(&canon[0], cm) < 0:
+        return EPERM
     kind: uint32 = _kind(&canon[0])
     if kind == FS_KIND_9P or kind == FS_KIND_FLASH:
         return _p9_openchan(&canon[0], mode)
@@ -2666,6 +2925,8 @@ def vfs_mkdir(path: Ptr[uint8]) -> int32:
     rc: int32 = _resolve(path, &canon[0], &nsname[0], RES_CREATE)
     if rc < 0:
         return rc
+    if _may_parent(&canon[0], 0) < 0:
+        return EPERM
     if _kind(&canon[0]) == FS_KIND_9P:
         return _p9_mkdir(&canon[0])
     if _kind(&canon[0]) == FS_KIND_FLASH:
@@ -2708,6 +2969,12 @@ def vfs_unlink(path: Ptr[uint8]) -> int32:
     rc: int32 = _resolve(path, &canon[0], &nsname[0], RES_CHANGE)
     if rc < 0:
         return rc
+    if _kind(&canon[0]) == FS_KIND_SRV:
+        # a posted connection is removed by who posted it
+        if _may(&canon[0], PERM_W) < 0:
+            return EPERM
+    elif _may_parent(&canon[0], 2) < 0:
+        return EPERM
     if _kind(&canon[0]) == FS_KIND_FAT:
         frel: Ptr[uint8] = cast[Ptr[uint8]](vfs_fs_rel(_pc(&canon[0])))
         mutex_lock(&fs_lock)
@@ -2765,6 +3032,10 @@ def vfs_rename(oldpath: Ptr[uint8], newpath: Ptr[uint8]) -> int32:
         rc = _resolve(newpath, &cn[0], &nsname[0], RES_NEWNAME)
     if rc < 0:
         return rc
+    # the old name leaves its directory, the new one enters its own (and
+    # takes the place of a file that may be there)
+    if _may_parent(&co[0], 1) < 0 or _may_parent(&cn[0], 1) < 0:
+        return EPERM
     if _kind(&co[0]) == FS_KIND_FLASH and _kind(&cn[0]) == FS_KIND_FLASH:
         return nv_rename(cast[Ptr[uint8]](vfs_fs_rel(_pc(&co[0]))), cast[Ptr[uint8]](vfs_fs_rel(_pc(&cn[0]))))
     if _kind(&co[0]) != FS_KIND_TMPFS or _kind(&cn[0]) != FS_KIND_TMPFS:
@@ -2812,6 +3083,22 @@ def _putstr(b: Ptr[uint8], off: uint32, s: Ptr[uint8]) -> uint32:
     return off + 2 + n
 
 
+# Who owns the file the next stat record is for (_stat_encode takes it and
+# sets it back to the host owner), and who owned the last one encoded.
+stat_uid: uint32 = 1
+stat_last_uid: uint32 = 1
+
+# Modes of files that have none of their own (docs/users.md).  A device
+# file is the host owner's, read and write, plus what user_dev_public
+# opens to everybody; the card (FAT keeps neither owners nor modes) is the
+# host owner's, whole.
+MODE_DEV: uint32 = 0x180            # rw-------
+MODE_FAT_FILE: uint32 = 0x180       # rw-------
+MODE_FAT_DIR: uint32 = 0x1C0        # rwx------
+MODE_FLASH_OLD: uint32 = 0x180      # a flash file written before files had modes: rw-------
+MODE_FLASH_DIR_OLD: uint32 = 0x1ED  # ... a directory: rwxr-xr-x
+
+
 # Encode a 9P2000 stat record, the format of Hamnix's SYS_STAT_P9:
 #   size[2] type[2] dev[4] qid.type[1] qid.vers[4] qid.path[8] mode[4]
 #   atime[4] mtime[4] length[8] name[s] uid[s] gid[s] muid[s]
@@ -2833,9 +3120,14 @@ def _stat_encode(buf: Ptr[uint8], nbuf: uint64, name: Ptr[uint8], qtype: uint32,
     _put32(buf, 33, cast[uint32](length))
     _put32(buf, 37, cast[uint32](length >> 32))
     off: uint32 = _putstr(buf, 41, name)
-    off = _putstr(buf, off, "hmicro")
-    off = _putstr(buf, off, "hmicro")
-    off = _putstr(buf, off, "hmicro")
+    # uid, gid, muid: the file's owner (stat_uid, which the caller set;
+    # the host owner when it did not), whose group is the owner alone
+    un: Ptr[uint8] = user_name(stat_uid)
+    stat_last_uid = stat_uid
+    stat_uid = UID_OWNER
+    off = _putstr(buf, off, un)
+    off = _putstr(buf, off, un)
+    off = _putstr(buf, off, un)
     return cast[int64](off)
 
 
@@ -2850,6 +3142,7 @@ def _basename(canon: Ptr[uint8]) -> Ptr[uint8]:
 
 def _stat_slot(slot: int32, name: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64) -> int64:
     mode: uint32 = tmpfs_table[slot].mode & 0x1FF
+    stat_uid = tmpfs_table[slot].owner_uid
     qt: uint32 = 0
     ln: uint64 = 0
     if tmpfs_is_dir(slot) != 0:
@@ -2885,19 +3178,32 @@ def _stat_key(canon: Ptr[uint8], name: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64
         nsz: uint32 = 0
         nmt: uint32 = 0
         nid: uint32 = 0
-        nk: int32 = nv_stat(cast[Ptr[uint8]](vfs_fs_rel(_pc(canon))), &nsz, &nmt, &nid)
+        npm: uint32 = 0
+        nk: int32 = nv_stat(cast[Ptr[uint8]](vfs_fs_rel(_pc(canon))), &nsz, &nmt, &nid, &npm)
         if nk < 0:
             return cast[int64](nk)
+        # the record's owner and mode (fs/norfs.ad NF_PERM_*); a record from
+        # before files had them is the host owner's, a file of it for the
+        # owner alone
+        nmode: uint32 = MODE_FLASH_OLD
         if nk == 2:
-            return _stat_encode(buf, nbuf, name, QTDIR, 0x8000000 + cast[uint64](nid), DMDIR | 0x1FF, nmt, 0)
-        return _stat_encode(buf, nbuf, name, 0, 0x8000000 + cast[uint64](nid), 0x1B6, nmt, cast[uint64](nsz))
+            nmode = MODE_FLASH_DIR_OLD
+        if (npm & 0x8000) != 0:
+            nmode = npm & 0x1FF
+            if (npm & 0x200) != 0:
+                stat_uid = UID_NONE
+        if nk == 2:
+            return _stat_encode(buf, nbuf, name, QTDIR, 0x8000000 + cast[uint64](nid), DMDIR | nmode, nmt, 0)
+        return _stat_encode(buf, nbuf, name, 0, 0x8000000 + cast[uint64](nid), nmode, nmt, cast[uint64](nsz))
     if kind == FS_KIND_SRV:
         xrel: Ptr[uint8] = cast[Ptr[uint8]](vfs_fs_rel(_pc(canon)))
         if xrel[0] == 0:
             return _stat_encode(buf, nbuf, name, QTDIR, 0x7000, DMDIR | 0x1FF, 0, 0)
         if srv_find(_proc_rel(xrel)) < 0:
             return cast[int64](_err(ENOENT, "file does not exist"))
-        return _stat_encode(buf, nbuf, name, 0, 0x7001 + cast[uint64](srv_find(_proc_rel(xrel))), 0x1B6, 0, 0)
+        # a posted connection is its poster's alone
+        stat_uid = srv_uid(cast[uint32](srv_find(_proc_rel(xrel))))
+        return _stat_encode(buf, nbuf, name, 0, 0x7001 + cast[uint64](srv_find(_proc_rel(xrel))), 0x180, 0, 0)
     if kind == FS_KIND_DEVFS:
         rel: Ptr[uint8] = cast[Ptr[uint8]](vfs_fs_rel(_pc(canon)))
         if rel[0] == 0 or devtree_is_dir(rel) != 0:
@@ -2905,7 +3211,7 @@ def _stat_key(canon: Ptr[uint8], name: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64
         dev: int32 = _dev_lookup(rel)
         if dev == 0:
             return cast[int64](_err(ENOENT, "file does not exist"))
-        return _stat_encode(buf, nbuf, name, 0, 0x1000 + cast[uint64](dev), DMDEVICE | 0x1B6, 0, 0)
+        return _stat_encode(buf, nbuf, name, 0, 0x1000 + cast[uint64](dev), DMDEVICE | _dev_mode(dev), 0, 0)
     if kind == FS_KIND_ROM:
         rrel: Ptr[uint8] = cast[Ptr[uint8]](vfs_fs_rel(_pc(canon)))
         if rrel[0] == 0:
@@ -2927,11 +3233,41 @@ def _stat_key(canon: Ptr[uint8], name: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64
             return _stat_encode(buf, nbuf, name, QTDIR, 0x5000, DMDIR | 0x16D, 0, 0)
         if proc_pid_dir(prel) != 0 or _seq(prel, "svc") != 0:
             return _stat_encode(buf, nbuf, name, QTDIR, 0x5100, DMDIR | 0x16D, 0, 0)
-        if svc_lookup(prel) != 0 or _seq(prel, "svc/ctl") != 0:
-            return _stat_encode(buf, nbuf, name, 0, 0x5200 + cast[uint64](svc_lookup(prel)), 0x1B6, 0, 0)
-        if proc_lookup(prel) == 0 and proc_note_pid(prel) == 0 and proc_ctl_pid(prel) == 0 and proc_ns_pid(prel) == 0 and proc_threads_pid(prel) == 0 and proc_fd_pid(prel) == 0 and proc_syscall_pid(prel) == 0 and proc_mem_pid(prel) == 0:
+        if _seq(prel, "svc/ctl") != 0:
+            return _stat_encode(buf, nbuf, name, 0, 0x5200, 0x180, 0, 0)        # the supervisor's commands: the host owner's
+        if svc_lookup(prel) != 0:
+            return _stat_encode(buf, nbuf, name, 0, 0x5200 + cast[uint64](svc_lookup(prel)), 0x124, 0, 0)
+        # A process's files are its user's: note is written (0200), ctl
+        # written and, where it says something, read (0600); what shows the
+        # process's memory, its system calls and its descriptors is for its
+        # user alone (0400); its namespace and its threads anybody may read.
+        ppid: uint32 = proc_note_pid(prel)
+        pmode: uint32 = 0x080
+        if ppid == 0:
+            ppid = proc_ctl_pid(prel)
+            pmode = 0x180
+        if ppid == 0:
+            ppid = proc_mem_pid(prel) | proc_syscall_pid(prel) | proc_fd_pid(prel)
+            pmode = 0x100
+        if ppid == 0:
+            ppid = proc_ns_pid(prel) | proc_threads_pid(prel)
+            pmode = 0x124
+        if ppid != 0:
+            ppt: Ptr[Thread] = thread_by_tid(ppid)
+            if ppt != cast[Ptr[Thread]](0):
+                stat_uid = ppt[0].uid
+            return _stat_encode(buf, nbuf, name, 0, 0x5001, pmode, 0, 0)
+        pw: uint32 = proc_lookup(prel)
+        if pw == 0:
             return cast[int64](_err(ENOENT, "file does not exist"))
-        return _stat_encode(buf, nbuf, name, 0, 0x5001 + cast[uint64](proc_lookup(prel)), 0x124, 0, 0)
+        # the system's files: read by everybody; the clock and the power
+        # settings written by the host owner; the keys and the profiler its alone
+        pmode = 0x124
+        if pw == PROC_REALTIME or pw == PROC_POWER:
+            pmode = 0x1A4
+        elif pw == PROC_KEYS or pw == PROC_PROF:
+            pmode = 0x180
+        return _stat_encode(buf, nbuf, name, 0, 0x5001 + cast[uint64](pw), pmode, 0, 0)
     if kind == FS_KIND_FAT:
         srel: Ptr[uint8] = cast[Ptr[uint8]](vfs_fs_rel(_pc(canon)))
         fcl: uint64 = 0
@@ -2946,10 +3282,10 @@ def _stat_key(canon: Ptr[uint8], name: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64
         elif fat_stat(_pc(srel), &fcl, &fsz, &fdir, &fmt) == 0:
             fr = cast[int64](_err(ENOENT, "file does not exist"))
         elif fdir != 0:
-            fr = _stat_encode(buf, nbuf, name, QTDIR, 0x4000, DMDIR | 0x1FF, fmt, 0)
+            fr = _stat_encode(buf, nbuf, name, QTDIR, 0x4000, DMDIR | MODE_FAT_DIR, fmt, 0)
         else:
             # (the time: when it was last written, from the card: 2026-12-12)
-            fr = _stat_encode(buf, nbuf, name, 0, 0x4000 + fcl, 0x1B6, fmt, fsz)
+            fr = _stat_encode(buf, nbuf, name, 0, 0x4000 + fcl, MODE_FAT_FILE, fmt, fsz)
         mutex_unlock(&fs_lock)
         return fr
     if kind != FS_KIND_TMPFS:
@@ -2972,7 +3308,7 @@ def vfs_fstat(fd: int32, buf: Ptr[uint8], nbuf: uint64) -> int64:
     if f == cast[Ptr[OpenFile]](0):
         r = cast[int64](_err(EBADF, "fstat: bad fd"))
     elif f[0].kind == OF_DEV:
-        r = _stat_encode(buf, nbuf, "dev", 0, 0x1000 + cast[uint64](f[0].slot), DMDEVICE | 0x1B6, 0, 0)
+        r = _stat_encode(buf, nbuf, "dev", 0, 0x1000 + cast[uint64](f[0].slot), DMDEVICE | _dev_mode(f[0].slot), 0, 0)
     elif f[0].kind == OF_FDNAME:
         r = _stat_encode(buf, nbuf, "fd", 0, 0x3001 + cast[uint64](f[0].slot), DMDEVICE | 0x1B6, 0, 0)
     elif f[0].kind == OF_ROM:
@@ -2988,13 +3324,47 @@ def vfs_fstat(fd: int32, buf: Ptr[uint8], nbuf: uint64) -> int64:
     elif f[0].kind == OF_SOCK:
         r = _stat_encode(buf, nbuf, "", 0, 0x7100, 0x1B6, 0, 0)
     elif f[0].kind == OF_FAT or f[0].kind == OF_FATW:
-        r = _stat_encode(buf, nbuf, "", 0, 0x4000 + f[0].aux0, 0x1B6, 0, f[0].aux1)
+        r = _stat_encode(buf, nbuf, "", 0, 0x4000 + f[0].aux0, MODE_FAT_FILE, 0, f[0].aux1)
     elif f[0].kind == OF_DIR:
         r = _stat_encode(buf, nbuf, "", QTDIR, 0, DMDIR | 0x1ED, 0, 0)
     else:
         r = _stat_slot(f[0].slot, "", buf, nbuf)
     mutex_unlock(&fs_lock)
     return r
+
+
+# chmod(path, mode): the nine permission bits of a file or directory, by
+# its owner (Plan 9: wstat of the mode).  Files in memory and on the flash
+# have a mode of their own; everything else has the mode of what it is.
+def vfs_chmod(path: Ptr[uint8], mode: uint32) -> int32:
+    key: Array[256, uint8]
+    nsname: Array[256, uint8]
+    rc: int32 = _resolve(path, &key[0], &nsname[0], RES_CHANGE)
+    if rc < 0:
+        return rc
+    uid: Array[1, uint32]
+    om: Array[1, uint32]
+    kind: uint32 = _kind(&key[0])
+    if kind != FS_KIND_TMPFS and kind != FS_KIND_FLASH:
+        return _err(EPERM, "chmod: this file has no mode of its own (files in memory and on the flash have)")
+    if _perm_of(&key[0], &uid[0], &om[0]) == 0:
+        return _err(ENOENT, "file does not exist")
+    if uid[0] != user_cur():
+        return _err(EPERM, "chmod: not the file's owner")
+    mode = mode & 0x1FF
+    if kind == FS_KIND_FLASH:
+        pm: uint32 = 0x8000 | mode
+        if uid[0] == UID_NONE:
+            pm = pm | 0x200
+        return nv_chmod(cast[Ptr[uint8]](vfs_fs_rel(_pc(&key[0]))), pm)
+    mutex_lock(&fs_lock)
+    slot: int32 = tmpfs_lookup(_pc(&key[0]))
+    if slot < 0:
+        rc = _err(ENOENT, "file does not exist")
+    else:
+        tmpfs_table[slot].mode = (tmpfs_table[slot].mode & 0xFFFFFE00) | mode
+    mutex_unlock(&fs_lock)
+    return rc
 
 
 def vfs_chdir(path: Ptr[uint8]) -> int32:
@@ -3361,6 +3731,8 @@ def vfs_srv_open(name: Ptr[uint8]) -> int32:
     wp: int32 = 0
     if srv_get(name, &rp, &wp) < 0:
         return _err(ENOENT, "srv_open: no such server in /srv")
+    if srv_uid(cast[uint32](srv_find(name))) != user_cur():
+        return _eperm()                 # a posted connection is its poster's alone
     mutex_lock(&fs_lock)
     fd: int32 = 0
     if wp == SRV_DEVICE:
@@ -3411,6 +3783,8 @@ def vfs_mount_9p(srvfd: int32, afd: int32, oldp: Ptr[uint8], flag: uint32, aname
     conn: int32 = p9c_connect(kind, rp, wp, srv_name_of(rp, wp), afid, aname)
     if conn < 0:
         return conn
+    if cast[uint32](conn) < P9C_MAX:
+        p9_uid[conn] = cast[uint8](user_cur())      # its files are this user's to use (_perm_of)
     spec[0] = 35
     spec[1] = 77
     spec[_put_dec(&spec[0], 2, cast[uint32](conn))] = 0
@@ -3492,6 +3866,12 @@ def vfs_init():
     pipe_init()
     tmpfs_mkdir("/root/tmp")
     tmpfs_mkdir("/root/etc")
+    # /tmp is everybody's to write (a name in it is removed by its owner
+    # or the directory's: _may_parent); everything else the boot makes is
+    # the host owner's, rwxr-xr-x and rw-r--r--
+    tmpfs_table[tmpfs_lookup("/root/tmp")].mode = 0x1FF
+    devtree_add("user", cast[uint64](&_user_rd), cast[uint64](&_user_wr), 0)
+    devtree_add("hostowner", cast[uint64](&_user_rd), 0, 1)
     sched_exit_hook = _vfs_thread_exit
     sched_exit_hook_set = 1
     sched_spawn_hook = _vfs_thread_spawn

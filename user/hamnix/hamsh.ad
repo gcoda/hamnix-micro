@@ -6588,7 +6588,17 @@ def _newshell_become(target_uid: uint32, target_user: Ptr[uint8],
         # shell (it'll load /etc/users/<target>.ns per Phase 9), then
         # exec.
         rs: int32 = -1
-        if auth_fd >= 0:
+        if target_uid == 2:
+            # Hamnix Micro: the user none (docs/users.md).  Anybody may
+            # become none, there is nothing to prove: "none" written to
+            # /dev/user, the Plan 9 way, and there is no way back.
+            rs = -1
+            nfd: int32 = sys_open_mode(cast[Ptr[uint8]]("/dev/user"), 1)
+            if nfd >= 0:
+                if sys_write(nfd, cast[Ptr[uint8]]("none"), 4) == 4:
+                    rs = 0
+                sys_close(nfd)
+        elif auth_fd >= 0:
             # Password-proof elevation (mirrors su.ad). The fd carries
             # the verified-uid verdict; the kernel sets uid+gid to it.
             rs = sys_setuid_auth(auth_fd)
@@ -6737,6 +6747,8 @@ def builtin_newshell(argc: int32) -> int32:
     if cur_uid == 1 and target_uid == 1:
         # No-password fast path: auth_fd = -1 → child uses SYS_SETUID.
         return _newshell_become(target_uid, target_user, cmd_string, -1)
+    if target_uid == 2:
+        return _newshell_become(target_uid, target_user, cmd_string, -1)     # none: no password (Hamnix Micro)
     # Step 2: prompt password. The read is a RAW byte read of fd 0
     # (below) — it never goes through the interactive line editor, and
     # the kernel console (serial / framebuffer / SSH bridge) does NOT
@@ -10919,7 +10931,17 @@ def _builtin_kill(node: int32, argc: int32):
         return
     if pid > 0:
         # #450 F6: SIGKILL → Plan-9 note "kill" written to /proc/<pid>/note.
-        p9_note(pid, cast[Ptr[uint8]]("kill"))
+        if p9_note(pid, cast[Ptr[uint8]]("kill")) < 0:
+            # Hamnix Micro: another user's process (docs/users.md) is not
+            # this one's to end: said, status 1.  (Any other failure is
+            # as before: a process that has ended meanwhile is no error.)
+            ke: Array[64, uint8]
+            ke[0] = 0
+            sys_errstr(&ke[0], 64)
+            if cstr_eq(&ke[0], cast[Ptr[uint8]]("permission denied")) != 0:
+                errstr_set("kill: permission denied (the process is another user's)")
+                eval_status = 1
+                return
         eval_status = 0
         _kill_settle(pid)
     else:

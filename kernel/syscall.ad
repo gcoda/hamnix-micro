@@ -19,6 +19,7 @@
 # Pointers from an unprivileged caller are checked against what the MPU lets
 # that caller touch before the kernel uses them.
 
+from kernel.user import user_is_owner, user_may_proc
 from kernel.sched.core import Thread, thr, current_thread, sched_current, sched_now, sched_now_us, thread_create, thread_exit, thread_exit_proc, thread_intr_clear, thread_errstr, thread_join, thread_yield, thread_sleep, thread_by_tid, set_current_errstr, thread_killed, thread_dying, thread_poll_wait, note_notify, note_noted, note_at_sysret, thread_park_if_stopped, tty_fg_pgid, KILL_EXIT_CODE, TF_USER, TF_PROC, T_UNUSED, PF_TOLD_NOSPACE, PF_TOLD_NOPROC
 from kernel.uaccess import uok, ustr
 from kernel.ktrace import trace_n, trace_sys
@@ -26,7 +27,7 @@ from kernel.thr import thr_create, thr_join, sys_semacquire, sys_semrelease, sys
 from kernel.proc import proc_sys_spawn, proc_exec, proc_rfork, proc_waitpid, proc_waitpid_jc, proc_release_held
 from kernel.rt import rt_memcpy
 from mm.slab import user_arena_start, user_arena_end, umalloc_aligned, ufree
-from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_write, vfs_lseek, vfs_dup, vfs_dup2, vfs_mkdir, vfs_unlink, vfs_rename, vfs_stat, vfs_fstat, vfs_chdir, vfs_getcwd, vfs_fdbind, vfs_fdslot_kind, vfs_fdslot_arg, vfs_pipechan, vfs_openchan, vfs_fd_is_pipe, vfs_fd_is_flash, vfs_bind, vfs_unmount, vfs_nslabel, vfs_nsid, vfs_mount_9p, vfs_fauth, vfs_write_nb, vfs_socketpair, vfs_srv_post, vfs_srv_open, OREAD, OWRITE, ORDWR, OTRUNC, OCREATE, OAPPEND, DMDIR, EFAULT, EINVAL, ENOSYS, ENOMEM
+from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_write, vfs_lseek, vfs_dup, vfs_dup2, vfs_mkdir, vfs_unlink, vfs_rename, vfs_stat, vfs_fstat, vfs_chdir, vfs_getcwd, vfs_fdbind, vfs_fdslot_kind, vfs_fdslot_arg, vfs_chmod, vfs_pipechan, vfs_openchan, vfs_fd_is_pipe, vfs_fd_is_flash, vfs_bind, vfs_unmount, vfs_nslabel, vfs_nsid, vfs_mount_9p, vfs_fauth, vfs_write_nb, vfs_socketpair, vfs_srv_post, vfs_srv_open, OREAD, OWRITE, ORDWR, OTRUNC, OCREATE, OAPPEND, DMDIR, EFAULT, EINVAL, ENOSYS, ENOMEM
 from drivers.tty.console import console_write
 from fs.svcfs import svc_ctl, svc_publish
 from kernel.exit import hmicro_exit
@@ -111,10 +112,18 @@ SYS_THR_DETACH: uint32 = 528        # (tid): nobody will join it
 SYS_WRITE_NB: uint32 = 529          # (fd, buf, n): a pipe or socketpair end takes what fits, never waits
 SYS_SEG: uint32 = 530               # (bytes, reach): the caller's second data segment made, resized or freed (kernel/proc.ad proc_seg)
 SYS_TICKS_US: uint32 = 531          # (): the kernel's clock in microseconds since boot (sched_now_us)
+SYS_CHMOD: uint32 = 532             # (path, mode): the nine permission bits of a file the caller owns (Plan 9's wstat, its mode)
 
 NB_IDLE_SPINS: uint32 = 16          # empty polls in a row before a yield becomes a wait
 sys_count: uint64 = 0               # system calls dispatched so far
 sys_bad_ptr: uint64 = 0             # calls refused for a bad user pointer
+
+
+# A call that acts on the whole system, or on another user's process, made
+# by a process that may not (kernel/user.ad; docs/users.md).
+def _not_owner(why: Ptr[uint8]) -> int64:
+    set_current_errstr(why)
+    return -1
 
 
 def _bad() -> int64:
@@ -313,9 +322,12 @@ def sys_call(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uin
     if nr == SYS_GET_JIFFIES:
         return cast[int64](sched_now() / 10)        # 100 Hz, as in Hamnix
     if nr == SYS_PUTC:
+        # a byte to the console, whatever the caller's descriptors are: the
+        # host owner's (from another user the byte is dropped)
         ch: Array[8, uint8]
         ch[0] = cast[uint8](a0)
-        console_write(&ch[0], 1)
+        if user_is_owner() != 0:
+            console_write(&ch[0], 1)
         return 0
     if nr == SYS_EXECVE:
         if ustr(a0) == 0:
@@ -412,15 +424,23 @@ def _sys_p9(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uint
         if tp == cast[Ptr[Thread]](0):
             set_current_errstr("setpgid: no such pid")
             return -3
+        if user_may_proc(tp) == 0:
+            return _not_owner("setpgid: a process of another user")
         tp[0].pgid = cast[uint32](a1)
         if a1 == 0:
             tp[0].pgid = tp[0].tid
         return 0
     if nr == SYS_TCSETPGRP:
-        tty_fg_pgid = cast[uint32](a0)
+        # the group Ctrl-C at the console goes to: the host owner's to say
+        # (a shell of another user asks at every command, as every shell
+        # does: it is not told no, and nothing changes)
+        if user_is_owner() != 0:
+            tty_fg_pgid = cast[uint32](a0)
         return 0
     if nr == SYS_SVC_CTL:
         # the shell's service supervisor and its mailbox (fs/svcfs.ad)
+        if user_is_owner() == 0:
+            return _not_owner("services are the host owner's")
         sv: int32 = cast[int32](cast[uint32](a0))
         if sv == 7:
             if a2 == 0 or a2 > 4096 or uok(a1, a2, 1) == 0:
@@ -430,6 +450,8 @@ def _sys_p9(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uint
                 return _bad()
         return svc_ctl(sv, cast[Ptr[uint8]](a1), a2)
     if nr == SYS_SVC_PUBLISH:
+        if user_is_owner() == 0:
+            return _not_owner("services are the host owner's")
         if ustr(a0) == 0 or (a1 != 0 and uok(a1, 400, 0) == 0):
             return _bad()
         return cast[int64](svc_publish(cast[Ptr[uint8]](a0), cast[Ptr[uint8]](a1)))
@@ -563,16 +585,24 @@ def _sys_own(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64) -> int6
         return proc_brk(a0)
     if nr == SYS_SEG:
         return proc_seg(a0, a1)
+    if nr == SYS_CHMOD:
+        if ustr(a0) == 0:
+            return _bad()
+        return cast[int64](vfs_chmod(cast[Ptr[uint8]](a0), cast[uint32](a1)))
     if nr == SYS_TICKS_US:
         # (here, among the numbers from 512: until 2026-12-07 it sat in the
         # chain for the low numbers, which a 531 never reaches, and every
         # call answered ENOSYS)
         return cast[int64](sched_now_us())
     if nr == SYS_HALT:
+        if user_is_owner() == 0:
+            return _not_owner("halt: only the host owner stops the system")
         flashfs_sync()                  # files open on the flash are committed, the chip is idle
         hmicro_exit(cast[uint32](a0))
         return 0
     if nr == SYS_SUSPEND:
+        if user_is_owner() == 0:
+            return _not_owner("suspend: only the host owner suspends the system")
         return cast[int64](power_suspend(a0, cast[uint32](a1)))
     set_current_errstr("unknown syscall")
     return cast[int64](ENOSYS)
@@ -637,7 +667,7 @@ def _stack_args_slow(nr: uint32) -> uint32:
         return 2
     if nr == SYS_SVC_PUBLISH:
         return 1
-    if nr == SYS_WAITPID or nr == SYS_WAITPID_JC or nr == SYS_SPAWN or nr == SYS_OPENCHAN or nr == SYS_SRV_POST or nr == SYS_OPEN_MODE or nr == SYS_FDSLOT_KIND or nr == SYS_FDSLOT_ARG or nr == SYS_SETPGID or nr == SYS_SUSPEND:
+    if nr == SYS_WAITPID or nr == SYS_WAITPID_JC or nr == SYS_SPAWN or nr == SYS_OPENCHAN or nr == SYS_SRV_POST or nr == SYS_OPEN_MODE or nr == SYS_FDSLOT_KIND or nr == SYS_FDSLOT_ARG or nr == SYS_SETPGID or nr == SYS_SUSPEND or nr == SYS_CHMOD:
         return 1
     if nr == SYS_EXECVE:
         return 2

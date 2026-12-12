@@ -86,7 +86,8 @@
 from board.progs import EXPORTFS_MSIZE, EXPORTFS_NFID, EXPORTFS_DLIST, EXPORTFS_NWORK, EXPORTFS_NQ, EXPORTFS_WSTACK
 from lib.thread import QLock, qlock, qunlock, semacquire, semrelease, tsemacquire, thr_start, thr_detach, thr_join, thr_exit, threadint
 from lib.net.dial import NetConn, net_listen_fd, net_read, net_write
-from lib.auth9p import a9_nonce, a9_challenge, a9_message, a9_verify, a9_bind
+from lib.auth9p import a9_nonce, a9_challenge, a9_message, a9_verify, a9_bind, a9_user
+from lib.user import user_become_none, AK_OWNER, AK_NONE
 from lib.p9s import p9s_server, p9s_listener_ctl, p9s_err
 from lib.crypto.p9skdf import p9s_hexH
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -155,6 +156,7 @@ need_auth: uint32 = 0
 a_used: Array[2, uint32]
 a_fid: Array[2, uint32]
 a_ok: Array[2, uint32]
+conn_user: uint32 = 0               # the user this connection is served as, once a key was accepted (lib/user.ad)
 a_nonce: Array[130, uint8]          # 2 x 65
 a_user: Array[64, uint8]            # 2 x 32
 a_aname: Array[128, uint8]          # 2 x 64
@@ -535,6 +537,22 @@ def auth_io(w: Ptr[Work], a: uint32, size: uint32) -> int32:
     if ml == 0 or a9_verify(&w[0].rx[23], count2, &m[0], ml, &why) != 0:
         a_ok[a] = 0
         return rerror(w, why)
+    # The connection is served as the user of the first key it accepted
+    # (docs/users.md): for a key whose line says user=none this process
+    # becomes none, for good, before anything is served; a later key of
+    # another user is refused on this connection.
+    if conn_user == 0:
+        if a9_user == AK_NONE:
+            if user_become_none() < 0:
+                a_ok[a] = 0
+                return rerror(w, "auth: cannot serve as the user none (/dev/user)")
+        elif a9_user != AK_OWNER:
+            a_ok[a] = 0
+            return rerror(w, "auth: refused")
+        conn_user = a9_user
+    elif conn_user != a9_user:
+        a_ok[a] = 0
+        return rerror(w, "auth: this connection is served as another user: call again with this key")
     a_ok[a] = 1
     return reply(w, 119, p32(w, 7, count2))
 

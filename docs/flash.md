@@ -333,7 +333,7 @@ multiple of 4.
 | 2 | 1 | nlen | length of the name in bytes (the kernel accepts 1..63; 0 for the super record) |
 | 3 | 1 | | zero |
 | 4 | 2 | plen | length of the payload in bytes |
-| 6 | 2 | | zero |
+| 6 | 2 | perm | the file's or directory's owner and mode (since 2026-12-12, [`users.md`](users.md)): bit 15 set: the field is in use; bit 9: the owner is the user `none` (else the host owner); bits 8..0: the mode, `rwxrwxrwx`. **Zero in every record written before** (and by `tools/norfs.py build`): the host owner's, and the kernel treats such a file as `rw-------`, such a directory as `rwxr-xr-x`. Covered by hcrc like the rest of the header; a reader that does not know it ignores it |
 | 8 | 4 | id | the file's or directory's id: 2 and up, never reused while a record with it exists (0 for the super record; 1 is the root directory, which has no record) |
 | 12 | 4 | parent | id of the directory the name is in (1: the root) |
 | 16 | 4 | size | the file's size in bytes (0 for a directory) |

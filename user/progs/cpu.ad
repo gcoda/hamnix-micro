@@ -42,7 +42,8 @@
 #
 # The session waits at most 30 s for the PC's answer in step 1.
 
-from lib.auth9p import a9_nonce, a9_challenge_of, a9_message_of, a9_verify, a9_mount, a9_bind
+from lib.auth9p import a9_nonce, a9_challenge_of, a9_message_of, a9_verify, a9_mount, a9_bind, a9_user, a9_mount_as_none
+from lib.user import AK_OWNER, AK_NONE
 from lib.p9s import p9s_server, p9s_listener_ctl, p9s_err
 from lib.crypto.p9skdf import p9s_hexH
 
@@ -259,6 +260,12 @@ def serve(plain: uint32) -> int32:
     cn: uint32 = cast[uint32](r)
     # 2. the PC's tree at /mnt/term, in a namespace of this session's own
     sys_rfork(0x008)                    # RFNAMEG: a copy of the namespace for this process
+    # a key whose line in authorized_keys says user=none: the session is
+    # none's (lib/auth9p.ad does it at the mount; docs/users.md)
+    if a9_user != AK_OWNER:
+        if a9_user != AK_NONE:
+            return 1
+        a9_mount_as_none = 1
     w2: Array[96, uint8]
     if a9_mount(0, "/mnt/term", 0, "", "/etc/ssh/id_ed25519", &w2[0]) < 0:
         return 1                        # nobody to tell: the call is 9P now

@@ -247,6 +247,10 @@ def sys_fdslot_kind(pid: int32, fdnum: int32) -> int32:
     return cast[int32](hmicro_syscall(287, cast[uint64](pid), cast[uint64](fdnum), 0, 0, 0, 0))
 
 
+def sys_chmod(path: Ptr[uint8], mode: uint32) -> int32:
+    return cast[int32](hmicro_syscall(532, cast[uint64](path), cast[uint64](mode), 0, 0, 0, 0))
+
+
 def sys_fdslot_arg(pid: int32, fdnum: int32) -> int32:
     return cast[int32](hmicro_syscall(324, cast[uint64](pid), cast[uint64](fdnum), 0, 0, 0, 0))
 

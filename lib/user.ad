@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- users, for the programs that let callers in (ssh, cpu -R,
+# exportfs -a; docs/users.md).  The kernel's half is kernel/user.ad.
+#
+# A line of /etc/ssh/authorized_keys names the user its key logs in as:
+#
+#     ssh-ed25519 AAAA... comment               the host owner (as always)
+#     user=none ssh-ed25519 AAAA... comment     the user none
+#
+# Any other word before the key's type makes the line one that lets nobody
+# in, as before.  The first line that holds the key decides.
+
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+
+AK_OWNER: uint32 = 1
+AK_NONE: uint32 = 2
+
+
+def _ak_has(ln: Ptr[uint8], n: uint32, at: uint32, w: Ptr[uint8]) -> uint32:
+    # the length of w if ln[at..n) starts with it, else 0
+    k: uint32 = 0
+    while w[k] != 0:
+        if at + k >= n or ln[at + k] != w[k]:
+            return 0
+        k = k + 1
+    return k
+
+
+# The user of the authorized_keys line ln[0..n): AK_OWNER or AK_NONE with
+# off[0] where the key's base64 text starts (behind "ssh-ed25519 "), or 0
+# for a line that names no ed25519 key this way.
+def ak_line(ln: Ptr[uint8], n: uint32, off: Ptr[uint32]) -> uint32:
+    u: uint32 = AK_OWNER
+    at: uint32 = _ak_has(ln, n, 0, "user=none ")
+    if at != 0:
+        u = AK_NONE
+    k: uint32 = _ak_has(ln, n, at, "ssh-ed25519 ")
+    if k == 0:
+        return 0
+    off[0] = at + k
+    return u
+
+
+# The calling process becomes the user none, for good: "none" written to
+# /dev/user.  0, or -1 (then the caller must not go on for that user).
+def user_become_none() -> int32:
+    fd: int32 = sys_open_mode("/dev/user", 1)
+    if fd < 0:
+        return -1
+    r: int64 = sys_write(fd, "none", 4)
+    sys_close(fd)
+    if r != 4:
+        return -1
+    return 0

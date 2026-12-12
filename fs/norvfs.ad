@@ -17,9 +17,9 @@
 # `halt`, and at "sync" written to /dev/flashctl.
 
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
-from kernel.sched.core import set_current_errstr, thread_killed
+from kernel.sched.core import set_current_errstr, thread_killed, current_task_uid
 from drivers.rtc.cmos import rtc_read_unix_time, rtc_is_set
-from fs.norfs import nf_mount, nf_unmount, nf_format, nf_open, nf_close, nf_read, nf_write, nf_size, nf_stat, nf_list, nf_mkdir, nf_unlink, nf_rename, nf_sync, nf_mounted, nf_time, nf_why, NfRec, NF_WR, NF_CREATE, NF_TRUNC, T_DIR
+from fs.norfs import nf_mount, nf_unmount, nf_format, nf_open, nf_close, nf_read, nf_write, nf_size, nf_stat, nf_list, nf_mkdir, nf_unlink, nf_rename, nf_sync, nf_mounted, nf_time, nf_why, nf_chmod, nf_perm_file, nf_perm_dir, NF_PERM_SET, NF_PERM_NONE, NfRec, NF_WR, NF_CREATE, NF_TRUNC, T_DIR
 
 nv_lock: Mutex
 nv_ready: uint32 = 0
@@ -36,6 +36,13 @@ def nv_enter():
     mutex_lock(&nv_lock)
     if rtc_is_set != 0:
         nf_time = cast[uint32](rtc_read_unix_time())
+    # what is made in this call is the caller's: rw-r--r--, rwxr-xr-x
+    # (current_task_uid: 2 is the user none, kernel/user.ad)
+    nf_perm_file = NF_PERM_SET | 0x1A4
+    nf_perm_dir = NF_PERM_SET | 0x1ED
+    if current_task_uid() == 2:
+        nf_perm_file = nf_perm_file | NF_PERM_NONE
+        nf_perm_dir = nf_perm_dir | NF_PERM_NONE
 
 
 def nv_leave():
@@ -92,7 +99,7 @@ def nv_kind(rel: Ptr[uint8]) -> uint32:
 
 
 # 1 a file, 2 a directory, or an errno; size, mtime and id for the stat record.
-def nv_stat(rel: Ptr[uint8], size: Ptr[uint32], mtime: Ptr[uint32], id: Ptr[uint32]) -> int32:
+def nv_stat(rel: Ptr[uint8], size: Ptr[uint32], mtime: Ptr[uint32], id: Ptr[uint32], perm: Ptr[uint32]) -> int32:
     r: NfRec
     nv_enter()
     k: int32 = nf_stat(rel, &r)
@@ -102,10 +109,12 @@ def nv_stat(rel: Ptr[uint8], size: Ptr[uint32], mtime: Ptr[uint32], id: Ptr[uint
     size[0] = 0
     mtime[0] = 0
     id[0] = 1
+    perm[0] = 0                     # (the root: no record; the host owner's, rwxr-xr-x)
     if k == 2:
         return 2
     mtime[0] = r.mtime
     id[0] = r.id
+    perm[0] = r.perm
     if r.typ == T_DIR:
         return 2
     size[0] = r.size
@@ -197,6 +206,18 @@ def nv_mkdir(rel: Ptr[uint8]) -> int32:
     nv_enter()
     r: int32 = nf_mkdir(rel)
     nv_leave()
+    if r < 0:
+        return nv_err(r)
+    return 0
+
+
+def nv_chmod(rel: Ptr[uint8], perm: uint32) -> int32:
+    nv_enter()
+    r: int32 = nf_chmod(rel, perm)
+    nv_leave()
+    if r == -16:
+        set_current_errstr("chmod: the root of the flash file system keeps its mode")
+        return r
     if r < 0:
         return nv_err(r)
     return 0

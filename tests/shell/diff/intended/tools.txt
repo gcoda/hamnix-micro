@@ -607,10 +607,10 @@ drwxr-xr-x hmicro 0	d2
 drwxr-xr-x hmicro 0	m1
 drwxr-xr-x hmicro 0	m2
 --- status 0
-@ 198 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. Since 2026-12-04 /tmp/d1 also holds the file long (cp into a directory). /bin has plumb since the plumber (2026-12-08). sntp since 2026-12-12 (the clock from a time server).
+@ 198 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. Since 2026-12-04 /tmp/d1 also holds the file long (cp into a directory). /bin has plumb since the plumber (2026-12-08). sntp since 2026-12-12 (the clock from a time server). Since 2026-12-12 also chmod and usertest (users and permissions, docs/users.md).
 === ls /tmp/d1 /bin | grep -v flash | wc
 hamsh$ ls /tmp/d1 /bin | grep -v flash | wc
-62 61 333
+64 63 348
 --- status 0
 @ 199 | ls now lists a path as POSIX's ls does (2026-12-04): a missing path is "ls: PATH: no such file or directory" (0.8: "ls: listdir failed: PATH")
 === ls /nonexistent
@@ -700,7 +700,7 @@ fd
 hamsh$ ls /proc | wc
 17 17 102
 --- status 0
-@ 209 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. /bin has plumb since the plumber (2026-12-08). sntp since 2026-12-12 (the clock from a time server).
+@ 209 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. /bin has plumb since the plumber (2026-12-08). sntp since 2026-12-12 (the clock from a time server). Since 2026-12-12 also chmod and usertest (users and permissions, docs/users.md).
 === ls /bin | grep -v flash
 hamsh$ ls /bin | grep -v flash
 hello
@@ -726,6 +726,8 @@ cpu
 trace
 plumb
 rmdir
+chmod
+usertest
 netd
 ping
 nc
@@ -766,7 +768,7 @@ hamsh$ ls -l /bin | grep -v flash | head -5
 -r-xr-xr-x hmicro 4476	help
 -r-xr-xr-x hmicro 23028	ptest
 -r-xr-xr-x hmicro 1576	crel
--r-xr-xr-x hmicro 1072	halt
+-r-xr-xr-x hmicro 1248	halt
 --- status 0
 @ 215 | /tmp/d2 is a real directory with files in it (cp -r, 2026-12-04), so rm (no -r) does not remove it, and since 2026-12-12 it says why and what does; 0.8's d2 was a file
 === rm /tmp/d2

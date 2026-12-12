@@ -1297,7 +1297,7 @@ expect "devices: ls /dev/sht4x" $S '^temperature$'
 expect "devices: text written to /dev/screen/text is on the screen (read back from /dev/screen/text)" $S '^Shown-On-Panel$'
 expect "devices: /dev/screen/data is the frame buffer, 48000 bytes" $S '^[0-9]+ [0-9]+ 48000$'
 expect "devices: text written to /dev/keys is typed on the emulated key matrix and runs as a command" $S '^Typed-Via-Dev-Keys$'
-expect "devices: ls /dev: console, null, zero, ticks, time, timezone, consctl, kmesg, eia1, flash, flashctl, wctl and twelve driver directories and files (time and timezone since 2026-12-12, plumb and wctl since 2026-12-08, mux since milestone 8, gpioev since the robot files, sd since the card's export for USB, net since the LAN9118, kmesg since 2026-12-04)" $S '^24 24 [0-9]+$'
+expect "devices: ls /dev: console, null, zero, user, hostowner, ticks, time, timezone, consctl, kmesg, eia1, flash, flashctl, wctl and twelve driver directories and files (user and hostowner since 2026-12-12, users and permissions; time and timezone since 2026-12-12, plumb and wctl since 2026-12-08, mux since milestone 8, gpioev since the robot files, sd since the card's export for USB, net since the LAN9118, kmesg since 2026-12-04)" $S '^26 26 [0-9]+$'
 expect "help: /bin/help names the namespace commands" $S '^  namespace +bind \[-b\|-a\|-c\] SRC NAME +unmount NAME'
 expect "help: ... 9P and the device files" $S '^  9P +exportfs -s N DIR & +mount /srv/N NAME'
 # milestone 5: 9P
@@ -1478,8 +1478,9 @@ python3 -I tests/9p/net9p_test.py --qemu "$QEMU $QFLAGS -kernel $B/hmicro.elf" $
 cat $B/net9p.txt
 nn="$(grep -c '^\[net9p\] ok: ' $B/net9p.txt)"
 # (an image with /bin/ssh, the Cortex-M7 board's: an ssh session, 6 checks,
-# and 9P through ssh, tools/hm9p.py --ssh, 6 checks, when this PC has ssh)
-wn=51; [ -e $B/user/ssh ] && command -v ssh >/dev/null && wn=63
+# and 9P through ssh, tools/hm9p.py --ssh, 6 checks, when this PC has ssh;
+# a key that logs in as the user none over 9P and cpu, 9 checks, over ssh 3 more)
+wn=60; [ -e $B/user/ssh ] && command -v ssh >/dev/null && wn=75
 [ $nrc -eq 0 ] && [ "$nn" = $wn ] && ok "net9p: network mounts and cpu over TCP: $nn checks" || bad "net9p: network mounts and cpu over TCP: status $nrc, $nn of $wn checks ok"
 fi
 if want 10; then
@@ -1656,6 +1657,16 @@ python3 -I tests/time/time_test.py $B $MACHINE > $B/time-test.txt 2>&1; tirc=$?
 cat $B/time-test.txt
 nti="$(grep -c '^\[time\] ok: ' $B/time-test.txt)"
 [ $tirc -eq 0 ] && [ "$nti" -ge 22 ] && ok "the clock, the time zone, dates on files, sntp: $nti checks" || bad "the clock, the time zone, dates on files, sntp: status $tirc, $nti checks ok (22, or 23 where the PC has fsck.fat)"
+# Users and permissions (tests/users/users_test.py; docs/users.md): the
+# host owner's listings, a shell that becomes none and is refused each
+# forbidden thing, usertest (the system calls), the owner afterwards, the
+# flash file system's owners and modes across a restart and on a chip
+# written before they existed.
+echo "[test] --- 11i. users and permissions: the host owner and none (tests/users/users_test.py)"
+python3 -I tests/users/users_test.py $B $MACHINE > $B/users-test.txt 2>&1; usrc=$?
+cat $B/users-test.txt
+nus="$(grep -c '^\[users\] ok: ' $B/users-test.txt)"
+[ $usrc -eq 0 ] && [ "$nus" = 62 ] && ok "users and permissions: $nus checks" || bad "users and permissions: status $usrc, $nus of 62 checks ok"
 fi
 if want 12; then
 echo "[test] === 12. the shell and the programs answer as version 0.8 did; no limit is lower; memory refused (tests/shell/diff, tests/shell/oom_inject.sh)"

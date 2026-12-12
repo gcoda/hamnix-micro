@@ -48,6 +48,7 @@ extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open(path: Ptr[uint8]) -> int32
 extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_chmod(path: Ptr[uint8], mode: uint32) -> int32
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
 extern def sys_close(fd: int32) -> int32
 extern def sys_mkdir(path: Ptr[uint8]) -> int32
@@ -428,6 +429,7 @@ def p9s_hostkey(seed: Ptr[uint8], pk: Ptr[uint8]) -> int32:
     fd: int32 = sys_open_write("/etc/ssh/host_ed25519")
     if fd < 0:
         return -1
+    sys_chmod("/etc/ssh/host_ed25519", 0x180)       # rw-------, before the key is in it (docs/users.md)
     sys_write(fd, &t[0], 130)
     sys_close(fd)
     return 0

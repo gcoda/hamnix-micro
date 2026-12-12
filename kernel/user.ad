@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- users (2026-12-12; docs/users.md): Plan 9's host owner and
+# `none`, and the rules every permission check in the kernel is made by.
+#
+# There are two users.  The HOST OWNER is the user of the console, of flick
+# and of everything the boot starts; `none` is a user who owns nothing and
+# is let in nowhere by default: a remote login whose key says so.  Every
+# process has one of the two (Thread.uid; a child has its parent's).  A
+# process becomes none by writing "none" to /dev/user (user_become_none),
+# and there is no way back: no setuid, no root, no groups.
+#
+# A file has an owner and a mode (rwx for the owner, for the owner's group,
+# for everybody else, as ls -l shows them).  There are no groups: a user's
+# group has that user alone in it, so the middle three bits say nothing
+# more than the first three.  The rule (user_may):
+#
+#     the file's owner needs the owner's bits, anybody else the others'
+#
+# and that is all of it, for the host owner too (it is not a superuser: a
+# file of none's that others may not read, the owner cannot read).  The one
+# place where the host owner stands for everybody is the process files
+# (/proc/N/*; user_proc_as): it may end, stop and look into any process,
+# as Plan 9's host owner may.
+#
+# Where the checks are called from: fs/hvfs.ad (_may, _may_parent: every
+# open, create, remove, rename, mkdir and directory listing by a name;
+# vfs_fdbind and the /fd names: _fdn_dev_may), kernel/syscall.ad (the calls
+# that act on the system or on another process: user_is_owner,
+# user_may_proc), and the two files below.  What is not covered is listed
+# in docs/users.md.
+
+from kernel.sched.core import Thread, current_thread, threads, THREAD_MAX, T_UNUSED
+
+UID_OWNER: uint32 = 1               # the host owner (the first thread's uid, kernel/sched/core.ad)
+UID_NONE: uint32 = 2
+
+PERM_R: uint32 = 4
+PERM_W: uint32 = 2
+PERM_X: uint32 = 1
+
+
+def user_cur() -> uint32:
+    return current_thread()[0].uid
+
+
+def user_is_owner() -> uint32:
+    return cast[uint32](current_thread()[0].uid == UID_OWNER)
+
+
+# The name of a user, as stat records and /dev/user have it.
+def user_name(uid: uint32) -> Ptr[uint8]:
+    if uid == UID_OWNER:
+        return "hmicro"
+    return "none"
+
+
+# May a process of user `me` do `want` (PERM_R | PERM_W | PERM_X) with a
+# file of user `fuid` and mode `mode`?  1 or 0.
+def user_may(me: uint32, fuid: uint32, mode: uint32, want: uint32) -> uint32:
+    bits: uint32 = mode & 7
+    if me == fuid:
+        bits = (mode >> 6) & 7
+    return cast[uint32]((bits & want) == want)
+
+
+# Whose bits `me` gets on a file of process files (/proc/N/...) that belong
+# to user `puid`: the host owner is as good as the process's user there.
+def user_proc_as(me: uint32, puid: uint32) -> uint32:
+    if me == UID_OWNER:
+        return puid
+    return me
+
+
+# May the caller act on process (thread) t by a system call (setpgid)?
+def user_may_proc(t: Ptr[Thread]) -> uint32:
+    me: uint32 = current_thread()[0].uid
+    return cast[uint32](me == UID_OWNER or me == t[0].uid)
+
+
+# A device file below /dev that everybody may use: the bits for others
+# (PERM_R | PERM_W), 0 for a file that is the host owner's alone, which is
+# what a device is unless it is named here.  `path` is the file's path
+# below /dev ("time", "gpio/#").
+def _ueq(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while a[i] != 0 and a[i] == b[i]:
+        i = i + 1
+    return cast[uint32](a[i] == b[i])
+
+
+def user_dev_public(path: Ptr[uint8]) -> uint32:
+    if _ueq(path, "null") != 0 or _ueq(path, "user") != 0 or _ueq(path, "wctl") != 0:
+        return PERM_R | PERM_W
+    if _ueq(path, "zero") != 0 or _ueq(path, "ticks") != 0 or _ueq(path, "time") != 0 or _ueq(path, "timezone") != 0:
+        return PERM_R
+    if _ueq(path, "random") != 0 or _ueq(path, "hostowner") != 0:
+        return PERM_R
+    return 0
+
+
+# The calling process becomes none: every thread of it.  One way.
+def user_become_none():
+    me: Ptr[Thread] = current_thread()
+    pid: uint32 = me[0].pid
+    i: uint32 = 0
+    while i < THREAD_MAX:
+        if threads[i].state != T_UNUSED and threads[i].pid == pid:
+            threads[i].uid = UID_NONE
+        i = i + 1
+    me[0].uid = UID_NONE

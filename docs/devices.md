@@ -52,6 +52,8 @@ exist depends on the board, below.)
 | `/dev/ticks` | the kernel's clock: milliseconds since it started | |
 | `/dev/time` | `SECONDS NANOSECONDS TICKS HZ`: seconds and nanoseconds since 1970 (UTC; `0 0` while the clock is not set), the kernel's clock and its rate; Plan 9's `/dev/time` (handbook 8.8) | seconds since 1970 (`1797100800` or `1797100800.250`): set the clock, and the board's clock chip |
 | `/dev/timezone` | the time zone: a POSIX TZ string (`UTC0` until one is given) | a TZ string: the zone from now on, kept in `/etc/timezone` |
+| `/dev/user` | the calling process's user: `hmicro` (the host owner) or `none` ([`users.md`](users.md)) | `none`: the process becomes the user none, for good (Plan 9's); anything else is refused |
+| `/dev/hostowner` | the host owner's name, `hmicro` | |
 | `/dev/rtc` (Teensy 4.1) | the on-chip clock's seconds since 1970, or `unset` | seconds: set the chip alone |
 | `/dev/kmesg` | the kernel's messages: the last `KMESG_SIZE` bytes it printed (1 KB on the Feather, 4 KB on the others): the boot report, drivers' messages, fault reports, Ctrl-\'s state report; Linux's `dmesg`, Plan 9's `kmesg` (`kernel/print.ad`). Programs' own console output is not in it | a line of a program's, into the ring only (not to the console) |
 | `/dev/random` | the chip's hardware random generator: the bytes asked for, new ones every read (the file never ends: `head -1 /dev/random \| od`); -5 when the generator does not answer. Feather and Teensy 4.1 ([`net.md`](net.md) section 7) | |

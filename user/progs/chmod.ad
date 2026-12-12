@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- chmod MODE FILE...: the nine permission bits of files the
+# caller owns (docs/users.md).  MODE is octal, as ls -l's letters read in
+# threes: 644 is rw-r--r--, 600 rw-------, 755 rwxr-xr-x.  There are no
+# groups (a user's group is that user alone), so the middle digit says no
+# more than the first.  Files in memory and on the flash have a mode of
+# their own; a device, a file of /proc or of the card has none to change.
+# Status 1 if any file was refused.
+
+from lib.perror import perror
+
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_chmod(path: Ptr[uint8], mode: uint32) -> int32
+
+
+def say(s: Ptr[uint8]):
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    sys_write(2, s, n)
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    if argc < 3:
+        say("usage: chmod MODE FILE...   (MODE in octal: 644, 600, 755)\n")
+        return 1
+    m: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+    mode: uint32 = 0
+    k: uint64 = 0
+    while m[k] >= 48 and m[k] <= 55 and k < 4:
+        mode = mode * 8 + cast[uint32](m[k] - 48)
+        k = k + 1
+    if k == 0 or m[k] != 0 or mode > 0x1FF:
+        say("chmod: ")
+        say(m)
+        say(": not a mode (octal digits, 0 to 777)\n")
+        return 1
+    failed: int32 = 0
+    i: int32 = 2
+    while i < argc:
+        path: Ptr[uint8] = cast[Ptr[uint8]](argv[cast[uint64](i)])
+        if sys_chmod(path, mode) < 0:
+            say("chmod: ")
+            perror(path)
+            failed = 1
+        i = i + 1
+    return failed

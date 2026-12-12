@@ -355,7 +355,9 @@ USER] [USER@]ADDRESS [COMMAND]`.
   `chacha20-poly1305@openssh.com`; no compression. OpenSSH 10 picks these
   when talking to it (it notes that the exchange is not post-quantum).
 * **Server**: public keys only, from `/etc/ssh/authorized_keys` (lines
-  `ssh-ed25519 AAAA... comment`; other types and options are ignored); any
+  `ssh-ed25519 AAAA... comment`: the host owner; `user=none ssh-ed25519
+  AAAA... comment`: the session is the user `none`'s, since 2026-12-12,
+  [`users.md`](users.md); other types and options are ignored); any
   user name; no passwords, no keyboard-interactive. A query for a key is
   answered (PK_OK), so OpenSSH tries the right one first; 10 tries per
   connection; 300 s to open a session. One session channel: `pty-req`

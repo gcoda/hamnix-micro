@@ -1,0 +1,203 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- usertest PID FILE [SRVNAME]: what the user none must be
+# refused, tried at the level of system calls (docs/users.md;
+# tests/users/users_test.py runs it in a shell that became none).  PID is a
+# process of the host owner, FILE a file of the host owner's in memory
+# that everybody may read, SRVNAME a name the host owner posted in /srv.
+# The things a shell cannot try: calls that act on the system (halt,
+# suspend, the services), on another user's process, and the two ways an
+# /fd name could reach a file its user may not open: a device file by a
+# guessed number, and a file opened for reading that is then written.
+# A line for each check, "user ok: ..." or "user FAIL: ...".
+
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_close(fd: int32) -> int32
+extern def sys_mkdir(path: Ptr[uint8]) -> int32
+extern def sys_getuid() -> uint32
+extern def hmicro_syscall(nr: uint64, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uint64, a5: uint64) -> int64
+extern def sys_suspend(ms: uint64, sources: uint32) -> int32
+extern def sys_svc_ctl(verb: int32, name: Ptr[uint8], cap: uint64) -> int64
+extern def sys_setpgid(pid: int32, pgid: int32) -> int32
+extern def sys_fdbind(pid: int32, fdnum: int32, kind: int32, arg: int32) -> int32
+extern def sys_fdslot_kind(pid: int32, fdnum: int32) -> int32
+extern def sys_openchan(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_chmod(path: Ptr[uint8], mode: uint32) -> int32
+extern def sys_srv_open(name: Ptr[uint8]) -> int32
+extern def sys_putc(c: uint32) -> int32
+extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
+
+fails: int32 = 0
+pbuf: Array[64, uint8]
+ebuf: Array[128, uint8]
+
+
+def slen(s: Ptr[uint8]) -> uint64:
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def out(s: Ptr[uint8]):
+    sys_write(1, s, slen(s))
+
+
+def num(v: uint32):
+    d: Array[12, uint8]
+    n: uint32 = 0
+    while True:
+        d[n] = cast[uint8](48 + v % 10)
+        n = n + 1
+        v = v / 10
+        if v == 0:
+            break
+    while n > 0:
+        n = n - 1
+        sys_write(1, &d[n], 1)
+
+
+def check(ok: uint32, what: Ptr[uint8]):
+    if ok != 0:
+        out("user ok: ")
+    else:
+        out("user FAIL: ")
+        fails = fails + 1
+    out(what)
+    out("\n")
+
+
+# "/proc/PID/NAME" into pbuf
+def procpath(pid: Ptr[uint8], name: Ptr[uint8]) -> Ptr[uint8]:
+    p: Ptr[uint8] = "/proc/"
+    o: uint64 = 0
+    while p[o] != 0:
+        pbuf[o] = p[o]
+        o = o + 1
+    k: uint64 = 0
+    while pid[k] != 0 and o < 40:
+        pbuf[o] = pid[k]
+        o = o + 1
+        k = k + 1
+    pbuf[o] = 47
+    o = o + 1
+    k = 0
+    while name[k] != 0 and o < 62:
+        pbuf[o] = name[k]
+        o = o + 1
+        k = k + 1
+    pbuf[o] = 0
+    return &pbuf[0]
+
+
+# Was the last refusal "permission denied"?
+def denied() -> uint32:
+    ebuf[0] = 0
+    sys_errstr(&ebuf[0], 128)
+    w: Ptr[uint8] = "permission denied"
+    i: uint64 = 0
+    while w[i] != 0:
+        if ebuf[i] != w[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    if argc < 3:
+        out("usage: usertest PID FILE [SRVNAME]   (in a process of the user none)\n")
+        return 2
+    if sys_getuid() != 2:
+        out("usertest: run it as the user none (echo none > /dev/user in the shell that starts it)\n")
+        return 2
+    pids: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+    file: Ptr[uint8] = cast[Ptr[uint8]](argv[2])
+    pid: int32 = 0
+    k: uint64 = 0
+    while pids[k] >= 48 and pids[k] <= 57:
+        pid = pid * 10 + cast[int32](pids[k] - 48)
+        k = k + 1
+
+    # the system
+    check(cast[uint32](hmicro_syscall(518, 0, 0, 0, 0, 0, 0) < 0), "halt (the system call): refused")
+    check(cast[uint32](sys_suspend(10, 0) < 0), "suspend: refused")
+    check(cast[uint32](sys_svc_ctl(6, "5", 0) < 0), "the service supervisor's mailbox (runlevel 5): refused")
+    # a byte to the console past the descriptors: dropped (the test looks for these)
+    m: Ptr[uint8] = "PUTC-LEAK"
+    k = 0
+    while m[k] != 0:
+        sys_putc(cast[uint32](m[k]))
+        k = k + 1
+
+    # the host owner's process
+    check(cast[uint32](sys_setpgid(pid, 1) < 0), "setpgid of the host owner's process: refused")
+    check(cast[uint32](sys_open_mode(procpath(pids, "note"), 1) < 0 and denied() != 0), "/proc/PID/note opened for writing: permission denied")
+    check(cast[uint32](sys_open_mode(procpath(pids, "ctl"), 1) < 0 and denied() != 0), "/proc/PID/ctl opened for writing: permission denied")
+    check(cast[uint32](sys_open(procpath(pids, "mem")) < 0 and denied() != 0), "/proc/PID/mem opened: permission denied")
+    check(cast[uint32](sys_open(procpath(pids, "fd")) < 0 and denied() != 0), "/proc/PID/fd opened: permission denied")
+    check(cast[uint32](sys_open(procpath(pids, "syscall")) < 0 and denied() != 0), "/proc/PID/syscall (a trace of it) opened: permission denied")
+
+    # files
+    check(cast[uint32](sys_open_write("/etc/usertest.x") < 0 and denied() != 0), "a file made in /etc: permission denied")
+    check(cast[uint32](sys_mkdir("/etc/usertest.d") < 0), "a directory made in /etc: refused")
+    check(cast[uint32](sys_chmod(file, 0x1B6) < 0), "chmod of the host owner's file: refused")
+    if argc > 3:
+        check(cast[uint32](sys_srv_open(cast[Ptr[uint8]](argv[3])) < 0 and denied() != 0), "srv_open of the name the host owner posted: permission denied")
+
+    # an /fd name on the host owner's file: opened for reading (allowed),
+    # bound as a file, written through the name
+    slot: int32 = sys_openchan(file, 0)
+    bound: int32 = -1
+    if slot >= 0:
+        bound = sys_fdbind(0, 9, 4, slot)
+    wfd: int32 = sys_open_mode("/fd/9", 1)
+    wr: int64 = -1
+    if wfd >= 0:
+        wr = sys_write(wfd, "hacked\n", 7)
+    check(cast[uint32](slot >= 0 and bound == 0 and wr < 0 and denied() != 0), "the host owner's file opened for reading, bound at /fd/9, written through it: permission denied at the write")
+    if wfd >= 0:
+        sys_close(wfd)
+
+    # device files by number: every number a device channel could have is
+    # bound at /fd/9 and one byte written and one read through it.  What
+    # is not refused must be the files everybody may write, or read.
+    cons_held: uint32 = 0
+    n: int32 = 0
+    while n < 16:
+        if sys_fdslot_kind(0, n) == 1:
+            cons_held = 1
+        n = n + 1
+    took_w: uint32 = 0
+    took_r: uint32 = 0
+    one: Array[4, uint8]
+    idx: int32 = 1
+    while idx < 16 + 64:
+        if sys_fdbind(0, 9, 7, 0x40000000 | 0x10000 | idx) == 0:
+            fd: int32 = sys_open_mode("/fd/9", 2)
+            if fd >= 0:
+                one[0] = 10
+                if not (sys_write(fd, &one[0], 1) < 0 and denied() != 0):
+                    took_w = took_w + 1
+                if not (sys_read(fd, &one[0], 1) < 0 and denied() != 0):
+                    took_r = took_r + 1
+                sys_close(fd)
+        idx = idx + 1
+    sys_fdbind(0, 9, 0, 0)
+    out("user: device files bound by number at /fd/9: ")
+    num(took_w)
+    out(" took a write, ")
+    num(took_r)
+    out(" a read\n")
+    if cons_held == 0:
+        check(cast[uint32](sys_fdbind(0, 9, 1, 0) < 0), "the console bound at /fd/9 by a process that holds it at no name: refused")
+        sys_fdbind(0, 9, 0, 0)
+    else:
+        out("user: (this process has the console at a name already: binding it again is not a test)\n")
+    if fails == 0:
+        out("user: all checks passed\n")
+        return 0
+    return 1

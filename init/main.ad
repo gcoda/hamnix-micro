@@ -61,7 +61,9 @@ def init_main(arg: uint64) -> int64:
     vfs_open_stdio()
     # What the shell looks for at start-up: the user table (one user: the
     # owner, uid 1, as on Hamnix) and a place to keep its history.
-    _put_file("/etc/passwd", "live:x:1:1:owner:/home:/bin/hamsh\n")
+    # and the user none (uid 2, kernel/user.ad), whose home is /tmp, the one
+    # place it may write (docs/users.md)
+    _put_file("/etc/passwd", "live:x:1:1:owner:/home:/bin/hamsh\nnone:x:2:2:none:/tmp:/bin/hamsh\n")
     vfs_mkdir("/home")
     # /home: the flash's (/n/flash/home, if the flash has one; and
     # /n/flash/etc: docs/flash.md), else the card's (/sd/home, made if the

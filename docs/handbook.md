@@ -1695,6 +1695,22 @@ it has until it is written with the clock set. On the card times are the
 zone's wall clock at the moment of writing, which is what a PC shows;
 changing the zone afterwards moves them, as on any FAT volume.
 
+### 8.9 Users and permissions
+
+Two users, Plan 9's way (since 2026-12-12): the **host owner** (`hmicro`:
+the console, flick, everything the boot starts) and **`none`**, who owns
+nothing: what a remote login is when its key's line in
+`/etc/ssh/authorized_keys` starts with `user=none`. Every process has a
+user (`cat /dev/user`); `echo none > /dev/user` makes a process `none` for
+good. Files in memory and on the flash carry an owner and a mode
+(`chmod`), the card is the owner's whole, devices are the owner's but a
+handful (`null`, the clock to read), a process's files in `/proc` are its
+user's. Open, create, remove, rename and listing are checked against
+them; `none` cannot stop the system, touch the owner's processes, the
+flash chip, the screen, the keys of `/etc/ssh`, or the network. No root,
+no setuid, no groups. The whole of it, the MPU's part and the list of what
+is NOT protected: [`users.md`](users.md).
+
 ## 9. Namespaces
 
 A namespace is the table that says which server stands behind which
@@ -1944,6 +1960,10 @@ it with the device's key (`/etc/ssh/id_ed25519`, `lib/auth9p.ad`'s
 `a9_sign`) and passes it to `mount` as `afd`, which attaches with it.
 `a9_mount` does all of that, and mounts without when the server says
 "authentication is not required".
+
+A line of `authorized_keys` that starts with `user=none` makes its key's
+connection the user `none`'s: the server process becomes `none` before it
+serves anything ([`users.md`](users.md)).
 
 ### Network mounts and cpu: 9P across machines over TCP
 

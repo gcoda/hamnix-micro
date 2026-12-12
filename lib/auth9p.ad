@@ -37,6 +37,7 @@ from lib.crypto.sha2 import Sha512, sha512
 from lib.crypto.c25519 import ed25519_verify, ed25519_sign
 from lib.crypto.rand import rand_init, rand_bytes
 
+from lib.user import ak_line, user_become_none
 extern def sys_open(path: Ptr[uint8]) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -198,7 +199,14 @@ def a9_b64dec(d: Ptr[uint8], s: Ptr[uint8], cap: uint32) -> uint32:
     return n
 
 
+# The user of the key that a9_verify accepted last (lib/user.ad: AK_OWNER,
+# AK_NONE): the caller serves the connection as that user.
+a9_user: uint32 = 0
+a9_mount_as_none: uint32 = 0        # a9_mount: become none before the mount (set by the caller)
+
+
 # Is the ssh-ed25519 key blob k[0..n) listed in /etc/ssh/authorized_keys?
+# 0, or the user its line names (lib/user.ad).
 # The file is read a line at a time (a line of an ed25519 key is about 100
 # bytes; longer lines are skipped), so nothing large is on the stack.
 def a9_authorized(k: Ptr[uint8], n: uint32) -> uint32:
@@ -216,16 +224,14 @@ def a9_authorized(k: Ptr[uint8], n: uint32) -> uint32:
         if r <= 0 or c[0] == 10:
             if over == 0 and l > 12:
                 ln[l] = 0
-                pre: Ptr[uint8] = "ssh-ed25519 "
+                ko: Array[1, uint32]
+                u: uint32 = ak_line(&ln[0], l, &ko[0])
                 j: uint32 = 0
-                while j < 12 and ln[j] == pre[j]:
-                    j = j + 1
-                if j == 12 and a9_b64dec(&blob[0], &ln[12], 64) == n:
-                    j = 0
+                if u != 0 and a9_b64dec(&blob[0], &ln[ko[0]], 64) == n:
                     while j < n and blob[j] == k[j]:
                         j = j + 1
                     if j == n:
-                        found = 1
+                        found = u
             l = 0
             over = 0
             if r <= 0:
@@ -311,7 +317,8 @@ def a9_verify(sig: Ptr[uint8], n: uint32, msg: Ptr[uint8], mlen: uint32, why: Pt
     s2o: uint32 = a9_str(&sig[so], sl, &si, &s2l)
     if sto == 0 or s2o == 0 or s2l != 64:
         return -1
-    if a9_authorized(&sig[ko], kl) == 0:
+    who: uint32 = a9_authorized(&sig[ko], kl)
+    if who == 0:
         why[0] = "auth: the key is not in /etc/ssh/authorized_keys"
         return -4
     # what was signed: "SSHSIG" string(namespace) string(reserved) string("sha512") string(H(msg))
@@ -326,6 +333,7 @@ def a9_verify(sig: Ptr[uint8], n: uint32, msg: Ptr[uint8], mlen: uint32, why: Pt
     if ed25519_verify(&sig[so + s2o], &sig[ko + po], &sd[0], cast[uint64](q)) != 1:
         why[0] = "auth: the signature does not match"
         return -5
+    a9_user = who
     return 0
 
 
@@ -488,6 +496,14 @@ def a9_mount(fd: int32, mnt: Ptr[uint8], flag: int32, aname: Ptr[uint8], keyfile
         if found == 0:
             return -1
         why[0] = 0
+    # A caller that serves the user none (cpu -R for a key whose line says
+    # user=none) becomes none here: after its own key was read and used to
+    # prove the device to the server, before the mount, so that the mounted
+    # tree is none's to use (a 9P mount is its mounter's: docs/users.md).
+    if a9_mount_as_none != 0:
+        if user_become_none() < 0:
+            a9_why(why, "cannot become the user none (/dev/user)")
+            return -1
     r: int32 = sys_mount(fd, afd, mnt, flag, aname)
     if r < 0:
         sys_errstr(why, 96)

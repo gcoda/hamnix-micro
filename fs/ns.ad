@@ -288,6 +288,11 @@ def ns_ref(g: uint32):
     mutex_unlock(&ns_lock)
 
 
+# How many threads are in group g.
+def ns_refs(g: uint32) -> uint32:
+    return ns_groups[g].ref
+
+
 # A thread leaves group g; the last one out releases the table.
 def ns_unref(g: uint32):
     if g == 0:
