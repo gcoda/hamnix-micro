@@ -1519,10 +1519,11 @@ was typed is there at the next boot.
   file. (FAT took the end from the moment of the open until 2026-12-12:
   two programs appending to one file on the card with `>>` wrote over each
   other's lines.)
-* **Only a shell that reads a prompt writes history**: not a script
+* **Only a shell on a terminal writes history**: not a script
   (`hamsh FILE`, `source`), not `hamsh -c`, not an ssh command (`ssh
-  host 'ls'`). A shell whose commands come through a pipe (`cat cmds |
-  hamsh`) does read them at a prompt, and keeps them.
+  host 'ls'`), and, since 2026-12-12, not a shell whose commands come
+  through a pipe or from a file (`cat cmds | hamsh`, `hamsh < file`,
+  `ssh -T host < cmds`): section 8.6d.
 * **A repeat of the line just before is kept once**, an empty line not at
   all, as in the ring.
 * **The file is cut, not rewritten at every line.** A shell that finds
@@ -1541,9 +1542,47 @@ was typed is there at the next boot.
 
 `ls ~` shows the file (`ls` hides no names). `tests/sd/history_card.py`
 (`make test`, 11e) types lines, stops the emulator where it stands and
-reads the card on the PC and in a new emulator; it also runs four shells
-on one file, two programs appending to one file on the card, and the cut,
-on the card and in a memory home.
+reads the card on the PC and in a new emulator; it also runs three shells
+fed by pipes beside the console's (their lines run and are not kept), two
+programs appending to one file on the card, and the cut, on the card and
+in a memory home. Two shells on terminals with one file are the console's
+and an ssh login's in `tests/9p/net9p_test.py`.
+
+### 8.6d A shell that is not on a terminal
+
+A shell is interactive only on a terminal (David, 2026-12-12; until then
+every shell without a script to run went through the line editor). With
+its input from a pipe or a file,
+
+```
+hamsh$ cat cmds | hamsh
+hamsh$ hamsh < cmds
+pc$ ssh -T hamnix@device < cmds
+```
+
+it runs the lines as a script's: no banner, no prompt, no echo of what it
+reads, no "Done" lines for jobs, no history, and it ends at the end of the
+input with the last command's status (or at `exit N`). It still reads
+line by line and runs each command when its line has come, as `sh` does,
+so a program can feed it and read the answers. An indented block (`for x
+in y:` and lines under it) has no line that ends it; it runs when the next
+line that starts at the left margin has come, or the input ends, and empty
+lines inside it belong to it as in a script (at a prompt an empty line
+ends the block). `/etc/hamsh.rc` is still run first, as by every shell
+that was given no script.
+
+How a shell knows, since flick's terminal and an ssh login feed their
+shells through pipes exactly as `cat cmds |` does (the kind of descriptor
+0 cannot tell): input from the console is a terminal; a login shell (ssh
+with a terminal, cpu) is on one; and every shell on a terminal puts
+`HAMSH_TTY` in its children's environment, naming its own descriptor 0
+(`KIND.ARG` as `/proc/N/fd` has it). A shell started with that variable
+is on the terminal if its descriptor 0 is that very one (`hamsh` typed at
+a prompt) and not if it is anything else (a pipe from `cat`, a file). A
+program that starts a session's first shell gives it no `HAMSH_TTY` and
+no `SHLVL` (init, flick's terminal): that shell is on a terminal, unless
+its input is a regular file. `HAMSH_TTY=none` says the session has no
+terminal: ssh sets it for a shell asked for without one (`ssh -T`).
 
 ### 8.7 The shell's language
 
@@ -1584,15 +1623,22 @@ with the power, reads "unset" at the next boot, and the clock is not set).
 chip alone. The counter is taken as UTC. PJRC's Teensy Loader also writes
 this counter when it uploads, with the PC's LOCAL time: after an upload
 with that tool the clock may be off by the zone's offset until `date -s`
-or `sntp` sets it. Emulator-tested only (a register model with a battery
-that the test carries from one emulator to the next).
+or `sntp` sets it. On the board (2026-12-12): the clock keeps the time
+across a restart and across an upload with `teensy_loader_cli`, which does
+not touch the counter; the graphical loader and a coin cell were not
+tried. (The emulator test is a register model with a battery that the test
+carries from one emulator to the next.)
 
 **`date`** shows the zone's time and name (`2026-12-12 14:30:05 CST`);
 `date -u` UTC; `date +FORMAT` (`%Y %m %d %H %M %S %Z %z %s %a %b %e %j %u
 %w %F %T %R %D %n %t %%`). `date -s 'YYYY-MM-DD HH:MM[:SS]'` sets the
 clock to that time in the zone (`-u`: UTC), `date -s HH:MM[:SS]` keeps
 today's date, `date -s @SECONDS` takes seconds since 1970. `setdate
-SECONDS` is still there.
+SECONDS` is still there. **`uptime`** and **flick** (the status bar and
+the Clock) show the time of day in the zone too (`14:03:22 CST up ...`;
+they showed UTC until 2026-12-12; `lib/tzsys.ad`). Hamnix Micro on a PC
+(`tools/hamnix`) starts with the clock set from the PC's
+([`hosted.md`](hosted.md)).
 
 **`sntp SERVER[:PORT]`** asks an NTP server through `/net` (netd; UDP port
 123) and sets the clock from its answer, to the millisecond (the server's

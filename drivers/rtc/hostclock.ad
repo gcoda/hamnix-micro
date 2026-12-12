@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the clock of a machine that an emulator's host starts
+# (tools/hamnix, docs/hosted.md): eight bytes of the machine's memory that
+# hold the Unix time, in seconds, at which the machine was started.  The
+# host writes them before the first instruction (QEMU: -device
+# loader,addr=...,data=SECONDS,data-len=8); 0, which is what memory holds
+# when nobody wrote it, is "no clock", and the system clock stays unset as
+# on a board without a clock chip.  It is a clock chip to the system clock
+# (drivers/rtc/cmos.ad: rtc_hw_register): setting the system clock moves
+# the cell, so a warm restart inside one emulator keeps what was set.
+
+from kernel.cpu import mmio_read32, mmio_write32
+from kernel.sched.core import sched_now
+from drivers.rtc.cmos import rtc_hw_register
+
+hostclock_at: uint64 = 0
+
+
+def _hc_read() -> int64:
+    lo: uint64 = cast[uint64](mmio_read32(hostclock_at))
+    hi: uint64 = cast[uint64](mmio_read32(hostclock_at + 4))
+    t: int64 = cast[int64]((hi << 32) | lo)
+    if t <= 0:
+        return -1
+    return t + cast[int64](sched_now() / 1000)
+
+
+def _hc_set(t: int64) -> int32:
+    v: uint64 = cast[uint64](t - cast[int64](sched_now() / 1000))
+    mmio_write32(hostclock_at, cast[uint32](v & 0xFFFFFFFF))
+    mmio_write32(hostclock_at + 4, cast[uint32](v >> 32))
+    return 0
+
+
+# 1 when the host gave a time and the system clock is set from it.
+def hostclock_start(cell: uint64) -> uint32:
+    hostclock_at = cell
+    return rtc_hw_register(_hc_read, _hc_set)

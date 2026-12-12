@@ -8258,8 +8258,13 @@ def _job_print_cmd(slot: uint64):
     write_cstr1(str_ptr(cast[uint64](job_cmd[slot])))
 
 
+job_quiet: int32 = 0                # a shell that is not on a terminal reports no ended jobs
+
+
 def _job_report_line(slot: uint64, tag: Ptr[uint8]):
     # `[<id>]<+/-> <tag> <cmd>` — the shell's job-status notice line.
+    if job_quiet != 0:
+        return
     write_cstr1("[")
     write_cstr1(render_int(cast[int64](job_id[slot])))
     write_cstr1("]")
@@ -13728,6 +13733,135 @@ login_shell: int32 = 0
 boot_shell: int32 = 0
 
 
+# Hamnix Micro: a shell is interactive only on a terminal (David,
+# 2026-12-12).  On a terminal it prints a prompt, edits the line, and
+# writes each line to the history file; a shell whose input is a pipe or a
+# file (`cat cmds | hamsh`, `hamsh < file`) reads its commands from there
+# as a script's lines: no prompt, no echo, no history, and it ends with
+# the last command's status at the end of the input.
+#
+# The kind of descriptor 0 cannot say which it is: flick's terminal and an
+# ssh session feed their shells through pipes as `cat cmds |` does.  So:
+#   - input from the console: a terminal;
+#   - a login shell ("-hamsh": ssh with a terminal, cpu): a terminal;
+#   - HAMSH_TTY in the environment names the session's terminal as a shell
+#     sees it, "KIND.ARG" of its descriptor 0 (sys_fdslot_kind, _arg): a
+#     shell whose own descriptor 0 is that one is on the terminal (`hamsh`
+#     typed at a prompt), any other is not (a pipe from cat, a file).  A
+#     shell on a terminal sets the variable for its children.  "none" is a
+#     session without a terminal (ssh without a pty request);
+#   - no HAMSH_TTY and no SHLVL (the first shell of a session, started by a
+#     program that is not a shell: init, flick's terminal): a terminal,
+#     unless descriptor 0 is a regular file.
+on_tty: int32 = 1
+tty_id: Array[24, uint8]
+
+
+def _tty_id_make():
+    # "KIND.ARG" of descriptor 0 into tty_id
+    k: int32 = sys_fdslot_kind(0, 0)
+    a: int32 = sys_fdslot_arg(0, 0)
+    if k == DEVFD_CONS or a < 0:
+        a = 0
+    tty_id[0] = cast[uint8](48 + (k % 10))
+    tty_id[1] = 46
+    d: Array[12, uint8]
+    n: uint32 = 0
+    v: uint32 = cast[uint32](a)
+    while True:
+        d[n] = cast[uint8](48 + v % 10)
+        n = n + 1
+        v = v / 10
+        if v == 0:
+            break
+    i: uint32 = 0
+    while i < n:
+        tty_id[2 + i] = d[n - 1 - i]
+        i = i + 1
+    tty_id[2 + n] = 0
+
+
+def _env_raw(argc: int32, argv: Ptr[uint64], name: Ptr[uint8]) -> Ptr[uint8]:
+    # The value of NAME in the environment as the kernel left it behind
+    # argv (before anything of the shell is set up), or 0.
+    if argv == cast[Ptr[uint64]](0):
+        return cast[Ptr[uint8]](0)
+    ev: Ptr[uint64] = cast[Ptr[uint64]](cast[uint64](argv) + (cast[uint64](argc) + 1) * 8)
+    j: uint64 = 0
+    while j < 64 and ev[j] != 0:
+        kv: Ptr[uint8] = cast[Ptr[uint8]](ev[j])
+        k: uint64 = 0
+        while name[k] != 0 and kv[k] == name[k]:
+            k = k + 1
+        if name[k] == 0 and kv[k] == 61:
+            return cast[Ptr[uint8]](cast[uint64](kv) + k + 1)
+        j = j + 1
+    return cast[Ptr[uint8]](0)
+
+
+def _tty_decide(argc: int32, argv: Ptr[uint64]) -> int32:
+    _tty_id_make()
+    k: int32 = sys_fdslot_kind(0, 0)
+    if k == DEVFD_CONS or login_shell != 0:
+        return 1
+    e: Ptr[uint8] = _env_raw(argc, argv, cast[Ptr[uint8]]("HAMSH_TTY"))
+    if e != cast[Ptr[uint8]](0):
+        return cstr_eq(e, &tty_id[0])
+    if sub_shell != 0 or k == DEVFD_FILE or k == DEVFD_FILE_APPEND:
+        return 0
+    return 1
+
+
+# One line of a shell that is not on a terminal, from descriptor 0 into
+# ed_buf (no echo, no editing; a carriage return before the line feed is
+# dropped).  Its length, or -1 at the end of the input.  A line longer
+# than the buffer is cut as the editor cuts one.
+ni_kept: int32 = 0                  # ed_buf holds a line that was read ahead (ni_kept_len bytes)
+ni_kept_len: uint64 = 0
+ni_eof: int32 = 0
+
+
+def ni_readline() -> int64:
+    if ni_kept != 0:
+        ni_kept = 0
+        return cast[int64](ni_kept_len)
+    if ni_eof != 0:
+        return -1
+    n: uint64 = 0
+    c: Array[1, uint8]
+    while True:
+        got: int64 = sys_read(0, &c[0], 1)
+        if got <= 0:
+            ni_eof = 1
+            if n == 0:
+                return -1
+            break
+        if c[0] == 10:
+            break
+        if n < ED_LINE_MAX:
+            ed_buf[n] = c[0]
+            n = n + 1
+    if n > 0 and ed_buf[n - 1] == 13:
+        n = n - 1
+    return cast[int64](n)
+
+
+def _ni_continues_block(b: Ptr[uint8], n: uint64) -> int32:
+    # A line at the left margin that still belongs to the block before it:
+    # a comment, or else / elif / except / finally.
+    if n == 0 or b[0] == 35:
+        return 1
+    i: uint64 = 0
+    w: Array[12, uint8]
+    while i < n and i < 11 and b[i] >= 97 and b[i] <= 122:
+        w[i] = b[i]
+        i = i + 1
+    w[i] = 0
+    if i < n and b[i] != 32 and b[i] != 9 and b[i] != 58:
+        return 0
+    return _word_in_list("else elif except finally", &w[0])
+
+
 def _env_inherit(argc: int32, argv: Ptr[uint64]):
     # The environment the parent gave (kernel/proc.ad puts envp behind
     # argv): each NAME=VALUE is a variable of this shell, and its
@@ -14818,6 +14952,9 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         if a0l[0] == 45:                # "-hamsh": a login shell
             login_shell = 1
             stage_quiet = 1
+    on_tty = _tty_decide(argc, argv)
+    if on_tty == 0:
+        stage_quiet = 1                 # commands from a pipe or a file: nothing of the shell's own is printed
     if _diag_fd2_is_bridged() == 0 and py_quiet == 0 and stage_quiet == 0:
         sys_write(2,
                   cast[Ptr[uint8]]("[hamsh:_start hit]\n"),
@@ -14857,6 +14994,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     env_set("PATH", "/bin:/sd/bin:/n/flash/bin")
     env_set("HOME", "/")
     _env_inherit(argc, argv)
+    if on_tty != 0:
+        env_set(cast[Ptr[uint8]]("HAMSH_TTY"), &tty_id[0])      # this shell's terminal, for the shells it starts
     # TEMP_DEBUG_HAMSH_BRINGUP — argv/envp baseline resolved. We
     # haven't read argv[1] yet (rc dispatch); that's stage 5.
     _dbg_stage(cast[Ptr[uint8]]("[hamsh:stage-03] env-seeded\n"))
@@ -14882,8 +15021,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     if py_quiet != 0:
         # `hamsh FILE [ARGS]`: the script, then the shell ends with its status
         return hamsh_run_script(argc - 1, cast[Ptr[uint64]](cast[uint64](argv) + 8))
-    if sub_shell != 0 or login_shell != 0:
-        quiet_c = 1                     # a nested shell, a login over ssh or cpu: only its prompt
+    if sub_shell != 0 or login_shell != 0 or on_tty == 0:
+        quiet_c = 1                     # a nested shell, a login over ssh or cpu: only its prompt; not on a terminal: not that either
     if quiet_c == 0:
         write_cstr1("hamsh — Hamnix shell. Type 'help'.\n")
     # Stable readiness marker — the shared scripts/_qemu_drive.sh test
@@ -15006,7 +15145,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     # Reload the saved history ring now that $HOME is final, so Up-arrow
     # / Ctrl-R recall spans previous sessions. Done AFTER _set_home_from_
     # passwd so the per-user path resolves; a missing file is a no-op.
-    hist_load_file()
+    if on_tty != 0:
+        hist_load_file()
     # TEMP_DEBUG_HAMSH_BRINGUP — entering the interactive read-eval
     # loop. Next marker fires once per ed_readline call.
     _dbg_stage(cast[Ptr[uint8]]("[hamsh:stage-07] loop-enter\n"))
@@ -15040,23 +15180,47 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         while done == 0:
             # Print the prompt and tell the editor its visible width so
             # it can place the cursor on redraw.
-            if first_line != 0:
-                # Job control: before each fresh prompt, reap finished
-                # background jobs and print their `[<id>]+ Done <cmd>` /
-                # `Stopped` notices — POSIX shells report job status at
-                # the prompt, not asynchronously.
-                jobs_reap_and_report()
-                _heredoc_at_prompt()
-                if hist_reload_due != 0:
-                    hist_reload_file()
-                prompt()
-                ed_prompt_kind = 0
-                ed_prompt_len = 7
+            el: int64 = 0
+            if on_tty == 0:
+                # Not on a terminal: the next line of the input, as a
+                # script's.  No prompt, no notices of ended jobs (they are
+                # collected), no history.
+                if first_line != 0:
+                    job_quiet = 1
+                    jobs_reap_and_report()
+                    job_quiet = 0
+                    _heredoc_at_prompt()
+                el = ni_readline()
+                if el == -1:
+                    break               # the end of the input: what was gathered runs, then the shell ends
+                # An indented block has no line that ends it: it is over
+                # when a line starts at the left margin again (or the input
+                # ends).  That line is kept for the next turn.  (At a
+                # prompt an empty line ends the block; here empty lines
+                # inside a block are the block's, as in a script.)
+                if indent_mode != 0 and hd_open == 0 and el > 0 and ed_buf[0] != 32 and ed_buf[0] != 9:
+                    if _brace_balance(&line_buf[0], total) <= 0 and _ni_continues_block(&ed_buf[0], cast[uint64](el)) == 0:
+                        ni_kept = 1
+                        ni_kept_len = cast[uint64](el)
+                        break
             else:
-                cont_prompt()
-                ed_prompt_kind = 1
-                ed_prompt_len = 2
-            el: int64 = ed_readline()
+                if first_line != 0:
+                    # Job control: before each fresh prompt, reap finished
+                    # background jobs and print their `[<id>]+ Done <cmd>` /
+                    # `Stopped` notices — POSIX shells report job status at
+                    # the prompt, not asynchronously.
+                    jobs_reap_and_report()
+                    _heredoc_at_prompt()
+                    if hist_reload_due != 0:
+                        hist_reload_file()
+                    prompt()
+                    ed_prompt_kind = 0
+                    ed_prompt_len = 7
+                else:
+                    cont_prompt()
+                    ed_prompt_kind = 1
+                    ed_prompt_len = 2
+                el = ed_readline()
             if el == -1:
                 # EOF on stdin — exit cleanly.
                 write_cstr1("\n")
@@ -15080,7 +15244,9 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 total = total + 1
                 j = j + 1
             # Record the physical line in history (skips blanks/repeats).
-            kept: int32 = hist_append(&ed_buf[0], cast[uint64](el))
+            kept: int32 = 0
+            if on_tty != 0:
+                kept = hist_append(&ed_buf[0], cast[uint64](el))
             hist_view = -1
             if total + 1 < LINE_MAX:
                 line_buf[total] = 10              # '\n'
@@ -15110,7 +15276,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             if bal > 0:
                 done = 0
             elif indent_mode != 0:
-                if _phys_is_blank(&ed_buf[0], cast[uint64](el)) != 0:
+                if on_tty != 0 and _phys_is_blank(&ed_buf[0], cast[uint64](el)) != 0:
                     done = 1
                 else:
                     done = 0
@@ -15124,9 +15290,12 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 done = 0
             if total + 2 >= LINE_MAX:
                 done = 1
-        if hamsh_run_text(&line_buf[0], total, 1, cast[Ptr[uint8]]("<stdin>")) != 0:
+        if total > 0 and hamsh_run_text(&line_buf[0], total, 1, cast[Ptr[uint8]]("<stdin>")) != 0:
             # `exit` (or another unwind).  (The history file has every line
             # already: hist_file_append.)
+            ms_end()
+            return cast[int32](eval_status)
+        if on_tty == 0 and ni_eof != 0 and ni_kept == 0:
             ms_end()
             return cast[int32](eval_status)
     return 0

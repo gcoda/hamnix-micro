@@ -182,6 +182,8 @@ def main():
     o = out(r.sh("echo '%s' > /dev/timezone ; echo z-$status ; cat /dev/timezone /etc/timezone ; date ; date -u" % CST))
     check(o[:3] == ["z-0", CST, CST] and re.match(r"^2026-12-12 08:30:\d\d CST$", o[3]) and re.match(r"^2026-12-12 14:30:\d\d UTC$", o[4]),
           "a POSIX TZ string written to /dev/timezone is the zone (and is kept in /etc/timezone): date shows 08:30 CST, date -u 14:30 UTC (%r)" % o)
+    o = out(r.sh("uptime"))
+    check(len(o) == 1 and re.match(r"^08:30:\d\d CST up ", o[0]), "uptime shows the time of day in the zone, with the zone's name (%r)" % o)
     o = out(r.sh("echo 'Mars/Phobos' > /dev/timezone ; echo z-$status ; cat /dev/timezone ; TZ=%s date ; date" % CET))
     check(len(o) >= 4 and "z-0" not in o and CST in o and re.match(r"^2026-12-12 15:30:\d\d CET$", o[-2]) and o[-1].endswith(" CST"),
           "a string that is no zone is refused and the zone stays; TZ=... before a command is that command's zone (%r)" % o)

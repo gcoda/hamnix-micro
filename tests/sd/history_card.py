@@ -12,9 +12,10 @@ The QEMU boards' card is a FAT image loaded into RAM before the kernel
 starts (as tests/sd/home_card.py); /home is the card's /sd/home.  Runs:
 
   1  lines typed at the prompt; `hamsh -c` and a script (they write no
-     history); three more shells, each fed 15 lines, beside the console's
-     (every line whole and there once: in this emulator a shell fed by a
-     pipe takes its lines in one burst, so the four seldom mix); two
+     history); three more shells, each fed 15 lines through a pipe, beside
+     the console's (a shell that is not on a terminal is not interactive:
+     the three run their lines and write no history, the console's lines
+     are in the file); `hamsh < FILE`; two
      programs appending 200 lines each to one file on the card with `>>`,
      taking turns at the processor (the kernel's append, which the history
      file relies on: each write at the end the file has then).  Then the emulator is STOPPED where it
@@ -138,10 +139,17 @@ def main():
     check(h.count("echo hist-one") == 2 and h.count("wc < /dev/null") == 5,
           "a line typed again after another is kept again; only a repeat of the line just before is not (as in the ring)")
 
-    # three shells beside the console's, each fed 25 lines of its own length
+    # Three shells beside the console's, each fed 15 lines through a pipe.
+    # A shell is interactive only on a terminal (2026-12-12): these run
+    # their lines as a script's and write NO history; the console's shell,
+    # typed at meanwhile, writes its own.  (Until then a shell on a pipe
+    # went through the line editor and wrote history, and this block was
+    # "four shells writing one file".  Shells on terminals sharing one file
+    # are the ssh login's and the console's of tests/9p/net9p_test.py; what
+    # they rely on, the kernel's append with two writers, is tested below.)
     names = {"a": "ha-%d", "b": "shell-b-%d-with-a-longer-line", "c": "the-third-shell-types-the-longest-lines-of-all-%d-0123456789-0123456789"}
     # (each line counts to 400 first, in the shell itself: the three take
-    # turns at the processor while they run, so their lines mix in the file)
+    # turns at the processor while they run)
     for k, pat in names.items():
         r.sh("for i in range(15) { echo \"for j in range(400) { x = j } ; echo %s\" >> /tmp/%s }" % (pat.replace("%d", "$i"), k))
     o = out(r.sh("wc -l /tmp/a /tmp/b /tmp/c"))
@@ -152,16 +160,20 @@ def main():
     typed_many(r, ["echo console-%d" % i for i in range(8)])
     o = jobs_done(r)
     check(o == ["jobs-end"], "the three shells have ended (%r)" % o[:4])
+    ran = [out(r.sh("cat /tmp/o%s" % k)) for k in names]
+    check(ran == [[pat % i for i in range(15)] for pat in names.values()],
+          "three shells fed by a pipe (cat FILE | hamsh): each ran its 15 lines in order and printed their output alone: no prompt, no echo of the lines, no banner (%r)"
+          % [x[:2] for x in ran])
     h = out(r.sh("cat ~/.hamsh_history"))
-    want = ["for j in range(400) { x = j } ; echo " + (pat % i) for pat in names.values() for i in range(15)] + ["echo console-%d" % i for i in range(8)]
-    missing = [w for w in want if h.count(w) != 1]
-    known = set(want) | {"wc < /dev/null", "jobs ; echo jobs-end", "cat ~/.hamsh_history", "echo hist-one"}
+    piped = [l for l in h if l.startswith("for j in range(400)")]
+    cons = [l for l in h if l.startswith("echo console-")]
+    check(not piped, "... and wrote no history: a shell that is not on a terminal is not interactive (%d of their lines are in the file)" % len(piped))
+    check(cons == ["echo console-%d" % i for i in range(8)], "the console's shell, typed at while they ran, has its 8 lines in the file, in order (%r)" % cons[:3])
+    known = {"wc < /dev/null", "jobs ; echo jobs-end", "cat ~/.hamsh_history", "echo hist-one"} | set(cons)
     broken = [l for l in h if l not in known and not l.startswith(("for i in range(15) {", "wc -l", "cat /tmp/", "hamsh ", "echo 'echo not"))]
-    check(not missing, "four shells writing one file: each of the 53 lines is in it once (%d are not: %r)" % (len(missing), missing[:3]))
     check(not broken, "... and every line of the file is a line that was typed, whole (%r)" % broken[:3])
-    order = [l.split("echo ")[1][:3] for l in h if l in want]
-    runs_ = 1 + sum(1 for i in range(1, len(order)) if order[i] != order[i - 1])
-    print("[hist] info: the four shells' lines lie in %d runs in the file (4 would be one shell after the other)" % runs_, flush=True)
+    o = out(r.sh("echo 'echo from-a-file ; false' > /tmp/in.txt ; hamsh < /tmp/in.txt ; echo redirected-$status"))
+    check(o == ["from-a-file", "redirected-1"], "hamsh < FILE: the file's lines run, the status is the last command's (%r)" % o)
 
     # the kernel's append, on the card: two programs, one file
     r.sh("echo 'for i in range(200) { echo first-writer-line-$i >> /sd/home/ap.txt }' > /tmp/w1.sh ; "

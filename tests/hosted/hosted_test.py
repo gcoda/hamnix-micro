@@ -119,9 +119,12 @@ class Piped:
         """Type cmd; what it printed (the lines between its echo and the end mark's)."""
         self.n += 1
         mark = "hmk-%d-" % self.n
-        start = len(clean(self.buf))
+        # from the start of the console's last line: the prompt before this
+        # command may have come in part only ("ham", then "sh$ "), and a
+        # line cut there would not be known as the prompt's
+        start = clean(self.buf).rfind("\n") + 1
         self.p.stdin.write((cmd + "\necho " + mark + "$status\n").encode())
-        m = self.until(r"^%s(\d+)$" % mark, timeout)
+        m = self.until(r"^%s(\d+)\n" % mark, timeout)          # (with its line end: the next command's text starts behind it)
         t = clean(self.buf)[start:]
         if not m:
             return None, t
@@ -156,9 +159,23 @@ def main():
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "hosted-test", "-f", os.path.join(kd, "pc")], check=True)
     shutil.copy(os.path.join(kd, "pc.pub"), os.path.join(PC, "pc.pub"))
     ps, p9, pc = free_ports(3)
+    t_start = time.time()
     h = Piped(["--ssh-port", str(ps), "--9p-port", str(p9), "--cpu-port", str(pc)])
     ok = h.until(r"ed-readline-first", 120) is not None
     check(ok, "the system starts and its shell is ready")
+    # the clock is the PC's (the machine's own clock counts on from the
+    # second tools/hamnix started it: never ahead of the PC's, and behind
+    # only by what the emulator fell behind), the zone the PC's
+    st, o = h.sh("date -u +%s ; date +%z ; cat /etc/timezone")
+    try:
+        b = open("/etc/localtime", "rb").read()
+        zone = b[:-1].rsplit(b"\n", 1)[-1].decode("ascii") if b[:4] == b"TZif" and b.endswith(b"\n") else None
+    except (OSError, UnicodeDecodeError):
+        zone = None
+    dev = int(o[0]) if o and o[0].isdigit() else 0
+    check(st == 0 and t_start - 2 <= dev <= time.time() + 2 and (zone is None or o[1:] == [time.strftime("%z", time.localtime(dev)), zone]),
+          "the clock is set from the PC's at the start (date -u +%%s: %d, the PC's %d), and the first /etc/timezone is the PC's zone (%r; the PC's: %r)"
+          % (dev, time.time(), o[1:], zone))
     st, o = h.sh("ls /n/host")
     check(st == 0 and sorted(o) == ["pc.pub", "readme", "sub"], "ls /n/host: the directory tools/hamnix was started in (%r)" % o)
     st, o = h.sh("cat /n/host/readme /n/host/sub/inner ; echo made-inside > /n/host/from-inside ; cat /proc/self/ns | grep -c /n/host")

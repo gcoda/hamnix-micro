@@ -360,7 +360,9 @@ USER] [USER@]ADDRESS [COMMAND]`.
   answered (PK_OK), so OpenSSH tries the right one first; 10 tries per
   connection; 300 s to open a session. One session channel: `pty-req`
   (output line ends become CR LF), `shell` (hamsh on two pipes, as Flick's
-  terminal runs it), `exec` (`hamsh -c COMMAND`, which prints nothing of its
+  terminal runs it; without a `pty-req` before it, `ssh -T`, the shell is
+  not on a terminal and runs what it is sent as a script's lines, without
+  a prompt: handbook 8.6d), `exec` (`hamsh -c COMMAND`, which prints nothing of its
   own), `signal` and Ctrl-C in the data (both interrupt what the session's
   shell runs: a note to each of its children), `exit-status` sent when the
   shell ends. Global requests (`hostkeys-00@openssh.com`, ...) refused

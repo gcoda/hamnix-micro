@@ -567,6 +567,10 @@ wait_for "ed-readline-first" 3 || bad "no third boot shell"
 sh 'sleep 2'
 sh 'echo rld-boot ; runlevel ; svc status flick ; cat /dev/draw/ctl'
 frame rld-boot
+# the time in the bar is the zone's time of day (2026-12-12; it was UTC):
+# 20:30:10 UTC on 2026-12-12 is 14:30 in US Central
+sh "echo 'CST6CDT,M3.2.0,M11.1.0' > /dev/timezone ; echo 1797107410 > /dev/time ; sleep 2"
+frame zone-home
 sh 'init default 3 ; init 3'
 sh 'sleep 1'
 sh 'echo rld-end ; init default ; runlevel ; svc status flick'

@@ -101,6 +101,20 @@ system at a time uses a data directory (a lock file); `--data DIR` starts a
 second one beside it. `--reset` with `--data DIR` starts from a new card
 and chip.
 
+## The clock
+
+The system starts with its clock set from the PC's (since 2026-12-12; a
+QEMU board has no clock chip, and until then `date` said "not set" until
+somebody set it): `tools/hamnix` writes the time of the start into eight
+bytes of the machine's memory, which the board takes as its clock chip
+(`drivers/rtc/hostclock.ad`), and the machine's own clock counts on from
+there. `--no-clock` starts it without, as a board without a clock chip.
+The time zone is the system's own `/etc/timezone` (handbook 8.8); the
+first start writes the PC's zone there (the POSIX string at the end of the
+PC's `/etc/localtime`), and `echo ZONE > /dev/timezone` changes it. A PC
+that sleeps while the system runs leaves the system's clock behind
+(`date -s`, or `sntp`, or a new start).
+
 ## The network
 
 QEMU's user-mode network: the system is 192.168.7.2 and sees the PC as
@@ -166,6 +180,6 @@ port with a key and refused without one, an ssh command through the
 forwarded ssh port; a second start on the same data refused; `halt 7`; then
 at a terminal (a pty): the files and the shell's history of the first run,
 `--read-only`, Ctrl-C to the system, Ctrl-] and nothing left running; and
-SIGTERM. Not tested: a real terminal emulator's window (the pty stands for
+SIGTERM; the clock and the zone against the PC's. Not tested: a real terminal emulator's window (the pty stands for
 it), the default data directory (never touched by the test), a PC without
 `ssh-keygen`.

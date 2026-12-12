@@ -52,7 +52,7 @@ Which board has what: the QEMU boards (`qemu-mps2`, `qemu-m4`) a 1 MB chip
 model in RAM (blank at every start unless the emulator is given an image:
 `-device loader,file=chip.img,addr=0x20100000`); the Feather nRF52840 its
 2 MB chip; the Teensy 4.1 the last 252 KB of the chip its image runs from
-(since 2026-12-12, emulator-tested only: section 10).
+(since 2026-12-12; on the board the same day: section 10).
 
 ## 2. Using it
 
@@ -572,10 +572,14 @@ whether the driver's reading of the peripheral is right.
 
 ## 10. The Teensy 4.1: a flash `/etc` in the chip the system runs from
 
-Status: **emulator-tested only (2026-12-12). Nothing of this section has
-run on a board**, and it writes to the chip that holds the system's image,
-so read "What must be looked at on a board" before the first `mkflashfs`
-there.
+Status: **checked on a real Teensy 4.1 on 2026-12-12** (commit `763bad2`):
+steps 1, 2, 4, 5 and 6 of "What must be looked at on a board" below, step 6
+with `teensy_loader_cli` (what `make BOARD=teensy41 flash` uses). The flash
+`/etc` works there and is still there after a restart and after an upload
+of the image. **Not yet looked at on a board**: an upload with PJRC's
+graphical Teensy Loader (step 6's second half), the host key across a
+restart seen from a PC's ssh (step 7), and sound while the chip is written
+(step 8). The emulator tests are as before.
 
 **Why.** The Teensy's `/etc` was memory: the default runlevel had to live on
 the card, and `/etc/ssh/host_ed25519`, the device's host key, was made anew
@@ -638,7 +642,9 @@ them).
 image (the `.hex` has no byte there). Whether a file system survives an
 upload depends on what the loader erases:
 PJRC documents that the EEPROM area is kept across uploads, and it is this
-area. **That is not proven here** (an emulator has no loader). If it turned
+area. An emulator has no loader; **on the board (2026-12-12) an upload
+with `teensy_loader_cli` left the file system as it was**. PJRC's
+graphical Teensy Loader has not been tried. If it turned
 out false for some loader, the best alternative is the one the kernel
 already has: `/sd/etc` on the card for what is not secret (`init default`
 falls back to it), and the host key lost at each upload (never at a
@@ -647,8 +653,9 @@ What the 15-second "restore" (holding the program button) does is erase
 the whole chip: the file system is gone after it, as Teensyduino's EEPROM
 is.
 
-**What must be looked at on a board**, in this order (the main session;
-nothing is written to the chip before step 4):
+**What must be looked at on a board**, in this order (nothing is written
+to the chip before step 4). Done on 2026-12-12: 1, 2, 4, 5, and 6 with
+`teensy_loader_cli`; open: 6 with the graphical loader, 7, 8.
 
 1. Boot the new image. The line `flash: program flash, the last 252 KB,
    252 KB: not mounted (...)` must appear, and nothing else must change

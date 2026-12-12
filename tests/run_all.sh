@@ -1477,9 +1477,9 @@ fi
 python3 -I tests/9p/net9p_test.py --qemu "$QEMU $QFLAGS -kernel $B/hmicro.elf" $B $B/net9p > $B/net9p.txt 2>&1; nrc=$?
 cat $B/net9p.txt
 nn="$(grep -c '^\[net9p\] ok: ' $B/net9p.txt)"
-# (an image with /bin/ssh, the Cortex-M7 board's: an ssh session, 4 checks,
+# (an image with /bin/ssh, the Cortex-M7 board's: an ssh session, 6 checks,
 # and 9P through ssh, tools/hm9p.py --ssh, 6 checks, when this PC has ssh)
-wn=51; [ -e $B/user/ssh ] && command -v ssh >/dev/null && wn=61
+wn=51; [ -e $B/user/ssh ] && command -v ssh >/dev/null && wn=63
 [ $nrc -eq 0 ] && [ "$nn" = $wn ] && ok "net9p: network mounts and cpu over TCP: $nn checks" || bad "net9p: network mounts and cpu over TCP: status $nrc, $nn of $wn checks ok"
 fi
 if want 10; then
@@ -1630,7 +1630,7 @@ echo "[test] --- 11e. the history file written at every command (tests/sd/histor
 python3 -I tests/sd/history_card.py $B $MACHINE > $B/history-card.txt 2>&1; hirc=$?
 cat $B/history-card.txt
 nhi="$(grep -c '^\[hist\] ok: ' $B/history-card.txt)"
-[ $hirc -eq 0 ] && [ "$nhi" -ge 25 ] && ok "history written at every command: $nhi checks" || bad "history written at every command: status $hirc, $nhi checks ok (25, or 26 where the PC has fsck.fat)"
+[ $hirc -eq 0 ] && [ "$nhi" -ge 28 ] && ok "history written at every command: $nhi checks" || bad "history written at every command: status $hirc, $nhi checks ok (28, or 29 where the PC has fsck.fat)"
 # Directories removed on the card (rmdir, rm -r) and its count of free
 # clusters kept (tests/sd/rmdir_card.py): the card read on the PC, fsck.fat
 # without a word.
@@ -1655,7 +1655,7 @@ echo "[test] --- 11h. the clock, the time zone, dates on files, sntp (tests/time
 python3 -I tests/time/time_test.py $B $MACHINE > $B/time-test.txt 2>&1; tirc=$?
 cat $B/time-test.txt
 nti="$(grep -c '^\[time\] ok: ' $B/time-test.txt)"
-[ $tirc -eq 0 ] && [ "$nti" -ge 21 ] && ok "the clock, the time zone, dates on files, sntp: $nti checks" || bad "the clock, the time zone, dates on files, sntp: status $tirc, $nti checks ok (21, or 22 where the PC has fsck.fat)"
+[ $tirc -eq 0 ] && [ "$nti" -ge 22 ] && ok "the clock, the time zone, dates on files, sntp: $nti checks" || bad "the clock, the time zone, dates on files, sntp: status $tirc, $nti checks ok (22, or 23 where the PC has fsck.fat)"
 fi
 if want 12; then
 echo "[test] === 12. the shell and the programs answer as version 0.8 did; no limit is lower; memory refused (tests/shell/diff, tests/shell/oom_inject.sh)"
@@ -1732,7 +1732,7 @@ echo "[test] === 14. Hamnix Micro on the PC: tools/hamnix (docs/hosted.md, tests
 python3 -I tests/hosted/hosted_test.py $B > $B/hosted.txt 2>&1; horc=$?
 cat $B/hosted.txt
 nho="$(grep -c '^\[hosted\] ok: ' $B/hosted.txt)"
-[ $horc -eq 0 ] && [ "$nho" -ge 30 ] && ok "hosted: tools/hamnix: $nho checks" || bad "hosted: tools/hamnix: status $horc, $nho checks ok (32; one less without an ssh client, one less on a PC with no network address but 127.0.0.1)"
+[ $horc -eq 0 ] && [ "$nho" -ge 31 ] && ok "hosted: tools/hamnix: $nho checks" || bad "hosted: tools/hamnix: status $horc, $nho checks ok (33; one less without an ssh client, one less on a PC with no network address but 127.0.0.1)"
 fi
 echo
 if [ $fails -eq 0 ]; then echo "[test] ALL TESTS PASSED"; exit 0; fi

@@ -38,6 +38,12 @@ changes.
                 A port that is taken here is replaced by a free one; the
                 first line printed says which.  --no-net: no network.
 
+  the clock     set from this PC's clock at the start (--no-clock: not set, as
+                on a board without a clock chip).  The time zone is the
+                system's /etc/timezone, written at the first start from this
+                PC's zone (/etc/localtime's POSIX string); `echo ZONE >
+                /dev/timezone` changes it.
+
 --image FILE    another system image (default: build/hmicro.elf of this tree;
                 $HAMNIX_IMAGE)
 --reset         with --data or $HAMNIX_DATA only: start from a new card and
@@ -67,6 +73,7 @@ sys.path.insert(0, TOOLS)
 MACHINE = "mps2-an500"
 FLASH_BASE, FLASH_SIZE = 0x20100000, 0x100000     # the flash chip's model (boards/mps2_an500)
 CARD_BASE, CARD_SIZE = 0x20200000, 2 << 20        # the card: a FAT image in RAM
+CLOCK_CELL = 0x200FFFB0                           # the host's clock: the Unix time at the start (drivers/rtc/hostclock.ad)
 SAVE_EVERY = 30.0
 READY = b"ed-readline-first"                      # the shell's first prompt reads keys from here on
 
@@ -188,6 +195,21 @@ class Qmp:
         return ev
 
 
+def pc_zone():
+    """The PC's time zone as a POSIX TZ string (the last line of its
+    /etc/localtime, RFC 8536's footer), or None: the system then keeps UTC."""
+    try:
+        b = open("/etc/localtime", "rb").read()
+    except OSError:
+        return None
+    if b[:4] != b"TZif" or not b.endswith(b"\n"):
+        return None
+    z = b[:-1].rsplit(b"\n", 1)[-1]
+    if not 3 <= len(z) <= 62 or not re.fullmatch(rb"[A-Za-z0-9<>+\-:,./]+", z):
+        return None
+    return z.decode("ascii")
+
+
 def first_files(d, card_seed, reset):
     """The card and the flash chip in the data directory, made if missing."""
     import norfs
@@ -210,6 +232,9 @@ def first_files(d, card_seed, reset):
             os.makedirs(os.path.join(seed, "home"))
             open(os.path.join(seed, "etc", "hamsh.rc"), "w").write(RC)
             open(os.path.join(seed, "etc", "net.conf"), "w").write(NETCONF)
+            z = pc_zone()
+            if z:
+                open(os.path.join(seed, "etc", "timezone"), "w").write(z + "\n")
             out = open(os.devnull, "w")
             old = sys.stdout
             sys.stdout = out
@@ -232,7 +257,7 @@ def first_files(d, card_seed, reset):
 
 def main(argv):
     host, data, image = os.getcwd(), None, os.environ.get("HAMNIX_IMAGE")
-    ro = nohost = nonet = reset = False
+    ro = nohost = nonet = reset = noclock = False
     ports = {"ssh": 2222, "9p": 5640, "cpu": 17013}
     i = 0
     while i < len(argv):
@@ -261,6 +286,9 @@ def main(argv):
             i += 1
         elif a == "--reset":
             reset = True
+            i += 1
+        elif a == "--no-clock":
+            noclock = True
             i += 1
         else:
             sys.stderr.write(__doc__)
@@ -301,6 +329,9 @@ def main(argv):
               "-qmp", "unix:%s,server=on,wait=off" % qsock,
               "-device", "loader,file=%s,addr=0x%x" % (flash, FLASH_BASE),
               "-device", "loader,file=%s,addr=0x%x" % (card, CARD_BASE)]
+    if not noclock:
+        # the clock starts at the PC's time (UTC; the zone is /etc/timezone's)
+        argv_q += ["-device", "loader,addr=0x%x,data=%d,data-len=8" % (CLOCK_CELL, int(time.time()))]
     where = []
     if nonet:
         argv_q += ["-nic", "none"]

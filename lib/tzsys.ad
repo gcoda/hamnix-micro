@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the system's time zone for a program that shows the time
+# of day (uptime, flick's clock and status bar): /dev/timezone read and
+# parsed (lib/tz.ad), UTC when there is none or it is no POSIX TZ string.
+# date and ls -l have their own readers, which also look at $TZ.
+
+from lib.tz import TzInfo, tz_parse, tz_offset, tz_civil, tz_abbr
+
+extern def sys_open(path: Ptr[char]) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+
+
+def tz_system(z: Ptr[TzInfo]):
+    b: Array[72, uint8]
+    fd: int32 = sys_open("/dev/timezone")
+    if fd >= 0:
+        n: int64 = sys_read(fd, &b[0], 71)
+        sys_close(fd)
+        if n > 0:
+            b[cast[uint64](n)] = 0
+            if tz_parse(&b[0], z) == 0:
+                return
+    tz_parse("UTC0", z)
+
+
+# "HH:MM:SS" (and its NUL) of the time t (seconds since 1970, UTC) in the
+# system's zone; the zone's name at that time is returned ("UTC", "CDT")
+# and stays valid as long as z does.
+def tz_system_hms(z: Ptr[TzInfo], t: int64, out: Ptr[uint8]) -> Ptr[uint8]:
+    tz_system(z)
+    c: Array[8, int32]
+    tz_civil(t + cast[int64](tz_offset(z, t, cast[Ptr[uint32]](0))), &c[0])
+    out[0] = cast[uint8](48 + c[3] / 10)
+    out[1] = cast[uint8](48 + c[3] % 10)
+    out[2] = 58
+    out[3] = cast[uint8](48 + c[4] / 10)
+    out[4] = cast[uint8](48 + c[4] % 10)
+    out[5] = 58
+    out[6] = cast[uint8](48 + c[5] / 10)
+    out[7] = cast[uint8](48 + c[5] % 10)
+    out[8] = 0
+    return tz_abbr(z, t)

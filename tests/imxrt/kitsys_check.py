@@ -468,6 +468,11 @@ def main(fdir, font, shell):
         texts = [read_cells(f, 62, 32 + i * 62 + 12, 40, SURF) for i in range(6)]
         check('Terminal closed' in texts and 'Terminal: hamsh started' in texts, f'F2: notifications: {texts[:4]}')
 
+    f = need('zone-home')
+    if f:
+        clock = read_cells(f, 6, 4, 7, BAR)
+        check(clock == '14:30', f'home, the zone US Central and the clock set to 20:30:10 UTC: the bar reads "{clock}" (the zone\'s time of day, HH:MM)')
+
     f = F('console-back')
     check(f is not None and (f.w, f.h) == (480, 320), 'flick killed, a key pressed: the screen is the console\'s again, landscape 480 x 320')
     if f:

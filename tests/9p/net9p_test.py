@@ -246,7 +246,7 @@ def hmcpu(where, kd, key, share, cmd=None, devices=None, inp=None, timeout=240, 
 
 
 # ---------------------------------------------------------------- the checks
-def ssh_session(kd, port, slow):
+def ssh_session(con, kd, port, slow):
     """An ssh login from the PC's OpenSSH (docs/net.md) with a shell started
     inside the session's shell: handbook 8.6a.  Every wait is for something
     the device prints."""
@@ -306,6 +306,30 @@ def ssh_session(kd, port, slow):
     check(ok2 and quiet and ok3, "ssh: `hamsh` in the session starts a nested shell (SHLVL 2) that prints only its prompt; exit 6 gives the session's shell the status")
     check(nobanner, "ssh: the login shows the prompt: no banner, no 'shell ready' line, no bring-up marks")
     check(ok4 and rc == 4, "ssh: Ctrl-D on an empty line ends the session's shell and the session, with the last command's status, 4 (%s)" % rc)
+
+    # A shell is interactive only on a terminal (handbook 8.6c, 2026-12-12):
+    # the login above was one and wrote its lines to the history file as
+    # they were entered; `ssh -T` (no terminal) with commands on its input
+    # runs them as a script's lines, prints no prompt and writes no history.
+    h = con.sh("cat $HOME/.hamsh_history", 120 * slow) or ""
+    hl = h.split("\n")
+    check('echo "sshlvl-$SHLVL-"' in hl and 'echo "sshsub-$SHLVL-"' in hl,
+          "ssh: the lines typed in the login's shell, and in the shell started inside it, are in the history file, beside the console's")
+    script = b'echo "nt-one-$SHLVL"\nfor i in range(2):\n    echo "nt-loop-$i"\n\n    echo "nt-more-$i"\necho nt-after\nfalse\nexit 5\necho nt-never\n'
+    try:
+        q = subprocess.run(argv[:1] + ["-T"] + argv[2:], input=script, capture_output=True, timeout=300 * slow)
+        o, qrc = clean(q.stdout.decode("latin-1")).split("\n"), q.returncode
+    except subprocess.TimeoutExpired as e:
+        o, qrc = clean((e.stdout or b"").decode("latin-1")).split("\n"), None
+    while o and o[-1] == "":
+        o.pop()
+    want = ["nt-one-1", "nt-loop-0", "nt-more-0", "nt-loop-1", "nt-more-1", "nt-after"]
+    h = con.sh("cat $HOME/.hamsh_history", 120 * slow) or ""
+    if not (o == want and qrc == 5):
+        info("ssh -T: %r %r" % (qrc, o[-12:]))
+    check(o == want and qrc == 5 and not [l for l in h.split("\n") if l.startswith(("echo nt-", 'echo "nt-'))],
+          "ssh -T with commands on its input: a shell that is not on a terminal runs them as a script's lines (an indented block ended by the next line at the margin), "
+          "prints no prompt and no echo, ends with exit's status, and writes no history")
 
 
 def ssh_9p(con, kd, port, out, slow):
@@ -699,7 +723,7 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
         check(nobanner, "cpu: the session shows the prompt: no banner, no 'shell ready' line")
         check(ok6 and rc == 5, "cpu: Ctrl-D on an empty line ends the session's shell and the session, with the last command's status, 5 (%s)" % rc)
         if ssh_port is not None:
-            ssh_session(kd, ssh_port, slow)
+            ssh_session(con, kd, ssh_port, slow)
             ssh_9p(con, kd, ssh_port, out, slow)
         rc, o, e, dt = hmcpu(cpu_where, kd, "pc", share, "echo device-proved-itself", devices=os.path.join(out, "devices"))
         check(rc == 0 and "device-proved-itself" in o, "cpu --devices: the device proves itself with its key (fauth, Tauth to the PC's server)")

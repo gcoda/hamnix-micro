@@ -11,6 +11,8 @@
 #   Calculator   integer arithmetic on 64 bits: + - * / %, tap or type
 
 from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textc, op_textn, op_big, op_bigc, op_icon, put_u, put_s, put_hms, slen
+from lib.tz import TzInfo
+from lib.tzsys import tz_system_hms
 
 extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -72,22 +74,25 @@ def uptime_s() -> uint64:
     return sys_get_jiffies() / 100
 
 
-# "HH:MM:SS" of the real time, or "" while the clock is not set; secs[0] the
-# seconds since 1970 (0: not set).
+# "HH:MM:SS" of the time of day in the system's zone (/dev/timezone), or ""
+# while the clock is not set; secs[0] the seconds since 1970 (0: not set).
+rt_zone: TzInfo
+
+
 def realtime(out: Ptr[uint8], secs: Ptr[uint64]):
     t: Array[64, uint8]
-    read_file("/proc/realtime", &t[0], 64)
+    read_file("/dev/time", &t[0], 64)
     secs[0] = 0
     out[0] = 0
-    if t[0] < 48 or t[0] > 57:
-        return
-    # YYYY-MM-DDTHH:MM:SSZ <seconds>
+    v: uint64 = 0
     i: uint32 = 0
-    while i < 8:
-        out[i] = t[11 + i]
+    while t[i] >= 48 and t[i] <= 57:
+        v = v * 10 + cast[uint64](t[i] - 48)
         i = i + 1
-    out[8] = 0
-    secs[0] = field(&t[0], "Z")
+    if v == 0:
+        return
+    tz_system_hms(&rt_zone, cast[int64](v), out)
+    secs[0] = v
 
 
 # ---- System -------------------------------------------------------------------

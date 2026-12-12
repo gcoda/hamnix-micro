@@ -24,6 +24,8 @@ from drivers.net.lan9118 import lan9118_init
 from mm.slab import kheap
 from drivers.flash.flash_ram import flash_ram_attach
 from mm.heap import heap_total
+from drivers.rtc.hostclock import hostclock_start
+from kernel.print import kputs
 
 
 # ---- the display: a fake e-paper panel on the second UART ------------------
@@ -141,4 +143,9 @@ def board_devices_start() -> int32:
     # there and save it from the host, so files survive an emulator restart
     # (tests/flash/session.sh); without an image it is a blank chip.
     flash_ram_attach(0x20100000, 256, 4096, 0)
+    # The host's clock (drivers/rtc/hostclock.ad): 8 bytes at __host_clock
+    # (link.ld), which tools/hamnix sets to the PC's time; 0 when the
+    # machine was started without it (every test): the clock is not set.
+    if hostclock_start(0x200FFFB0) != 0:
+        kputs("rtc: the clock is set from the host's clock (cat /dev/time; date)\n")
     return 0

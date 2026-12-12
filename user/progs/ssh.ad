@@ -828,6 +828,12 @@ def shell(cmd: Ptr[uint8]) -> int32:
         argv2[2] = cast[uint64](cmd)
         argv2[3] = 0
     envp2[0] = 0
+    if cmd == cast[Ptr[uint8]](0) and pty == 0:
+        # a shell asked for without a terminal (`ssh -T`): it reads its
+        # commands as a script's lines, without a prompt (hamsh: HAMSH_TTY)
+        argv2[0] = cast[uint64]("hamsh")
+        envp2[0] = cast[uint64]("HAMSH_TTY=none")
+        envp2[1] = 0
     pid: int32 = sys_rfork(0x009)           # RFPROC | RFNAMEG
     if pid < 0:
         return -1
