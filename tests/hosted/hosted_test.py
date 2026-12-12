@@ -174,7 +174,7 @@ def main():
     check(o == ["1", "3"], "/etc/hamsh.rc (the mount of /n/host) and /etc/net.conf (three listeners) are the flash chip's, made at the first start (%r)" % o)
     st, o = h.sh("cat /n/host/pc.pub >> /etc/ssh/authorized_keys ; mount -a /srv/net /net ; cat /net/ipifc")
     t = "\n".join(o or [])
-    check("addr 192.168.7.2/24" in t and "listen tcp 22 /bin/ssh -D" in t and "listen tcp 17013 raw /bin/cpu -R" in t and "listen tcp 564 /bin/exportfs -a -n /" in t,
+    check("addr 192.168.7.2/24" in t and "listen tcp 22 /bin/ssh -D" in t and "listen tcp 17013 raw /bin/cpu -R" in t and "listen tcp 564 raw /bin/exportfs -a -r /" in t,
           "netd runs (started by the rc): 192.168.7.2, listeners for ssh, cpu and 9P (%r)" % o)
     err = b""
     while select.select([h.p.stderr], [], [], 0)[0]:
@@ -187,11 +187,13 @@ def main():
           and DATA in first and PC in first and "Ctrl-] leaves" in first and "first start" in first,
           "the first lines say where the data are, what /n/host is, the three ports, how to leave, and that the card and the chip were made")
     # from the PC: the system's files over the forwarded 9P port, with the key
-    p = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "hm9p.py"), "--tcp", "127.0.0.1:%d" % p9, "--raw", "--key", os.path.join(kd, "pc"),
+    kh = os.path.join(W, "known_hosts")         # the PC tools' file of servers' keys: the test's own, never ~/.config
+    p = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "hm9p.py"), "--net", "127.0.0.1:%d" % p9, "--known-hosts", kh, "--key", os.path.join(kd, "pc"),
                         "cat", "/sd/kept.txt"], capture_output=True, text=True, timeout=120)
-    check(p.returncode == 0 and p.stdout == "on-the-card\n", "from the PC, tools/hm9p.py --tcp 127.0.0.1:PORT --raw --key: a file of the system read over the forwarded 9P port (%r %r)"
+    check(p.returncode == 0 and p.stdout == "on-the-card\n" and "is new here" in p.stderr,
+          "from the PC, tools/hm9p.py --net 127.0.0.1:PORT --key: a file of the system read over the forwarded 9P port, encrypted; the system's key is new and kept (%r %r)"
           % (p.stdout, p.stderr.strip()[-200:]))
-    p = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "hm9p.py"), "--tcp", "127.0.0.1:%d" % p9, "--raw", "cat", "/sd/kept.txt"],
+    p = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "hm9p.py"), "--net", "127.0.0.1:%d" % p9, "--known-hosts", kh, "cat", "/sd/kept.txt"],
                        capture_output=True, text=True, timeout=120)
     check(p.returncode != 0 and "on-the-card" not in p.stdout, "... and without a key it is refused (%r)" % p.stderr.strip()[-120:])
     # this PC's address on its network, if it has one (a UDP socket's own

@@ -143,7 +143,12 @@ before it has been read; a pipe cannot be half closed, so a raw call has no
 kernel's 9P client can be given as a mount's transport (`mount ADDRESS` through `srv`, `cpu`)
 and what a plain program can read and write: `lib/net/dial.ad`'s
 `net_dial_raw("tcp!A!P")` returns it, and `listen tcp 7007 raw /bin/cat`
-is an echo server. `/net/tcp/N/status` says `stream raw`.
+is an echo server. `/net/tcp/N/status` says `stream raw`, and `stream raw
+sealed` once the program that holds the stream has written `seal hold IN
+OUT` and `seal keys OUT IN` to the conversation's ctl file: from then on
+netd seals what the program writes and opens what arrives
+([`9p.md`](9p.md), "Encryption between machines"; `lib/p9s.ad`).
+`/net/ipifc` counts the records it refused.
 
 **Listeners** are Plan 9's `listen`: for a call to a listened port netd
 starts the command with the call's stream as descriptors 0 and 1 and
@@ -264,9 +269,15 @@ host 192.168.7.1             what the DHCP server gives the PC
 dhcp on                      or off
 listen tcp 22 /bin/ssh -D    the command started for each call (at most 4 listeners)
 listen tcp 17013 raw /bin/cpu -R   raw: the call's bytes alone on the command's 0 and 1
-listen tcp 564 /bin/exportfs -n /
+listen tcp 564 raw /bin/exportfs -a -r /   the device's tree to callers with a listed key, encrypted (9p.md)
 unlisten 564
 ```
+
+A raw listener's `cpu -R` and `exportfs -r` encrypt the call (the key
+exchange in the program, the records in netd: [`9p.md`](9p.md),
+"Encryption between machines"); `-P` after them takes it in the clear.
+`exportfs -n` (not raw: netd's frames) and a plain program behind a raw
+listener (`raw /bin/cat`) are not encrypted.
 
 Without the file: the address above, DHCP on, `listen tcp 22 /bin/ssh -D`
 and `listen tcp 17013 raw /bin/cpu -R` (Plan 9's cpu port: `cpu -R`

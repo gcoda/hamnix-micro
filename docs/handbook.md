@@ -1810,6 +1810,18 @@ mounts and cpu"):
   For a network address hamsh's `mount` runs `/bin/srv -m` (the dial,
   fauth with the device's key when the server wants it, the mount) in the
   shell's own namespace (no `RFNAMEG`), so the mount stays.
+* **Encrypted** (2026-12-12; [`9p.md`](9p.md), "Encryption between
+  machines"): before 9P starts the program that holds the call (`srv` for
+  a mount, `cpu -R`, `exportfs -r`) does SSH's key exchange with the other
+  side (`lib/p9s.ad`: X25519, the server's ed25519 key signed and, on the
+  caller's side, kept in `/etc/ssh/known_hosts`), then hands netd the two
+  keys through the conversation's ctl file (`seal hold`, `seal keys`).
+  From that byte on **netd seals what the program writes and opens what
+  arrives** (records of SSH's chacha20-poly1305), so the kernel's client,
+  `exportfs` and `cpu` still read and write plain 9P on a pipe, the kernel
+  holds no key, and still no process stays for a mount. Plaintext is an
+  option on both sides (`mount -P`, `exportfs -r -P`, `cpu -R -P`), never
+  a fallback. The authentication's signature names the connection (v2).
 * **`cpu`**: a PC runs `tools/hmcpu.py --tcp 192.168.7.2 --key KEY [DIR]`;
   netd's listener on 17013 (`listen tcp 17013 raw /bin/cpu -R`, on by
   default) starts `cpu -R` with the call. The PC proves it holds a key of
@@ -2300,6 +2312,7 @@ this board. Words instead of a letter say what the situation is.
 | 9P: many requests at once, `Tflush`, more mounts, `/proc/9p` (`p9test`) | E | E | E in QEMU with the Teensy's image (`p9test 1 2`: two waiting reads, two servers, late in the kit session; since 2026-12-04, with 6 KB kernel stacks) | E (Renode session), **H** (2026-12-03: `p9test 1`, 9 of 9) |
 | 9P authentication (`exportfs -a`, `hm9p.py --key`) | E | E | untested | E (Renode `host_test`), **H** (2026-12-03: a listed key attached, another key and no key refused) |
 | 9P across machines over TCP: `mount ADDRESS`, `srv ADDRESS`, `cpu` (`tools/hmcpu.py`), `fauth`, raw streams (2026-12-04) | E (the MPS2's LAN9118 on QEMU's user network: `net9p_test`, 27 checks) | E | E in QEMU with its USB driver against the controller model (`net9p_usb`, 29 checks); never on the board | E (Renode, the USB network function's frames relayed to passt: 29 checks; a cpu session leaves 9 KB of kernel heap); never on the board |
+| 9P between machines encrypted ("hamnix-9ps v1", 2026-12-12): the exchange (`lib/p9s.ad`), netd's records, the server's key kept, no way down, authentication v2; 9P through ssh (`hm9p.py --ssh`) | E (`net9p_test`, 61 checks, with QEMU's capture of the wire searched; `sec_pc_test`, 40 checks on the PC; the known answers) | E (51 checks: no ssh in that image) | E in QEMU with its USB driver against the controller model (`net9p_usb`); never on the board | not built for it (legacy) |
 | Pipelines that always finish (the 2026-12-04 hang fix; `tests/shell/pipestress.py`) | E (63,000 typed one by one, 20,000 loop turns) | E (15,000 typed, 20,000 loop turns) | untested | E (Renode: 5,000 typed, 10,000 loop turns), **H** (2026-12-04: 2,500 typed, 500 loop turns) |
 | Services | E | E | untested | E; **starting a service not confirmed on the board** |
 | Out-of-memory reserve | E | E | untested | E, **H** (refusal, recovery with `rm`, 14 background jobs refused cleanly) |

@@ -1,0 +1,538 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- "hamnix-9ps v1": 9P between machines, encrypted
+# (docs/9p.md, "Encryption between machines").  The exchange, for both
+# roles; the records are netd's (user/progs/netd.ad, `seal`).
+#
+# It is SSH's key exchange (curve25519-sha256, RFC 8731), SSH's key
+# derivation (RFC 4253 7.2) and SSH's cipher
+# (chacha20-poly1305@openssh.com), with SSH's version strings and
+# algorithm lists replaced by one fixed label:
+#
+#   C -> S   "hamnix-9ps v1\n"  service[1]  Qc[32]             47 bytes
+#   S -> C   "hamnix-9ps v1\n"  Ks[32]  Qs[32]  sig[64]        142 bytes
+#            (or, in the clear, "ERR reason\n" and the end)
+#
+#   K     X25519(own secret, the other's public value); refused if zero
+#   H     SHA-256(string("hamnix-9ps v1") || string(service) || string(Ks)
+#                 || string(Qc) || string(Qs) || mpint(K))
+#   sig   Ed25519 by the server's key Ks over H
+#   keys  C->S: K1 = SHA-256(mpint(K) || H || "C" || H), K1 || SHA-256(mpint(K) || H || K1)
+#         S->C: the same with "D"
+#
+# The caller is the program that dialed (srv for a mount), the called one a
+# raw listener's command (exportfs -r, cpu -R).  Each tells netd, on its
+# conversation's ctl file, first how many bytes of the call are the
+# exchange's (`seal hold IN OUT`: netd hands on and takes no more than that
+# in the clear) and then the two keys (`seal keys OUT IN`): from that byte
+# on netd seals what the program writes and opens what arrives, and the
+# program, and the kernel's 9P client behind it, read and write plain 9P.
+#
+# The caller keeps the server's key for the address it dialed in
+# /etc/ssh/known_hosts (the file ssh's client keeps host keys in: "NAME
+# ssh-ed25519 AAAA..."; NAME is the dial string, tcp!A.B.C.D!PORT): known
+# and equal, go on; known and different, stop; not known, kept and said
+# (trust on first use), unless the caller was given the key to expect.
+# The called side signs with the device's ssh host key,
+# /etc/ssh/host_ed25519 (made at the first call if there is none).
+#
+# Names here start with p9s_: an Adder program is one name space.
+
+from lib.crypto.p9skdf import p9s_H, p9s_hexH, p9s_kcs, p9s_ksc, p9s_cpy, p9s_hex, p9s_be32, p9s_derive
+from lib.crypto.c25519 import x25519, x25519_base, ed25519_pubkey, ed25519_sign, ed25519_verify
+from lib.crypto.rand import rand_init, rand_bytes
+from lib.net.dial import net_mount
+
+extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_close(fd: int32) -> int32
+extern def sys_mkdir(path: Ptr[uint8]) -> int32
+extern def sys_sleep_ms(ms: uint64) -> int32
+extern def sys_get_jiffies() -> uint64
+extern def hmicro_getenv(name: Ptr[uint8]) -> Ptr[uint8]
+
+P9S_CHELLO: uint32 = 47             # the caller's hello
+P9S_SHELLO: uint32 = 142            # the called side's
+P9S_WAIT: uint64 = 3000             # ticks of 10 ms (30 s) for the other side's half
+
+p9s_peer: Array[32, uint8]          # the server's key, as the caller saw it
+p9s_err: Array[200, uint8]          # why the last call failed (a line, NUL-terminated)
+p9s_new: uint32 = 0                 # the caller: the server's key was not known: 1 and was kept, 2 and could not be kept
+p9s_seeded: uint32 = 0
+
+
+def p9s_len(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def p9s_eq(a: Ptr[uint8], b: Ptr[uint8], n: uint32) -> uint32:
+    i: uint32 = 0
+    while i < n:
+        if a[i] != b[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+# p9s_err = a b (b may be empty)
+def p9s_fail(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
+    o: uint32 = 0
+    i: uint32 = 0
+    while a[i] != 0 and o < 198:
+        p9s_err[o] = a[i]
+        o = o + 1
+        i = i + 1
+    i = 0
+    while b[i] != 0 and b[i] != 10 and o < 198:
+        p9s_err[o] = b[i]
+        o = o + 1
+        i = i + 1
+    p9s_err[o] = 0
+    return -1
+
+
+def p9s_hexv(c: uint8) -> uint32:
+    if c >= 48 and c <= 57:
+        return cast[uint32](c - 48)
+    if c >= 97 and c <= 102:
+        return cast[uint32](c - 87)
+    return 99
+
+
+# n bytes of the call, waiting at most until the clock says `until`.
+# 0, or -1: the end of the call or the time; got[0] = how many came.
+def p9s_get(fd: int32, b: Ptr[uint8], n: uint32, until: uint64, got: Ptr[uint32]) -> int32:
+    g: uint32 = 0
+    got[0] = 0
+    while g < n:
+        r: int64 = sys_read_nb(fd, &b[g], cast[uint64](n - g))
+        if r < 0:
+            got[0] = g
+            return -1
+        if r == 0:
+            if sys_get_jiffies() > until:
+                got[0] = g
+                return -1
+            sys_sleep_ms(10)
+        else:
+            g = g + cast[uint32](r)
+    got[0] = g
+    return 0
+
+
+# ---- netd's side: the conversation's ctl file ----
+def p9s_num(d: Ptr[uint8], o: uint32, v: uint32) -> uint32:
+    t: Array[12, uint8]
+    n: uint32 = 0
+    if v == 0:
+        t[0] = 48
+        n = 1
+    while v > 0:
+        t[n] = cast[uint8](48 + v % 10)
+        v = v / 10
+        n = n + 1
+    while n > 0:
+        n = n - 1
+        d[o] = t[n]
+        o = o + 1
+    return o
+
+
+def p9s_ctl(ctl: Ptr[uint8], line: Ptr[uint8], n: uint32) -> int32:
+    fd: int32 = sys_open_mode(ctl, 1)
+    if fd < 0:
+        return p9s_fail("encryption: cannot open the call's ctl file ", ctl)
+    w: int64 = sys_write(fd, line, cast[uint64](n))
+    sys_close(fd)
+    if w < 0:
+        return p9s_fail("encryption: netd refused: ", line)
+    return 0
+
+
+# "seal hold IN OUT": no more than IN bytes of the call are handed to this
+# program, and no more than OUT taken from it, before the keys are there.
+def p9s_hold(ctl: Ptr[uint8], nin: uint32, nout: uint32) -> int32:
+    l: Array[40, uint8]
+    p9s_cpy(&l[0], "seal hold ", 10)
+    o: uint32 = p9s_num(&l[0], 10, nin)
+    l[o] = 32
+    o = p9s_num(&l[0], o + 1, nout)
+    l[o] = 0
+    return p9s_ctl(ctl, &l[0], o)
+
+
+# "seal keys OUT IN": the key for what this program writes, the key for
+# what arrives (64 bytes each, in hex).
+def p9s_keys(ctl: Ptr[uint8], kout: Ptr[uint8], kin: Ptr[uint8]) -> int32:
+    l: Array[272, uint8]
+    p9s_cpy(&l[0], "seal keys ", 10)
+    p9s_hex(&l[10], kout, 64)
+    l[138] = 32
+    p9s_hex(&l[139], kin, 64)
+    l[267] = 0
+    r: int32 = p9s_ctl(ctl, &l[0], 267)
+    i: uint32 = 0
+    while i < 272:
+        l[i] = 0
+        i = i + 1
+    return r
+
+
+# ---- base64, for known_hosts lines ----
+def p9s_b64c(v: uint32) -> uint8:
+    if v < 26:
+        return cast[uint8](65 + v)
+    if v < 52:
+        return cast[uint8](97 + v - 26)
+    if v < 62:
+        return cast[uint8](48 + v - 52)
+    if v == 62:
+        return 43
+    return 47
+
+
+def p9s_b64v(c: uint8) -> uint32:
+    if c >= 65 and c <= 90:
+        return cast[uint32](c - 65)
+    if c >= 97 and c <= 122:
+        return cast[uint32](c - 71)
+    if c >= 48 and c <= 57:
+        return cast[uint32](c + 4)
+    if c == 43:
+        return 62
+    if c == 47:
+        return 63
+    return 99
+
+
+# "ssh-ed25519 AAAA..." of the key pk into d (no line end); its length (80).
+def p9s_keyline(d: Ptr[uint8], pk: Ptr[uint8]) -> uint32:
+    b: Array[51, uint8]
+    p9s_be32(&b[0], 11)
+    p9s_cpy(&b[4], "ssh-ed25519", 11)
+    p9s_be32(&b[15], 32)
+    p9s_cpy(&b[19], pk, 32)
+    p9s_cpy(d, "ssh-ed25519 ", 12)
+    o: uint32 = 12
+    i: uint32 = 0
+    while i < 51:
+        v: uint32 = (cast[uint32](b[i]) << 16) | (cast[uint32](b[i + 1]) << 8) | cast[uint32](b[i + 2])
+        d[o] = p9s_b64c((v >> 18) & 63)
+        d[o + 1] = p9s_b64c((v >> 12) & 63)
+        d[o + 2] = p9s_b64c((v >> 6) & 63)
+        d[o + 3] = p9s_b64c(v & 63)
+        o = o + 4
+        i = i + 3
+    return o
+
+
+# The 32 key bytes of "ssh-ed25519 AAAA..." at s into pk.  0, or -1.
+def p9s_linekey(pk: Ptr[uint8], s: Ptr[uint8]) -> int32:
+    if p9s_eq(s, "ssh-ed25519 ", 12) == 0:
+        return -1
+    b: Array[51, uint8]
+    i: uint32 = 0
+    while i < 17:
+        v: uint32 = 0
+        j: uint32 = 0
+        while j < 4:
+            x: uint32 = p9s_b64v(s[12 + 4 * i + j])
+            if x > 63:
+                return -1
+            v = (v << 6) | x
+            j = j + 1
+        b[3 * i] = cast[uint8](v >> 16)
+        b[3 * i + 1] = cast[uint8](v >> 8)
+        b[3 * i + 2] = cast[uint8](v)
+        i = i + 1
+    if b[3] != 11 or p9s_eq(&b[4], "ssh-ed25519", 11) == 0 or b[18] != 32:
+        return -1
+    p9s_cpy(pk, &b[19], 32)
+    return 0
+
+
+def p9s_readfile(path: Ptr[uint8], b: Ptr[uint8], cap: uint32) -> int32:
+    fd: int32 = sys_open(path)
+    if fd < 0:
+        return -1
+    n: uint32 = 0
+    while n < cap - 1:
+        r: int64 = sys_read(fd, &b[n], cast[uint64](cap - 1 - n))
+        if r <= 0:
+            break
+        n = n + cast[uint32](r)
+    sys_close(fd)
+    b[n] = 0
+    return cast[int32](n)
+
+
+# The server's key pk for `name` in /etc/ssh/known_hosts: 1 known and the
+# same, -1 known and another, 0 not known and added to the file, 2 not
+# known and not added (the file is full: 2400 bytes; or cannot be written).
+P9S_KH: uint32 = 2400
+p9s_kh: Array[2600, uint8]
+
+
+def p9s_known(name: Ptr[uint8], pk: Ptr[uint8]) -> int32:
+    nl: uint32 = p9s_len(name)
+    l: int32 = p9s_readfile("/etc/ssh/known_hosts", &p9s_kh[0], P9S_KH)
+    i: int32 = 0
+    k: Array[32, uint8]
+    while i < l:
+        if l - i > cast[int32](nl + 80) and p9s_eq(&p9s_kh[i], name, nl) != 0 and p9s_kh[i + cast[int32](nl)] == 32:
+            if p9s_linekey(&k[0], &p9s_kh[i + cast[int32](nl) + 1]) == 0 and p9s_eq(&k[0], pk, 32) != 0:
+                return 1
+            return -1
+        while i < l and p9s_kh[i] != 10:
+            i = i + 1
+        i = i + 1
+    if l < 0:
+        l = 0
+    if cast[uint32](l) + nl + 82 > P9S_KH:
+        return 2                            # full: not remembered
+    sys_mkdir("/etc/ssh")
+    o: uint32 = cast[uint32](l)
+    p9s_cpy(&p9s_kh[o], name, nl)
+    o = o + nl
+    p9s_kh[o] = 32
+    o = o + 1
+    o = o + p9s_keyline(&p9s_kh[o], pk)
+    p9s_kh[o] = 10
+    fd: int32 = sys_open_write("/etc/ssh/known_hosts")
+    if fd < 0:
+        return 2
+    w: int64 = sys_write(fd, &p9s_kh[0], cast[uint64](o + 1))
+    sys_close(fd)
+    if w != cast[int64](o + 1):
+        return 2
+    return 0
+
+
+def p9s_rand():
+    if p9s_seeded == 0:
+        sys_mkdir("/etc/ssh")
+        rand_init("/etc/ssh/seed")
+        p9s_seeded = 1
+
+
+# ---- the caller ----
+# fd: the call (a raw stream of netd's, nothing read or written yet);
+# ctl: its ctl file ("/net/tcp/N/ctl"); service: '9' (a 9P server) or 'c'
+# (cpu); name: what the server's key is kept under (the dial string);
+# expect: 0, or a key line ("ssh-ed25519 AAAA..."): only that key is taken
+# and nothing is kept.  0: the call is sealed from here on, p9s_H and
+# p9s_peer are set, p9s_new says whether the key was new (and kept).  -1: p9s_err.
+def p9s_client(fd: int32, ctl: Ptr[uint8], service: uint32, name: Ptr[uint8], expect: Ptr[uint8]) -> int32:
+    p9s_new = 0
+    if p9s_hold(ctl, P9S_SHELLO, P9S_CHELLO) < 0:
+        return -1
+    p9s_rand()
+    sec: Array[32, uint8]
+    m: Array[48, uint8]
+    rand_bytes(&sec[0], 32)
+    p9s_cpy(&m[0], "hamnix-9ps v1\n", 14)
+    m[14] = cast[uint8](service)
+    x25519_base(&m[15], &sec[0])
+    if sys_write(fd, &m[0], cast[uint64](P9S_CHELLO)) != cast[int64](P9S_CHELLO):
+        return p9s_fail("encryption: the call ended", "")
+    until: uint64 = sys_get_jiffies() + P9S_WAIT
+    r: Array[144, uint8]
+    got: uint32 = 0
+    if p9s_get(fd, &r[0], 14, until, &got) < 0 or p9s_eq(&r[0], "hamnix-9ps v1\n", 14) == 0:
+        if got >= 4 and p9s_eq(&r[0], "ERR ", 4) != 0:
+            # the rest of its line, as far as it comes
+            g2: uint32 = 0
+            if got == 14:
+                p9s_get(fd, &r[14], 120, sys_get_jiffies() + 50, &g2)
+            r[got + g2] = 0
+            return p9s_fail("the server refused: ", &r[4])
+        return p9s_fail("the server does not speak hamnix-9ps (encryption); -P mounts it in the clear", "")
+    if p9s_get(fd, &r[14], 128, until, &got) < 0:
+        return p9s_fail("encryption: the server ended the exchange before its end", "")
+    ks: Ptr[uint8] = &r[14]
+    qs: Ptr[uint8] = &r[46]
+    sig: Ptr[uint8] = &r[78]
+    k: Array[32, uint8]
+    x25519(&k[0], &sec[0], qs)
+    d: int32 = p9s_derive(service, ks, &m[15], qs, &k[0])
+    i: uint32 = 0
+    while i < 32:
+        sec[i] = 0
+        k[i] = 0
+        i = i + 1
+    if d < 0:
+        return p9s_fail("encryption: the key exchange gave zero", "")
+    if ed25519_verify(sig, ks, &p9s_H[0], 32) == 0:
+        return p9s_fail("encryption: the server did not sign the exchange with the key it shows", "")
+    p9s_cpy(&p9s_peer[0], ks, 32)
+    if cast[uint64](expect) != 0:
+        ek: Array[32, uint8]
+        if p9s_linekey(&ek[0], expect) < 0:
+            return p9s_fail("-k: not an ssh-ed25519 key line", "")
+        if p9s_eq(&ek[0], ks, 32) == 0:
+            return p9s_fail("the 9P server's key is not the one given with -k: ", name)
+    else:
+        kn: int32 = p9s_known(name, ks)
+        if kn < 0:
+            return p9s_fail("the 9P server's key has changed (its line in /etc/ssh/known_hosts holds another): ", name)
+        if kn == 0:
+            p9s_new = 1
+        if kn == 2:
+            p9s_new = 2
+    return p9s_keys(ctl, &p9s_kcs[0], &p9s_ksc[0])
+
+
+# ---- the called side ----
+# The device's host key (ssh's): the seed and the public key, two lines of
+# hex in /etc/ssh/host_ed25519; made when there is none.
+def p9s_hostkey(seed: Ptr[uint8], pk: Ptr[uint8]) -> int32:
+    t: Array[144, uint8]
+    n: int32 = p9s_readfile("/etc/ssh/host_ed25519", &t[0], 144)
+    i: uint32 = 0
+    if n >= 64:
+        while i < 32:
+            a: uint32 = p9s_hexv(t[2 * i])
+            b: uint32 = p9s_hexv(t[2 * i + 1])
+            if a > 15 or b > 15:
+                return -1
+            seed[i] = cast[uint8](a * 16 + b)
+            i = i + 1
+        ok: uint32 = cast[uint32](n >= 129)
+        i = 0
+        while ok != 0 and i < 32:
+            a2: uint32 = p9s_hexv(t[65 + 2 * i])
+            b2: uint32 = p9s_hexv(t[66 + 2 * i])
+            if a2 > 15 or b2 > 15:
+                ok = 0
+            else:
+                pk[i] = cast[uint8](a2 * 16 + b2)
+            i = i + 1
+        if ok != 0:
+            return 0
+        ed25519_pubkey(pk, seed)
+    else:
+        p9s_rand()
+        rand_bytes(seed, 32)
+        ed25519_pubkey(pk, seed)
+    p9s_hex(&t[0], seed, 32)
+    t[64] = 10
+    p9s_hex(&t[65], pk, 32)
+    t[129] = 10
+    fd: int32 = sys_open_write("/etc/ssh/host_ed25519")
+    if fd < 0:
+        return -1
+    sys_write(fd, &t[0], 130)
+    sys_close(fd)
+    return 0
+
+
+# The ctl file of the call a listener's command was started for, into out:
+# netd puts NETDIR=/net/tcp/N into its environment.  /net is mounted here
+# if it is not.  0, or -1 (p9s_err).
+def p9s_listener_ctl(out: Ptr[uint8], cap: uint32) -> int32:
+    d: Ptr[uint8] = hmicro_getenv("NETDIR")
+    if cast[uint64](d) == 0:
+        return p9s_fail("encryption: no NETDIR in the environment (not started by netd's listener?)", "")
+    n: uint32 = p9s_len(d)
+    if n + 5 > cap:
+        return p9s_fail("encryption: NETDIR is too long", "")
+    p9s_cpy(out, d, n)
+    p9s_cpy(&out[n], "/ctl", 5)
+    if net_mount() < 0:
+        return p9s_fail("encryption: /net cannot be mounted (netd's /srv/net)", "")
+    return 0
+
+
+# The ctl file of conversation num (a call this program dialed) into out.
+def p9s_dial_ctl(out: Ptr[uint8], num: int32):
+    p9s_cpy(out, "/net/tcp/", 9)
+    o: uint32 = p9s_num(out, 9, cast[uint32](num))
+    p9s_cpy(&out[o], "/ctl", 5)
+
+
+# A plain 9P caller reached this listener: its Tversion is answered with an
+# Rerror that says why (Linux's client and old tools print it).
+def p9s_refuse_plain(fd: int32, first: Ptr[uint8]):
+    msg: Ptr[uint8] = "this server takes encrypted connections only (hamnix-9ps v1)"
+    n: uint32 = p9s_len(msg)
+    r: Array[100, uint8]
+    r[0] = cast[uint8](9 + n)
+    r[1] = 0
+    r[2] = 0
+    r[3] = 0
+    r[4] = 107
+    r[5] = first[5]
+    r[6] = first[6]
+    r[7] = cast[uint8](n)
+    r[8] = 0
+    p9s_cpy(&r[9], msg, n)
+    sys_write(fd, &r[0], cast[uint64](9 + n))
+
+
+# rfd, wfd: the call (descriptors 0 and 1 of a raw listener's command),
+# nothing read or written yet; ctl: its ctl file; service: the one this
+# program offers.  0: the call is sealed, p9s_H is set.  -1: something of
+# this device's is wrong (p9s_err: for the console).  -2: the caller did
+# not do its half (p9s_err; it was told, in the clear; nothing for the
+# console: anybody can call).
+def p9s_server(rfd: int32, wfd: int32, ctl: Ptr[uint8], service: uint32) -> int32:
+    if p9s_hold(ctl, P9S_CHELLO, P9S_SHELLO) < 0:
+        return -1
+    until: uint64 = sys_get_jiffies() + P9S_WAIT
+    m: Array[48, uint8]
+    got: uint32 = 0
+    if p9s_get(rfd, &m[0], 14, until, &got) < 0 or p9s_eq(&m[0], "hamnix-9ps v1\n", 14) == 0:
+        if got >= 7 and m[4] == 100:
+            p9s_refuse_plain(wfd, &m[0])
+        else:
+            w0: Ptr[uint8] = "ERR this server takes encrypted connections only (hamnix-9ps v1)\n"
+            sys_write(wfd, w0, cast[uint64](p9s_len(w0)))
+        p9s_fail("a caller that does not speak hamnix-9ps (encryption) was refused", "")
+        return -2
+    if p9s_get(rfd, &m[14], 33, until, &got) < 0:
+        p9s_fail("encryption: the caller ended the exchange before its end", "")
+        return -2
+    if cast[uint32](m[14]) != service:
+        w1: Ptr[uint8] = "ERR this port does not offer that service\n"
+        sys_write(wfd, w1, cast[uint64](p9s_len(w1)))
+        p9s_fail("encryption: the caller asked for another service", "")
+        return -2
+    seed: Array[32, uint8]
+    r: Array[144, uint8]
+    p9s_cpy(&r[0], "hamnix-9ps v1\n", 14)
+    if p9s_hostkey(&seed[0], &r[14]) < 0:
+        w2: Ptr[uint8] = "ERR the server has no host key and cannot make one\n"
+        sys_write(wfd, w2, cast[uint64](p9s_len(w2)))
+        return p9s_fail("encryption: no host key (/etc/ssh/host_ed25519 cannot be read or made)", "")
+    p9s_rand()
+    sec: Array[32, uint8]
+    k: Array[32, uint8]
+    rand_bytes(&sec[0], 32)
+    x25519_base(&r[46], &sec[0])
+    x25519(&k[0], &sec[0], &m[15])
+    d: int32 = p9s_derive(service, &r[14], &m[15], &r[46], &k[0])
+    i: uint32 = 0
+    while i < 32:
+        sec[i] = 0
+        k[i] = 0
+        i = i + 1
+    if d < 0:
+        w3: Ptr[uint8] = "ERR the key exchange gave zero\n"
+        sys_write(wfd, w3, cast[uint64](p9s_len(w3)))
+        p9s_fail("encryption: the key exchange gave zero", "")
+        return -2
+    ed25519_sign(&r[78], &seed[0], &r[14], &p9s_H[0], 32)
+    i = 0
+    while i < 32:
+        seed[i] = 0
+        i = i + 1
+    if sys_write(wfd, &r[0], cast[uint64](P9S_SHELLO)) != cast[int64](P9S_SHELLO):
+        return p9s_fail("encryption: the call ended", "")
+    return p9s_keys(ctl, &p9s_ksc[0], &p9s_kcs[0])

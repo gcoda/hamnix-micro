@@ -48,6 +48,30 @@ extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
 
 a9_seeded: uint32 = 0
 
+# On an encrypted connection (lib/p9s.ad, "hamnix-9ps v1") the scheme is
+# v2: the words say v2 and the signed message ends with one more line, the
+# exchange hash H of that connection in hex, so that a signature made on
+# one connection is good on no other (somebody in the middle of a first
+# call cannot pass the caller's signature on to the real server).  A server
+# on an encrypted connection offers and takes v2 only, a client there signs
+# v2 only; without encryption both speak v1 as before.
+a9_bound: uint32 = 0
+a9_bindhex: Array[65, uint8]
+
+
+# hexH: the 64 hex digits of this connection's exchange hash (p9s_hexH).
+def a9_bind(hexH: Ptr[uint8]):
+    i: uint32 = 0
+    while i < 64:
+        a9_bindhex[i] = hexH[i]
+        i = i + 1
+    a9_bindhex[64] = 0
+    a9_bound = 1
+
+
+def a9_is_bound() -> uint32:
+    return a9_bound
+
 
 def a9_len(s: Ptr[uint8]) -> uint32:
     n: uint32 = 0
@@ -82,6 +106,8 @@ def a9_nonce(hex65: Ptr[uint8]):
 
 # The challenge text for a nonce into out (at least 96 bytes); its length.
 def a9_challenge(out: Ptr[uint8], hex65: Ptr[uint8]) -> uint32:
+    if a9_bound != 0:
+        return a9_challenge_of(out, "hamnix-9p ed25519 v2 ", hex65)
     return a9_challenge_of(out, "hamnix-9p ed25519 v1 ", hex65)
 
 
@@ -110,13 +136,17 @@ def a9_put(d: Ptr[uint8], o: uint32, s: Ptr[uint8], n: uint32) -> uint32:
 # The signed message for a nonce, uname and aname into out (cap bytes).
 # Its length, or 0 when it does not fit.
 def a9_message(out: Ptr[uint8], cap: uint32, hex65: Ptr[uint8], uname: Ptr[uint8], aname: Ptr[uint8]) -> uint32:
+    if a9_bound != 0:
+        return a9_message_of(out, cap, "hamnix-9p auth v2\n", hex65, uname, aname)
     return a9_message_of(out, cap, "hamnix-9p auth v1\n", hex65, uname, aname)
 
 
-# ... with the first line `pre` ("hamnix-cpu auth v1\n").
+# ... with the first line `pre` ("hamnix-cpu auth v1\n").  On an encrypted
+# connection (a9_bind) the caller's `pre` says v2 and the message ends with
+# the exchange hash's line.
 def a9_message_of(out: Ptr[uint8], cap: uint32, pre: Ptr[uint8], hex65: Ptr[uint8], uname: Ptr[uint8], aname: Ptr[uint8]) -> uint32:
     pl: uint32 = a9_len(pre)
-    if pl + 65 + a9_len(uname) + 1 + a9_len(aname) + 1 > cap:
+    if pl + 65 + a9_len(uname) + 1 + a9_len(aname) + 1 + 65 > cap:
         return 0
     o: uint32 = a9_put(out, 0, pre, pl)
     o = a9_put(out, o, hex65, 64)
@@ -125,7 +155,12 @@ def a9_message_of(out: Ptr[uint8], cap: uint32, pre: Ptr[uint8], hex65: Ptr[uint
     out[o] = 10
     o = a9_put(out, o + 1, aname, a9_len(aname))
     out[o] = 10
-    return o + 1
+    o = o + 1
+    if a9_bound != 0:
+        o = a9_put(out, o, &a9_bindhex[0], 64)
+        out[o] = 10
+        o = o + 1
+    return o
 
 
 def a9_b64v(c: uint8) -> uint32:
@@ -385,6 +420,8 @@ def a9_client(afd: int32, keyfile: Ptr[uint8], aname: Ptr[uint8]) -> int32:
         if ch[n - 1] == 10:
             break
     pre: Ptr[uint8] = "hamnix-9p ed25519 v1 "
+    if a9_bound != 0:
+        pre = "hamnix-9p ed25519 v2 "       # (a v1 challenge on an encrypted connection is not answered)
     k: uint32 = 0
     while pre[k] != 0:
         if cast[uint32](n) <= k or ch[k] != pre[k]:
@@ -398,8 +435,8 @@ def a9_client(afd: int32, keyfile: Ptr[uint8], aname: Ptr[uint8]) -> int32:
         hx[i] = ch[21 + i]
         i = i + 1
     hx[64] = 0
-    m: Array[200, uint8]
-    ml: uint32 = a9_message(&m[0], 200, &hx[0], "hmicro", aname)
+    m: Array[280, uint8]
+    ml: uint32 = a9_message(&m[0], 280, &hx[0], "hmicro", aname)
     if ml == 0:
         return -2
     sig: Array[184, uint8]

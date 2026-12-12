@@ -6,6 +6,13 @@
 #
 #     cpu -R        a listener's command, started by netd for each call:
 #                   `listen tcp 17013 raw /bin/cpu -R` (netd's default)
+#     cpu -R -P     ... that takes the call in the clear (an old PC tool)
+#
+# The call is encrypted ("hamnix-9ps v1", docs/9p.md, "Encryption between
+# machines": the exchange is the first thing on the call, lib/p9s.ad, with
+# the device's ssh host key; netd seals the records) unless -P is given.
+# What follows is then inside the encryption, and the words of step 1 say
+# v2: the signed message ends with the exchange hash's line.
 #
 # On the PC: `tools/hm9p.py --tcp 192.168.7.2:17013 --key KEY cpu [DIR]`.
 # The call is one TCP connection (a raw stream: the bytes as they are):
@@ -35,7 +42,9 @@
 #
 # The session waits at most 30 s for the PC's answer in step 1.
 
-from lib.auth9p import a9_nonce, a9_challenge_of, a9_message_of, a9_verify, a9_mount
+from lib.auth9p import a9_nonce, a9_challenge_of, a9_message_of, a9_verify, a9_mount, a9_bind
+from lib.p9s import p9s_server, p9s_listener_ctl, p9s_err
+from lib.crypto.p9skdf import p9s_hexH
 
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -56,6 +65,7 @@ extern def sys_fdbind(pid: int32, fdnum: int32, kind: int32, arg: int32) -> int3
 extern def sys_dup2(oldfd: int32, newfd: int32) -> int32
 
 shpid: int32 = 0
+sealed: uint32 = 0                  # the call is encrypted: the words are v2
 cmd: Array[204, uint8]
 argv2: Array[4, uint64]
 envp2: Array[2, uint64]
@@ -191,7 +201,12 @@ def auth() -> int32:
     hx: Array[65, uint8]
     a9_nonce(&hx[0])
     ch: Array[96, uint8]
-    cl: uint32 = a9_challenge_of(&ch[0], "hamnix-cpu ed25519 v1 ", &hx[0])
+    cw: Ptr[uint8] = "hamnix-cpu ed25519 v1 "
+    mw: Ptr[uint8] = "hamnix-cpu auth v1\n"
+    if sealed != 0:
+        cw = "hamnix-cpu ed25519 v2 "
+        mw = "hamnix-cpu auth v2\n"
+    cl: uint32 = a9_challenge_of(&ch[0], cw, &hx[0])
     sys_write(1, &ch[0], cast[uint64](cl))
     until: uint64 = sys_get_jiffies() + 3000
     lb: Array[2, uint8]
@@ -213,8 +228,8 @@ def auth() -> int32:
     if get(&cmd[0], cn, until) < 0:
         return -1
     cmd[cn] = 0
-    m: Array[300, uint8]
-    ml: uint32 = a9_message_of(&m[0], 300, "hamnix-cpu auth v1\n", &hx[0], "cpu", &cmd[0])
+    m: Array[380, uint8]
+    ml: uint32 = a9_message_of(&m[0], 380, mw, &hx[0], "cpu", &cmd[0])
     why: Ptr[uint8] = "auth: refused"
     if ml == 0 or a9_verify(&sig[0], sl, &m[0], ml, &why) != 0:
         refuse(why)
@@ -223,7 +238,21 @@ def auth() -> int32:
     return cast[int32](cn)
 
 
-def serve() -> int32:
+def serve(plain: uint32) -> int32:
+    if plain == 0:
+        ctl: Array[40, uint8]
+        pr: int32 = p9s_listener_ctl(&ctl[0], 40)
+        if pr == 0:
+            pr = p9s_server(0, 1, &ctl[0], 99)          # 'c'
+        if pr < 0:
+            if pr == -1:                                # (-2: the caller's doing; it was told)
+                w0: Ptr[uint8] = &p9s_err[0]
+                sys_write(2, "cpu: ", 5)
+                sys_write(2, w0, cast[uint64](slen(w0)))
+                sys_write(2, "\n", 1)
+            return 1
+        a9_bind(&p9s_hexH[0])
+        sealed = 1
     r: int32 = auth()
     if r < 0:
         return 1
@@ -311,10 +340,17 @@ def serve() -> int32:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
-    if argc == 2:
+    if argc == 2 or argc == 3:
         a: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+        pl: uint32 = 0
+        if argc == 3:
+            a2: Ptr[uint8] = cast[Ptr[uint8]](argv[2])
+            if a2[0] == 45 and a2[1] == 80 and a2[2] == 0:
+                pl = 1
+            else:
+                a = "?"
         if a[0] == 45 and a[1] == 82 and a[2] == 0:
-            sys_exit(cast[uint64](serve()))
-    w: Ptr[uint8] = "usage: cpu -R   (netd's listener: listen tcp 17013 raw /bin/cpu -R)\n"
+            sys_exit(cast[uint64](serve(pl)))
+    w: Ptr[uint8] = "usage: cpu -R [-P]   (netd's listener: listen tcp 17013 raw /bin/cpu -R; -P: the call in the clear)\n"
     sys_write(2, w, cast[uint64](slen(w)))
     return 2

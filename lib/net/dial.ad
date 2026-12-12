@@ -292,6 +292,16 @@ def net_dial_raw(addr: Ptr[uint8]) -> int32:
     return c.fd
 
 
+# ... and the conversation's number N into num[0]: its files are
+# /net/tcp/N/ctl, status, ... (lib/p9s.ad writes `seal` to the ctl file).
+def net_dial_raw_num(addr: Ptr[uint8], num: Ptr[int32]) -> int32:
+    c: NetConn
+    if _call(&c, "connect", addr, 1) < 0:
+        return -1
+    num[0] = c.num
+    return c.fd
+
+
 # addr "tcp!PORT" or "tcp!*!PORT" (a service name too: "tcp!*!ssh"): the
 # next call to PORT.
 def net_announce(c: Ptr[NetConn], addr: Ptr[uint8]) -> int32:

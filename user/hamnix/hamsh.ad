@@ -5227,13 +5227,26 @@ def builtin_mount(argc: int32) -> int32:
         return 0
     i: int32 = 1
     flag: int32 = MREPL_FLAG
-    if i < argc:
-        f: int32 = _flag_word(cast[Ptr[uint8]](argv_ptr[cast[uint64](i)]))
+    # Hamnix Micro: -P (a network address: the call in the clear) and
+    # -k KEYLINE (the server's key) are for /bin/srv (_mount_net)
+    net_plain: int32 = 0
+    net_key: Ptr[uint8] = cast[Ptr[uint8]](0)
+    while i < argc:
+        fa: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[cast[uint64](i)])
+        f: int32 = _flag_word(fa)
         if f >= 0:
             flag = f
             i = i + 1
+        elif fa[0] == 45 and fa[1] == 80 and fa[2] == 0:
+            net_plain = 1
+            i = i + 1
+        elif fa[0] == 45 and fa[1] == 107 and fa[2] == 0 and i + 1 < argc:
+            net_key = cast[Ptr[uint8]](argv_ptr[cast[uint64](i + 1)])
+            i = i + 2
+        else:
+            break
     if i + 1 >= argc:
-        errstr_set("mount: usage: mount [-b|-a] src path [spec] [as label]")
+        errstr_set("mount: usage: mount [-b|-a] [-P] [-k KEYLINE] src path [spec] [as label]")
         return 1
     src: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[cast[uint64](i)])
     path: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[cast[uint64](i + 1)])
@@ -5250,7 +5263,7 @@ def builtin_mount(argc: int32) -> int32:
             label = cast[Ptr[uint8]](argv_ptr[cast[uint64](j + 1)])
     if src[0] != 47 and _str_is_numeric(src) == 0:
         # Hamnix Micro: a network address (HOST, HOST:PORT, tcp!HOST!PORT)
-        if _mount_net(src, path, flag, spec) != 0:
+        if _mount_net(src, path, flag, spec, net_plain, net_key) != 0:
             return 1
         if cast[uint64](label) != 0:
             sys_nslabel(0, cast[Ptr[char]](label), cast[Ptr[char]](path), cast[Ptr[char]](0))
@@ -5266,8 +5279,8 @@ def builtin_mount(argc: int32) -> int32:
 # namespace (rfork without RFNAMEG: every other program gets a copy), so
 # the mount stays here as the other mounts do.  srv prints its own errors.
 # Returns 0 or 1.
-def _mount_net(src: Ptr[uint8], path: Ptr[uint8], flag: int32, spec: Ptr[uint8]) -> int32:
-    av: Array[8, uint64]
+def _mount_net(src: Ptr[uint8], path: Ptr[uint8], flag: int32, spec: Ptr[uint8], plain: int32, keyline: Ptr[uint8]) -> int32:
+    av: Array[12, uint64]
     fw: Array[5, uint8]
     k: uint64 = 0
     fw[k] = 45
@@ -5289,6 +5302,14 @@ def _mount_net(src: Ptr[uint8], path: Ptr[uint8], flag: int32, spec: Ptr[uint8])
     n = n + 1
     if k > 1:
         av[n] = cast[uint64](&fw[0])
+        n = n + 1
+    if plain != 0:
+        av[n] = cast[uint64]("-P")
+        n = n + 1
+    if cast[uint64](keyline) != 0:
+        av[n] = cast[uint64]("-k")
+        n = n + 1
+        av[n] = cast[uint64](keyline)
         n = n + 1
     av[n] = cast[uint64](src)
     n = n + 1

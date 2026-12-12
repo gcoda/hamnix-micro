@@ -28,6 +28,23 @@ extern def hmicro_heap_hi() -> uint64
 hmicro_envp: uint64 = 0
 
 
+# The value of NAME in that environment, or 0.
+def hmicro_getenv(name: Ptr[uint8]) -> Ptr[uint8]:
+    if hmicro_envp == 0:
+        return cast[Ptr[uint8]](0)
+    v: Ptr[uint64] = cast[Ptr[uint64]](hmicro_envp)
+    i: uint64 = 0
+    while v[i] != 0:
+        e: Ptr[uint8] = cast[Ptr[uint8]](v[i])
+        k: uint64 = 0
+        while name[k] != 0 and e[k] == name[k]:
+            k = k + 1
+        if name[k] == 0 and e[k] == 61:
+            return &e[k + 1]
+        i = i + 1
+    return cast[Ptr[uint8]](0)
+
+
 # The kernel enters a new program here with (argc, argv, envp).
 def hmicro_crt_start(argc: uint64, argv: uint64, envp: uint64):
     hmicro_envp = envp

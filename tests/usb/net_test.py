@@ -256,7 +256,9 @@ class Eth:
         self.seq += 1
         ndp = struct.pack("<IHH", 0x304D434E, 16, 0) + struct.pack("<HHHH", 28, len(frame), 0, 0)
         ntb = struct.pack("<IHHHH", 0x484D434E, 12, self.seq & 0xFFFF, 28 + len(frame), 12) + ndp + frame
-        cmd('sysbus.usbd HostSend %d "%s"' % (self.eout, ntb.hex()))
+        # (a transfer of whole packets ends with an empty packet, as a host's
+        # does: tests/9p/net9p_usb.py, 2026-12-12)
+        cmd('sysbus.usbd %s %d "%s"' % ("HostSendZlp" if len(ntb) % 64 == 0 else "HostSend", self.eout, ntb.hex()))
 
     def poll(self):
         r = cmd("sysbus.usbd HostRecv %d" % self.ein).split()[-1].strip('"')

@@ -140,7 +140,13 @@ class Bridge:
         self.seq += 1
         ndp = struct.pack("<IHH", 0x304D434E, 16, 0) + struct.pack("<HHHH", 28, len(frame), 0, 0)
         ntb = struct.pack("<IHHHH", 0x484D434E, 12, self.seq & 0xFFFF, 28 + len(frame), 12) + ndp + frame
-        self.m.cmd('sysbus.usbd HostSend %d "%s"' % (self.eout, ntb.hex()))
+        # A transfer of whole packets (a multiple of 64 bytes: full speed) ends
+        # with an empty packet, as a host's does (Linux's cdc_ncm pads the
+        # block by a byte instead); without it the device waits for the
+        # transfer's end.  (Found 2026-12-12: a TCP segment of 46 bytes makes
+        # a block of 128, and the device answered it 16 s later, when the
+        # next odd-sized frame came.)
+        self.m.cmd('sysbus.usbd %s %d "%s"' % ("HostSendZlp" if len(ntb) % 64 == 0 else "HostSend", self.eout, ntb.hex()))
         self.frames_in += 1
 
     def from_device(self):
@@ -244,7 +250,7 @@ def main(build, out, mod=None):
                                   "-g", "192.168.7.1", "--no-dhcp", "--no-ndp", "--no-ra", "--no-dhcpv6",
                                   "-t", "127.0.0.1/%d:17013" % cpu_port, "-t", "127.0.0.1/%d:7007" % echo_port,
                                   "-t", "127.0.0.1/%d:22" % ssh_port,
-                                  "-u", "none"],
+                                  "-u", "none"] + (["-p", os.path.join(pdir, "passt.pcap")] if os.environ.get("NET9P_PCAP") else []),
                                  stdout=open(os.path.join(out, "passt.log"), "wb"), stderr=subprocess.STDOUT)
         sk = None
         for _ in range(100):

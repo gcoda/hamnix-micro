@@ -50,6 +50,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import hm9p    # noqa: E402
+import hm9psec  # noqa: E402
 
 fails = 0
 nok = 0
@@ -163,7 +164,7 @@ def keys(out):
     kd = os.path.join(out, "keys")
     shutil.rmtree(kd, ignore_errors=True)
     os.makedirs(kd)
-    for nm in ("pc", "other", "dev", "dev2"):
+    for nm in ("pc", "other", "dev", "dev2", "srv9p", "srv9p2"):      # srv9p, srv9p2: keys of the PC's 9P servers
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "net9p-" + nm, "-f", os.path.join(kd, nm)],
                        check=True)
     return kd
@@ -196,18 +197,37 @@ def seed_and_key(path):
     return sk[:32].hex(), pk.hex()
 
 
-def hm9pd(port, share, out, name, devices=None):
+def hm9pd(port, share, out, name, devices=None, key="srv9p"):
+    """A 9P server of the PC for the device to mount: encrypted, its key
+    OUT/keys/KEY; key None: in the clear (--plaintext)."""
     argv = [sys.executable, "-I", os.path.join(ROOT, "tools/hm9pd.py"), "--listen", "127.0.0.1:%d" % port, share]
+    argv[5:5] = ["--key", os.path.join(out, "keys", key)] if key else ["--plaintext"]
     if devices:
         argv[3:3] = ["--devices", devices]
-    return subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=open(os.path.join(out, name + ".err"), "wb"))
+    p = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=open(os.path.join(out, name + ".err"), "wb"))
+    # ... listening before anybody is told to call it
+    for _ in range(200):
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            break
+        except OSError:
+            if p.poll() is not None:
+                break
+            time.sleep(0.05)
+    return p
 
 
 DIAG = [None]                   # the console, for a look at the device when the PC's tool hangs
 
 
-def hmcpu(where, kd, key, share, cmd=None, devices=None, inp=None, timeout=240):
-    argv = [sys.executable, "-I", os.path.join(ROOT, "tools/hmcpu.py"), "--tcp", where, "--key", os.path.join(kd, key), share]
+def known_file(kd):
+    # the PC tools' file of servers' keys: the test's own, never ~/.config
+    return os.path.join(os.path.dirname(kd), "known_hosts")
+
+
+def hmcpu(where, kd, key, share, cmd=None, devices=None, inp=None, timeout=240, more=()):
+    argv = [sys.executable, "-I", os.path.join(ROOT, "tools/hmcpu.py"), "--tcp", where, "--key", os.path.join(kd, key),
+            "--known-hosts", known_file(kd)] + list(more) + [share]
     if cmd is not None:
         argv += ["-c", cmd]
     if devices:
@@ -337,6 +357,186 @@ def ssh_9p(con, kd, port, out, slow):
     check(t is not None and not re.search(r" (exportfs|ssh)$", t, re.M), "9P through ssh: afterwards no exportfs and no ssh is left running on the device")
 
 
+class Evil:
+    """A 9P server of the PC that does the exchange honestly and then sends
+    the device something a receiver must refuse: each call takes the next
+    mode of `modes`.  What netd must do with it: end the conversation."""
+
+    def __init__(self, port, key, modes):
+        self.ls = socket.socket()
+        self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.ls.bind(("127.0.0.1", port))
+        self.ls.listen(4)
+        self.key, self.modes, self.log = key, list(modes), []
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while self.modes:
+            try:
+                sk, _ = self.ls.accept()
+            except OSError:
+                return
+            mode = self.modes.pop(0)
+            try:
+                self.one(sk, mode)
+            except (OSError, hm9p.P9Error) as e:
+                self.log.append("%s: %s" % (mode, e))
+            sk.close()
+        self.ls.close()
+
+    def one(self, sk, mode):
+        tr = hm9p.Transport(sk.fileno(), sk.fileno())
+        tr.sock = sk
+        s, _ = hm9psec.wrap_server(tr, self.key, b"9", timeout=120)
+        size, t, tag = struct.unpack("<IBH", s.read_exact(7, 60))
+        body = s.read_exact(size - 7, 60)
+        msize, = struct.unpack_from("<I", body, 0)
+        rv = struct.pack("<IBH", 19, 101, tag) + struct.pack("<I", min(msize, 8192)) + hm9p._s(b"9P2000")     # Rversion
+        rec = hm9psec.seal(s.ktx, 0, rv)
+        b = bytearray(rec)
+        if mode == "length":
+            b[2] ^= 0x01                # 256 bytes more: the receiver waits for them
+            b += bytes(300)             # ... and gets them
+        elif mode == "data":
+            b[4 + 9] ^= 0x40
+        elif mode == "tag":
+            b[-1] ^= 0x80
+        elif mode == "twice":
+            b = bytearray(rec + rec)
+        elif mode == "swapped":
+            b = bytearray(hm9psec.seal(s.ktx, 1, rv) + rec)
+        elif mode == "otherkey":
+            b = bytearray(hm9psec.seal(s.krx, 0, rv))
+        elif mode == "zerolen":
+            b = bytearray(hm9psec._chacha(s.ktx[32:], 0, 0, b"\0\0\0\0") + bytes(20))
+        sk.sendall(bytes(b))
+        self.log.append("%s: sent" % mode)
+        sk.settimeout(20)
+        try:
+            while sk.recv(4096):        # until the device ends the call
+                pass
+        except OSError:
+            pass
+
+
+def statuses(con, slow):
+    """The status lines of netd's TCP conversations."""
+    t = con.sh("ls /net/tcp", 60 * slow) or ""
+    ns = re.findall(r"^(\d+)$", t, re.M)
+    if not ns:
+        return ""
+    return con.sh("cat " + " ".join("/net/tcp/%s/status" % n for n in ns), 60 * slow) or ""
+
+
+def sealed_checks(con, kd, out, share, echo_where, cpu_where, slow):
+    """The encryption between machines (docs/9p.md): the server's key
+    changed and given; no way down, both ways; what netd must refuse; the
+    authentication's v2."""
+    def refused():
+        t = con.sh("cat /net/ipifc", 30 * slow) or ""
+        m = re.search(r"records refused (\d+)", t)
+        return int(m.group(1)) if m else -1
+    kl1 = hm9psec.keyline(hm9psec.parse_keyline(pub(kd, "srv9p")))
+    kl2 = hm9psec.keyline(hm9psec.parse_keyline(pub(kd, "srv9p2")))
+    p_chg, p_plain, p_evil = _free_ports(3)
+    # ---- the server's key ----
+    sv = hm9pd(p_chg, share, out, "hm9pd-chg")
+    t = con.sh("mount '192.168.7.1:%d' /n/c ; cat /n/c/readme ; unmount /n/c" % p_chg, 120 * slow)
+    ok1 = t is not None and "from the pc" in t and "is new here" in t
+    sv.kill()
+    sv.wait()
+    sv = hm9pd(p_chg, share, out, "hm9pd-chg2", key="srv9p2")
+    try:
+        t = con.sh("mount '192.168.7.1:%d' /n/c ; echo mount-$status ; cat /n/c/readme" % p_chg, 120 * slow)
+        check(ok1 and t is not None and "the 9P server's key has changed" in t and "mount-1" in t and "from the pc" not in t,
+              "encryption: a server whose key is not the one kept for its address: the mount is refused, `the 9P server's key has changed`")
+        t = con.sh("mount -k '%s' '192.168.7.1:%d' /n/c ; echo mount-$status ; cat /n/c/readme ; unmount /n/c ; grep -c '%d ' /etc/ssh/known_hosts" % (kl2, p_chg, p_chg), 120 * slow)
+        check(t is not None and "mount-0" in t and "from the pc" in t and re.search(r"^1$", t, re.M),
+              "encryption: mount -k KEYLINE with that server's key: mounted, and the kept line is as it was")
+        t = con.sh("mount -k '%s' '192.168.7.1:%d' /n/c ; echo mount-$status" % (kl1, p_chg), 120 * slow)
+        check(t is not None and "mount-1" in t and "is not the one given with -k" in t, "encryption: mount -k with another key: refused")
+    finally:
+        sv.kill()
+        sv.wait()
+    # ---- no way down ----
+    sv = hm9pd(p_plain, share, out, "hm9pd-plain", key=None)
+    try:
+        t = con.sh("mount '192.168.7.1:%d' /n/c ; echo mount-$status ; cat /n/c/readme" % p_plain, 180 * slow)
+        check(t is not None and "does not speak hamnix-9ps (encryption); -P mounts it in the clear" in t and "mount-1" in t and "from the pc" not in t,
+              "no way down: the device's mount of a plaintext server fails and says so")
+        t = con.sh("mount -P '192.168.7.1:%d' /n/c ; echo mount-$status ; cat /n/c/readme /n/c/plainname-55aa" % p_plain, 120 * slow)
+        st = statuses(con, slow)
+        con.sh("unmount /n/c", 60 * slow)
+        check(t is not None and "mount-0" in t and "from the pc" in t and re.search(r"Established .* stream raw$", st, re.M) and "sealed" not in st,
+              "no way down: mount -P mounts it in the clear (the status says `stream raw`)")
+    finally:
+        sv.kill()
+        sv.wait()
+    hm = [sys.executable, "-I", os.path.join(ROOT, "tools/hm9p.py"), "--net", echo_where, "--known-hosts", known_file(kd)]
+
+    def run(argv, tmo=180):
+        try:
+            p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=tmo * slow)
+        except subprocess.TimeoutExpired as e:
+            return None, "", "timeout: %r" % (e.stderr or b"")[-200:]
+        return p.returncode, p.stdout, p.stderr
+    rc, o, e = run(hm + ["--plaintext", "cat", "/proc/version"])
+    check(rc == 1 and "this server takes encrypted connections only (hamnix-9ps v1)" in e and not o,
+          "no way down: a plaintext caller of the device's exportfs -r gets an Rerror to its Tversion that says why (%r)" % e.strip()[-100:])
+    rc, o, e = run(hm + ["cat", "/proc/version"])
+    check(rc == 0 and o.startswith("Hamnix Micro"), "tools/hm9p.py --net: the device's tree from the PC, encrypted (%r)" % e.strip()[-100:])
+    rc, o, e, dt = hmcpu(cpu_where, kd, "pc", share, "echo should-not-run", more=["--plaintext"], timeout=120)
+    check(rc != 0 and "should-not-run" not in o and "encrypted connections only (hamnix-9ps v1)" in e,
+          "no way down: a plaintext cpu caller is told `this server takes encrypted connections only` (%.0f s: the device waits for the exchange first) (%r)" % (dt, e.strip()[-100:]))
+    t = con.sh("echo 'listen tcp 7007 raw /bin/exportfs -r -P /' > /net/ipifc", 30 * slow)
+    rc, o, e = run(hm + ["cat", "/proc/version"], 120)
+    check(rc == 1 and "does not speak hamnix-9ps (encryption); --plaintext talks to it in the clear" in e and not o,
+          "no way down: an encrypting PC caller of a device listener started with -P fails and says so (%r)" % e.strip()[-100:])
+    rc, o, e = run(hm + ["--plaintext", "cat", "/proc/version"])
+    check(rc == 0 and o.startswith("Hamnix Micro"), "... and --plaintext reads it in the clear")
+    # ---- records netd must refuse ----
+    modes = ["length", "data", "tag", "twice", "swapped", "otherkey", "zerolen"]
+    ev = Evil(p_evil, hm9psec.load_private(os.path.join(kd, "srv9p")), modes)
+    n0 = refused()
+    bad = []
+    for i, m in enumerate(modes):
+        t = con.sh("mount '192.168.7.1:%d' /n/c ; echo mount-$status" % p_evil, 180 * slow)
+        n = refused()
+        if not (t is not None and "mount-1" in t and n == n0 + i + 1):
+            bad.append("%s (%s, refused %d -> %d)" % (m, "mount failed" if t and "mount-1" in t else "MOUNTED or no answer", n0 + i, n))
+    info("the manipulating server: " + "; ".join(ev.log))
+    check(not bad and n0 >= 0, "encryption: a record with a changed bit in its length, its data, its tag; a record sent twice; two swapped; one under the other "
+          "direction's key; a length of zero: netd ends each conversation (records refused %d -> %d) and the mount fails (%s)" % (n0, n0 + len(modes), "; ".join(bad)))
+    t = con.sh("ls /n/c ; cat /proc/9p", 30 * slow)
+    check(t is not None and "readme" not in t, "... and nothing is mounted afterwards")
+    # ---- the authentication, tied to the connection ----
+    t = con.sh("echo 'listen tcp 7007 raw /bin/exportfs -a -r /' > /net/ipifc", 30 * slow)
+
+    def attach(**kw):
+        tr = None
+        try:
+            tr = hm9p.Transport.tcp(echo_where)
+            tr = hm9psec.wrap_client(tr, b"9", echo_where, known=known_file(kd), timeout=120 * slow)
+            c = hm9p.Client(tr, key=os.path.join(kd, "pc"), first=60 * slow, **kw)
+            return c.read("/proc/version").decode()[:12]
+        except (OSError, hm9p.P9Error) as ex:
+            return "refused: %s" % ex
+        finally:
+            if tr is not None:
+                tr.close()
+    a = attach()
+    check(a == "Hamnix Micro", "authentication on an encrypted connection (v2: the signature names the connection): the PC's key attaches to exportfs -a -r (%s)" % a)
+    a = attach(auth_v=b"v1")
+    check(a.startswith("refused: "), "the caller's v1 signature on an encrypted connection is refused (%s)" % a)
+    a = attach(auth_h=b"\x33" * 32)
+    check(a.startswith("refused: "), "a v2 signature that names another connection (one passed on from another call) is refused (%s)" % a)
+    rc, o, e = run(hm + ["--key", os.path.join(kd, "other"), "cat", "/proc/version"])
+    check(rc == 1 and not o, "a key the device does not list is refused there too (%r)" % e.strip()[-100:])
+    time.sleep(2 * slow)
+    t = con.sh("ps", 30 * slow)
+    check(t is not None and not re.search(r" (exportfs|srv)$", t, re.M), "afterwards no exportfs and no srv is left running")
+
+
 def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
     DIAG[0] = con
     kd = keys(out)
@@ -347,6 +547,10 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
     open(os.path.join(share, "sub", "inner"), "w").write("inside the sub-tree\n")
     big = bytes((i * 131 + 7) & 255 for i in range(20000))
     open(os.path.join(share, "big"), "wb").write(big)
+    # two files for the look at the wire (qemu_main): one only ever read
+    # over an encrypted mount, one read over a mount in the clear
+    open(os.path.join(share, "secretname-9c1e"), "w").write("only-ever-read-encrypted-7f3a\n")
+    open(os.path.join(share, "plainname-55aa"), "w").write("read-in-the-clear-41d7\n")
     open(os.path.join(out, "devices"), "w").write(pub(kd, "dev") + " the-device\n")
     p_open, p_auth = _free_ports(2)
     servers = [hm9pd(p_open, share, out, "hm9pd-open"), hm9pd(p_auth, share, out, "hm9pd-auth", os.path.join(out, "devices"))]
@@ -357,6 +561,16 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
         t = con.sh("mount '192.168.7.1:%d' /n/pc ; ls /n/pc ; cat /n/pc/readme" % p_open, 120 * slow)
         check(t is not None and "from the pc" in t and re.search(r"^sub$", t, re.M) and re.search(r"^big$", t, re.M),
               "mount 192.168.7.1:%d /n/pc: the PC's tree listed and read on the device" % p_open)
+        # ... over an encrypted connection (docs/9p.md, "Encryption between
+        # machines"): the default; the server's key is new and kept
+        kl = hm9psec.keyline(hm9psec.parse_keyline(pub(kd, "srv9p")))
+        check(t is not None and "is new here: its key is kept in /etc/ssh/known_hosts (%s)" % kl in t,
+              "encryption: the mount said that the server's key is new and kept, and the key is the server's")
+        t = (con.sh("cat /etc/ssh/known_hosts", 60 * slow) or "") + statuses(con, slow)
+        check("tcp!192.168.7.1!%d %s" % (p_open, kl) in t and re.search(r"Established .* stream raw sealed$", t, re.M),
+              "encryption: /etc/ssh/known_hosts has the server under its dial string; the conversation's status says `stream raw sealed`")
+        t = con.sh("cat /n/pc/secretname-9c1e", 60 * slow)
+        check(t is not None and "only-ever-read-encrypted-7f3a" in t, "a file read over the encrypted mount (the wire is looked at afterwards, where the test can)")
         t = con.sh("wc -c /n/pc/big", 240 * slow)
         check(t is not None and re.search(r"^\s*20000\b", t, re.M), "a 20000-byte file of the PC read whole")
         t = con.sh("cp /bin/hello /n/pc/hello.dev ; cp /n/pc/big /n/pc/big.back ; echo made-on-the-device > /n/pc/note", 240 * slow)
@@ -368,7 +582,7 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
         check(open(os.path.join(share, "note")).read() == "made-on-the-device\n" if os.path.exists(os.path.join(share, "note")) else False,
               "a redirection to a new file of the PC (Tcreate, Twrite)")
         t = con.sh("echo 'sys=pc ip=192.168.7.1' >> /etc/ndb ; mount 'pc:%d' /n/sub /sub ; cat /n/sub/inner ; cat /proc/9p" % p_open, 120 * slow)
-        check(t is not None and "inside the sub-tree" in t, "mount pc:PORT /n/sub /sub: the host by name (/etc/ndb through /net/cs), the spec (the attach's tree name) a sub-tree of the PC's")
+        check(t is not None and "inside the sub-tree" in t and "is new here" in t, "mount pc:PORT /n/sub /sub: the host by name (/etc/ndb through /net/cs), the spec (the attach's tree name) a sub-tree of the PC's")
         nconn = re.search(r"connections (\d+) of", t or "")
         t = con.sh("unmount /n/sub ; unmount /n/pc ; cat /proc/9p ; ls /n/pc", 60)
         n2 = re.search(r"connections (\d+) of", t or "")
@@ -376,7 +590,8 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
               "unmount: both connections closed (/proc/9p: %s -> %s)" % (nconn.group(1) if nconn else "?", n2.group(1) if n2 else "?"))
         # srv dials and posts; the shell's mount of /srv/NAME then attaches
         t = con.sh("srv '192.168.7.1:%d' pcsrv ; mount /srv/pcsrv /n/s2 ; cat /n/s2/readme ; unmount /n/s2 ; rm /srv/pcsrv" % p_open, 120 * slow)
-        check(t is not None and "from the pc" in t, "srv ADDRESS NAME posts the call in /srv; mount /srv/NAME attaches it")
+        check(t is not None and "from the pc" in t and "is new here" not in t,
+              "srv ADDRESS NAME posts the call in /srv; mount /srv/NAME attaches it (the server's key is known by now: nothing is said)")
         # ---- a server that wants the device to prove itself ----
         t = con.sh("rm /etc/ssh/id_ed25519 ; mount '192.168.7.1:%d' /n/a" % p_auth, 120 * slow)
         check(t is not None and "the server wants a key: none in /etc/ssh/id_ed25519" in t,
@@ -398,7 +613,8 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
         rc, o, e, dt = hmcpu(cpu_where, kd, "other", share, "echo nope")
         check(rc != 0 and "not in /etc/ssh/authorized_keys" in e and "nope" not in o, "cpu: a key the device does not list is refused (%s)" % e.strip())
         inp = b"echo typed-at-the-pc\nsleep 30\n"
-        argv = [sys.executable, "-I", os.path.join(ROOT, "tools/hmcpu.py"), "--tcp", cpu_where, "--key", os.path.join(kd, "pc"), share]
+        argv = [sys.executable, "-I", os.path.join(ROOT, "tools/hmcpu.py"), "--tcp", cpu_where, "--key", os.path.join(kd, "pc"),
+                "--known-hosts", known_file(kd), share]
         p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         got = bytearray()
         threading.Thread(target=lambda: [got.extend(d) for d in iter(lambda: os.read(p.stdout.fileno(), 4096), b"")], daemon=True).start()
@@ -517,7 +733,8 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
             ok = False
             try:
                 tr = hm9p.Transport.tcp(echo_where)
-                c = hm9p.Client(tr)
+                tr = hm9psec.wrap_client(tr, b"9", echo_where, known=known_file(kd), timeout=120 * slow)
+                c = hm9p.Client(tr, first=60 * slow)
                 v = c.read("/proc/version").decode()
                 # a second attach, of the tree /proc (the aname)
                 c._rpc(hm9p.TATTACH, struct.pack("<II", 77, hm9p.NOFID) + hm9p._s(b"pc") + hm9p._s(b"/proc"), timeout=30 * slow)
@@ -529,7 +746,8 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
                 tr.close()
             except (OSError, hm9p.P9Error) as ex:
                 info("exportfs -r: %s" % ex)
-            check(ok, "exportfs -r as a raw listener: the device's tree over TCP, and an attach of the sub-tree /proc (aname)")
+            check(ok, "exportfs -r as a raw listener: the device's tree over TCP (encrypted: the default), and an attach of the sub-tree /proc (aname)")
+            sealed_checks(con, kd, out, share, echo_where, cpu_where, slow)
         time.sleep(2 * slow)
         t = con.sh("ps", 30)
         check(t is not None and not re.search(r" cpu$", t, re.M) and len(re.findall(r" hamsh$", t, re.M)) == 1,
@@ -554,7 +772,12 @@ def qemu_main(argv):
     if has_ssh:
         nic += ",hostfwd=tcp:127.0.0.1:%d-192.168.7.2:22" % ssh_port
     k = cmdline.index("-kernel")
-    cmdline[k:k] = ["-nic", nic]
+    # every frame of the machine's network into a file (QEMU's filter-dump):
+    # what was sent encrypted must not be readable there
+    pcap = os.path.join(out, "net.pcap")
+    if os.path.exists(pcap):
+        os.unlink(pcap)
+    cmdline[k:k] = ["-nic", nic + ",id=n0", "-object", "filter-dump,id=dump0,netdev=n0,file=%s,maxlen=2000" % pcap]
     con = QemuConsole(cmdline, out)
     try:
         check(con.wait(r"hamsh\$ ", 120) is not None, "the system starts")
@@ -568,6 +791,15 @@ def qemu_main(argv):
     finally:
         open(os.path.join(out, "console.txt"), "wb").write(con.buf)
         con.close()
+    # the wire: every frame the machine sent and received
+    try:
+        cap = open(pcap, "rb").read()
+    except OSError:
+        cap = b""
+    secret = [w for w in (b"only-ever-read-encrypted-7f3a", b"secretname-9c1e", b"cpu-says-hello", b"typed-at-the-pc", b"device-proved-itself") if w in cap]
+    check(len(cap) > 100000 and b"read-in-the-clear-41d7" in cap and b"plainname-55aa" in cap and b"hamnix-9ps v1" in cap,
+          "the wire (%d bytes of frames, QEMU's filter-dump): the capture is real: the exchange's label and what `mount -P` read in the clear are in it" % len(cap))
+    check(not secret, "the wire: a file's name and content read over the encrypted mount, and what was typed and printed in the cpu sessions, are not in it (%r)" % secret)
 
 
 if __name__ == "__main__":

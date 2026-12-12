@@ -113,13 +113,19 @@ address:
 | the system's port | on the PC | what answers (`/etc/net.conf`) |
 |--|--|--|
 | 22 | 127.0.0.1:2222 (`--ssh-port N`) | `ssh -D`: `ssh -p 2222 hamnix@127.0.0.1` |
-| 564 | 127.0.0.1:5640 (`--9p-port N`) | `exportfs -a -n /`: `tools/hm9p.py --tcp 127.0.0.1:5640 --raw --key KEY ls /` |
-| 17013 | 127.0.0.1:17013 (`--cpu-port N`) | `cpu -R`: `tools/hm9p.py --tcp 127.0.0.1:17013 --key KEY cpu` |
+| 564 | 127.0.0.1:5640 (`--9p-port N`) | `exportfs -a -r /`, encrypted: `tools/hm9p.py --net 127.0.0.1:5640 --key KEY ls /` |
+| 17013 | 127.0.0.1:17013 (`--cpu-port N`) | `cpu -R`, encrypted: `tools/hm9p.py --tcp 127.0.0.1:17013 --key KEY cpu` |
 
 Its files through ssh, encrypted, without the 9P port
 ([`9p.md`](9p.md), "The device's files over the network, through ssh"):
 `tools/hm9p.py --ssh hamnix@127.0.0.1 --ssh-opt -p --ssh-opt 2222 ls /`.
 
+The 9P and cpu ports are encrypted as [`9p.md`](9p.md), "Encryption
+between machines", says (the PC tools keep the system's key at the first
+call and refuse another one later; a flash chip made by the first
+`tools/hamnix` of 2026-12-12 has the line `listen tcp 564 /bin/exportfs -a
+-n /` in its `/etc/net.conf`, which is not encrypted: change it there to
+`listen tcp 564 raw /bin/exportfs -a -r /`).
 All three take only callers whose ed25519 public key is listed in the
 system's `/etc/ssh/authorized_keys`, which is empty at the first start
 (other users of the PC can reach 127.0.0.1 too). Put a key there from

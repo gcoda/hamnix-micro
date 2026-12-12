@@ -135,7 +135,7 @@ the untested parts.
 | [`docs/hosted.md`](docs/hosted.md) | **Hamnix Micro on a PC in one command**, `tools/hamnix`: the QEMU image with the terminal as its console, the directory you are in at `/n/host`, a card and a flash chip that last, ssh, 9P and cpu on ports of 127.0.0.1; no root |
 | [`docs/namespaces.md`](docs/namespaces.md) | namespaces in detail: examples, lookup, cost, differences from Hamnix |
 | [`docs/devices.md`](docs/devices.md) | the files under `/dev`, which board has which, PWM, servos, ADC, SPI, a second UART, pin changes, a robot walkthrough, how a driver adds a file |
-| [`docs/9p.md`](docs/9p.md) | 9P: mounting a server, `/srv`, `exportfs`, the PC tools, what is and is not tested |
+| [`docs/9p.md`](docs/9p.md) | 9P: mounting a server, `/srv`, `exportfs`, the PC tools, network mounts and cpu, the encryption between machines, 9P through ssh, what is and is not tested |
 | [`docs/flash.md`](docs/flash.md) | files that survive a reset: the flash file system norfs, `/n/flash`, `/dev/flash`, `mkflashfs`, `tools/norfs.py`, what was tested where |
 | [`docs/notes.md`](docs/notes.md) | notes (`notify`, `noted`, `/proc/<pid>/note`), `/proc/<pid>/ctl` |
 | [`docs/services.md`](docs/services.md) | the shell's service supervisor and `/proc/svc` |
@@ -258,6 +258,7 @@ what emulators cannot show: the handbook, section 15.
 | `fs/svcfs.ad` | `/proc/svc`: the kernel's side of the shell's service supervisor |
 | `user/progs/exportfs.ad`, `srv.ad` | a 9P file server for a directory of its own namespace (to `/srv`, or over the console line); posting a serial device in `/srv` |
 | `tools/hm9p.py`, `tools/hm9pd.py` | the PC's side of 9P over a serial line: a client for the device's tree, a server for a PC directory (Python standard library) |
+| `lib/p9s.ad`, `lib/crypto/p9skdf.ad`, netd's `seal`, `tools/hm9psec.py` | 9P between machines encrypted ("hamnix-9ps v1": SSH's key exchange and cipher under 9P; [`docs/9p.md`](docs/9p.md), "Encryption between machines"): the exchange in `srv`, `cpu -R`, `exportfs -r`, the records in netd; the PC's half for `hm9p.py --net`, `hm9pd.py --listen`, `hmcpu.py` (Python's `cryptography` package); `tests/9p/sec_pc_test.py`, `tests/9p/net9p_test.py` |
 | `tools/hamnix` | Hamnix Micro on the PC: starts the QEMU image as a user's program ([`docs/hosted.md`](docs/hosted.md)); `tests/hosted/hosted_test.py` |
 | `tests/9p/host_test.py` | the device's tree used from the host over the console UART |
 | `drivers/tty/conmux.ad`, `muxfs.ad` | milestone 8: the console line shared with a host tool (frames, three channels, flow control); its 9P channels as `/dev/mux/export`, `/dev/mux/pc`, `/srv/pc` |

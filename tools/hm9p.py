@@ -42,10 +42,25 @@ Several commands can be given in one session, separated by a lone `--`.
                (`hmterm.py --tty ... --9p PATH`), which shares the console
                line between its terminal and this: nothing is typed, the
                shell there is not disturbed.
+--net HOST[:PORT]
+               instead of --tty: the device's 9P listener on the network
+               (port 564; on the device a line of /etc/net.conf:
+               `listen tcp 564 raw /bin/exportfs -a -r /`).  The call is
+               encrypted ("hamnix-9ps v1", docs/9p.md, "Encryption between
+               machines"; tools/hm9psec.py, Python's `cryptography`
+               package): the device shows its ssh host key, which is kept
+               at the first call (~/.config/hamnix-micro/known_hosts, or
+               --known-hosts FILE, or $HM9P_KNOWN_HOSTS) and compared at
+               every later one; a changed key ends the call.  --server-key
+               'ssh-ed25519 AAAA...' takes only that key and keeps nothing.
+               --key KEY authenticates as below, with a signature that
+               names the connection.  There is no "encrypted if the device
+               can": --plaintext talks in the clear, to a listener started
+               with `exportfs -r -P` (or to any plain 9P server).
 --ssh HOST     instead of --tty: 9P through the device's ssh server (docs/9p.md,
                "9P through ssh").  This PC's ssh logs in to HOST ([user@]name
                or address, as you would type it to ssh: any user name, the
-               key decides) and runs `exportfs -r /` there; 9P is spoken to
+               key decides) and runs `exportfs -r -P /` there; 9P is spoken to
                that program's input and output, so everything on the
                network is inside ssh: encrypted, the device known by its
                host key, you by a key listed in its
@@ -91,7 +106,9 @@ mount DIR      (a command, alone) the device's tree at the directory DIR of
 cpu [DIR] [-c CMD]
                with --tcp ADDR[:17013] --key KEY: a shell on the device with
                DIR (default .) at /mnt/term and this terminal as its console
-               (Plan 9's cpu; tools/hmcpu.py, docs/9p.md "Network mounts and cpu")
+               (Plan 9's cpu; tools/hmcpu.py, docs/9p.md "Network mounts and cpu").
+               Encrypted like --net (--known-hosts, --server-key,
+               --plaintext are passed on)
 
 If this program is interrupted or fails, it still sends the four zero bytes
 on its way out; if it is killed outright (or the cable is pulled), the
@@ -172,7 +189,7 @@ class Transport:
     @classmethod
     def ssh(cls, host, opts=(), root="/"):
         """9P through the device's ssh server: this PC's ssh runs `exportfs
-        -r ROOT` on the device (an exec request: the device's shell starts
+        -r -P ROOT` on the device (an exec request: the device's shell starts
         it on two pipes, no terminal) and its input and output are the 9P
         line.  ssh's own messages (a refused key, a changed host key, a
         password prompt) go to this program's standard error and terminal."""
@@ -180,7 +197,9 @@ class Transport:
             raise P9Error("--root: a name without quotes or line ends")
         prog = os.environ.get("HM9P_SSH", "ssh")
         try:
-            return cls.command([prog] + list(opts) + ["-T", "--", host, "exportfs -r '%s'" % root], stderr=None)
+            # (-P: in the clear inside ssh; exportfs -r alone is netd's
+            # listener and does the encryption's exchange first)
+            return cls.command([prog] + list(opts) + ["-T", "--", host, "exportfs -r -P '%s'" % root], stderr=None)
         except OSError as e:
             raise P9Error("cannot start %s: %s" % (prog, e))
 
@@ -255,7 +274,7 @@ class Client:
     authenticates first (Tauth, the device's challenge signed with the key:
     lib/auth9p.ad)."""
 
-    def __init__(self, tr, msize=8192, key=None, uname=b"pc", first=10.0):
+    def __init__(self, tr, msize=8192, key=None, uname=b"pc", first=10.0, auth_v=None, auth_h=None):
         # first: seconds the answer to Tversion may take (through ssh the
         # login comes before it)
         self.tr = tr
@@ -277,11 +296,24 @@ class Client:
             r = self._rpc(TREAD, struct.pack("<IQI", afid, 0, 128))
             n, = struct.unpack_from("<I", r, 0)
             ch = r[4:4 + n]
-            pre = b"hamnix-9p ed25519 v1 "
+            # an encrypted connection (hm9psec.Sealed): the scheme's v2,
+            # whose signed message ends with the connection's exchange
+            # hash; in the clear: v1.  (auth_v, auth_h: the tests', to sign
+            # what a server must refuse.)
+            h = getattr(tr, "H", None)
+            v = b"v2" if h else b"v1"
+            pre = b"hamnix-9p ed25519 " + v + b" "
             if not ch.startswith(pre) or len(ch) < len(pre) + 64:
-                raise P9Error("auth: the server's challenge is %r" % ch[:40])
+                raise P9Error("auth: the server's challenge is %r%s" % (ch[:40], " (v1 on an encrypted connection is not answered)" if h else ""))
             nonce = ch[len(pre):len(pre) + 64]
-            sig = sshsig(key, b"hamnix-9p auth v1\n" + nonce + b"\n" + uname + b"\n" + b"\n")
+            if auth_v is not None:
+                v = auth_v
+            if auth_h is not None:
+                h = auth_h
+            msg = b"hamnix-9p auth " + v + b"\n" + nonce + b"\n" + uname + b"\n" + b"\n"
+            if v == b"v2":
+                msg += h.hex().encode() + b"\n"
+            sig = sshsig(key, msg)
             self._rpc(TWRITE, struct.pack("<IQI", afid, 0, len(sig)) + sig, timeout=60.0)
         try:
             self._rpc(TATTACH, struct.pack("<II", 0, afid) + _s(uname) + _s(b""))
@@ -578,6 +610,11 @@ def listen(tr, where):
 
 
 def main(argv):
+    # (one module, whether this file was started or imported: the other
+    # tools import hm9p, and its classes must be these)
+    sys.modules.setdefault("hm9p", sys.modules[__name__])
+    net = known = server_key = None
+    plaintext = False
     tty = cmd = tcp = unix = where = key = ssh = None
     ssh_opts = []
     baud, root, start, idle, raw = 115200, "/", True, None, False
@@ -601,6 +638,18 @@ def main(argv):
         elif argv[i] == "--ssh" and i + 1 < len(argv):
             ssh = argv[i + 1]
             i += 2
+        elif argv[i] == "--net" and i + 1 < len(argv):
+            net = argv[i + 1]
+            i += 2
+        elif argv[i] == "--known-hosts" and i + 1 < len(argv):
+            known = argv[i + 1]
+            i += 2
+        elif argv[i] == "--server-key" and i + 1 < len(argv):
+            server_key = argv[i + 1]
+            i += 2
+        elif argv[i] == "--plaintext":
+            plaintext = True
+            i += 1
         elif argv[i] == "--ssh-opt" and i + 1 < len(argv):
             ssh_opts.append(argv[i + 1])
             i += 2
@@ -628,7 +677,38 @@ def main(argv):
         # Plan 9's cpu to the device over TCP: tools/hmcpu.py
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import hmcpu
-        return hmcpu.main(argv[i + 1:], where=tcp, key=key)
+        extra = (["--plaintext"] if plaintext else []) + (["--known-hosts", known] if known else []) \
+            + (["--server-key", server_key] if server_key else [])
+        return hmcpu.main(extra + argv[i + 1:], where=tcp, key=key)
+    if net is not None:
+        # the device's 9P listener on the network: encrypted unless --plaintext
+        if [tty, cmd, tcp, unix, ssh].count(None) != 5 or i >= len(argv) or where or raw:
+            raise SystemExit("hm9p: --net HOST[:PORT] takes --key, --known-hosts, --server-key, --plaintext, and commands")
+        host, _, port = net.partition(":")
+        addr = "%s:%d" % (host, int(port or 564))
+        tr = None
+        try:
+            tr = Transport.tcp(addr)
+            if not plaintext:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import hm9psec
+                tr = hm9psec.wrap_client(tr, b"9", addr, known=known, expect=server_key,
+                                         say=lambda m: sys.stderr.write("hm9p: %s\n" % m))
+            run_commands(Client(tr, key=key, first=60.0), argv[i:])
+            tr.close()
+            return 0
+        except (OSError, P9Error) as e:
+            if tr is not None:
+                tr.close()
+            sys.stderr.write("hm9p: %s\n" % e)
+            return 1
+        except KeyboardInterrupt:
+            if tr is not None:
+                tr.close()
+            return 130
+    if plaintext or known or server_key:
+        if not (i < len(argv) and argv[i] == "cpu"):
+            raise SystemExit("hm9p: --plaintext, --known-hosts and --server-key are for --net and for cpu")
     if ssh is not None:
         # 9P through ssh: nothing but 9P on ssh's pipes; the login is ssh's
         if [tty, cmd, tcp, unix].count(None) != 4 or i >= len(argv) or where or key or raw or ssh.startswith("-"):

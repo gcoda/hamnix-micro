@@ -150,7 +150,7 @@ done < <(sed -n '/^Files taken/,/^$/p' third_party/tweetnacl/UPSTREAM | grep -E 
 # Adder LLVM lane for x86-64; the device runs them as `ssh -T`, qemu-m4 as
 # `cryptotest` in section 8)
 if B=$B/crypto-host ADDER=$ADDER bash tests/crypto/host.sh > $B/crypto-host.log 2>&1; then
-    ok "crypto: $(grep -c '^kat: ok' $B/crypto-host.log) known-answer checks (SHA-2, X25519, Ed25519, ChaCha20, Poly1305, the OpenSSH packet) on the PC"
+    ok "crypto: $(grep -c '^kat: ok' $B/crypto-host.log) known-answer checks (SHA-2, X25519, Ed25519, ChaCha20, Poly1305, the OpenSSH packet, hamnix-9ps v1's exchange hash, keys and record) on the PC"
 else
     bad "crypto: known-answer tests on the PC ($B/crypto-host.log)"; grep -v '^kat: ok' $B/crypto-host.log | tail -5
 fi
@@ -1448,16 +1448,30 @@ cat $B/mux.txt
 nm="$(grep -c '^\[mux\] ok: ' $B/mux.txt)"
 [ $mrc -eq 0 ] && [ "$nm" = 33 ] && ok "mux: the shared console line: $nm checks" || bad "mux: the shared console line: status $mrc, $nm of 33 checks ok"
 
-echo "[test] === 9c. 9P across machines over TCP: network mounts and cpu; 9P through ssh (tests/9p/net9p_test.py, tools/hm9pd.py, tools/hmcpu.py, tools/hm9p.py --ssh)"
+echo "[test] === 9c. 9P across machines over TCP, encrypted (hamnix-9ps v1): network mounts and cpu; 9P through ssh (tests/9p/net9p_test.py, tests/9p/sec_pc_test.py, tools/hm9pd.py, tools/hmcpu.py, tools/hm9p.py, tools/hm9psec.py)"
+# The PC's half of the encryption alone (tools/hm9psec.py and the tools that
+# use it; no emulator): the known answers, an exchange, what a receiver must
+# refuse, the server's key kept, changed and given, authentication v2, each
+# "no way down" case, no `cryptography` package.  Once, not per board.
+if [ "$MACHINE" = mps2-an500 ]; then
+python3 -I tests/9p/sec_pc_test.py $B/sec-pc > $B/sec-pc.txt 2>&1; src=$?
+cat $B/sec-pc.txt
+nsec="$(grep -c '^\[sec\] ok: ' $B/sec-pc.txt)"
+[ $src -eq 0 ] && [ "$nsec" = 40 ] && ok "encryption, the PC's half: $nsec checks" || bad "encryption, the PC's half: status $src, $nsec of 40 checks ok"
+fi
 # The board's LAN9118 on QEMU's user-mode network (no root: the PC's
 # 127.0.0.1 is 192.168.7.1 to the device); netd, raw streams, the kernel's
 # 9P client over TCP, fauth, cpu -R with the PC's tree at /mnt/term.
+# Encrypted since 2026-12-12 (docs/9p.md, "Encryption between machines"):
+# the server's key kept, changed and given; no way down, both ways; records
+# netd must refuse; authentication v2; and the machine's frames, captured by
+# QEMU, searched for what was sent encrypted.
 python3 -I tests/9p/net9p_test.py --qemu "$QEMU $QFLAGS -kernel $B/hmicro.elf" $B $B/net9p > $B/net9p.txt 2>&1; nrc=$?
 cat $B/net9p.txt
 nn="$(grep -c '^\[net9p\] ok: ' $B/net9p.txt)"
 # (an image with /bin/ssh, the Cortex-M7 board's: an ssh session, 4 checks,
 # and 9P through ssh, tools/hm9p.py --ssh, 6 checks, when this PC has ssh)
-wn=29; [ -e $B/user/ssh ] && command -v ssh >/dev/null && wn=39
+wn=51; [ -e $B/user/ssh ] && command -v ssh >/dev/null && wn=61
 [ $nrc -eq 0 ] && [ "$nn" = $wn ] && ok "net9p: network mounts and cpu over TCP: $nn checks" || bad "net9p: network mounts and cpu over TCP: status $nrc, $nn of $wn checks ok"
 fi
 if want 10; then

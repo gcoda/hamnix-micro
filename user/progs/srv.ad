@@ -13,6 +13,17 @@
 #                                default /): what the shell's
 #                                `mount ADDRESS OLD [SPEC]` runs, in the
 #                                shell's own namespace
+#     -P                         the call in the clear (a plain 9P server:
+#                                Linux's, diod, an old image)
+#     -k 'ssh-ed25519 AAAA...'   the server's key: only that one is taken,
+#                                and nothing is kept
+#
+# A call over the network is encrypted ("hamnix-9ps v1", docs/9p.md,
+# "Encryption between machines"; lib/p9s.ad does the exchange here, netd
+# seals the records) unless -P is given; there is no "encrypted if the
+# server can".  The server's key is kept in /etc/ssh/known_hosts under the
+# dial string at the first call (said on the terminal) and compared at
+# every later one; a changed key ends the call.
 #
 # ADDRESS is HOST, HOST:PORT or a dial string (tcp!HOST!PORT); HOST an IPv4
 # address; the port 564 unless given.  The call is netd's with its bytes as
@@ -25,8 +36,10 @@
 # server that wants it, mount the address.  The name stays until
 # `rm /srv/NAME` (or the call ends).
 
-from lib.net.dial import net_dial_raw, net_err
-from lib.auth9p import a9_mount
+from lib.net.dial import net_dial_raw_num, net_err
+from lib.auth9p import a9_mount, a9_bind
+from lib.p9s import p9s_client, p9s_dial_ctl, p9s_keyline, p9s_err, p9s_peer, p9s_new
+from lib.crypto.p9skdf import p9s_hexH
 
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
@@ -43,7 +56,7 @@ def say(s: Ptr[uint8]):
 
 
 def usage() -> int32:
-    say("usage: srv DEVICE|ADDRESS NAME | srv -m [-a|-b] [-c] ADDRESS OLD [SPEC]\n")
+    say("usage: srv [-P] [-k KEYLINE] DEVICE|ADDRESS NAME | srv -m [-a|-b] [-c] [-P] [-k KEYLINE] ADDRESS OLD [SPEC]\n")
     return 2
 
 
@@ -89,15 +102,25 @@ def dialstring(ad: Ptr[uint8], a: Ptr[uint8]):
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
     mnt: uint32 = 0
     flag: int32 = 0
+    plain: uint32 = 0
+    keyline: Ptr[uint8] = cast[Ptr[uint8]](0)
     i: int32 = 1
     while i < argc:
         a: Ptr[uint8] = cast[Ptr[uint8]](argv[i])
         if a[0] != 45:
             break
+        if a[1] == 107 and a[2] == 0:
+            if i + 1 >= argc:
+                return usage()
+            keyline = cast[Ptr[uint8]](argv[i + 1])     # -k KEYLINE: the server's key
+            i = i + 2
+            continue
         k: uint32 = 1
         while a[k] != 0:
             if a[k] == 109:
                 mnt = 1                         # -m: mount it here
+            elif a[k] == 80:
+                plain = 1                       # -P: in the clear
             elif a[k] == 98:
                 flag = flag | 1                 # -b: before
             elif a[k] == 97:
@@ -122,9 +145,29 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     else:
         ad: Array[64, uint8]
         dialstring(&ad[0], src)
-        fd = net_dial_raw(&ad[0])
+        num: int32 = 0
+        fd = net_dial_raw_num(&ad[0], &num)
         if fd < 0:
             return fail(&ad[4], &net_err[0])
+        if plain == 0:
+            ctl: Array[32, uint8]
+            p9s_dial_ctl(&ctl[0], num)
+            if p9s_client(fd, &ctl[0], 57, &ad[0], keyline) < 0:        # '9': a 9P server
+                sys_close(fd)
+                return fail(&ad[4], &p9s_err[0])
+            a9_bind(&p9s_hexH[0])
+            if p9s_new != 0:
+                kl: Array[84, uint8]
+                kn: uint32 = p9s_keyline(&kl[0], &p9s_peer[0])
+                kl[kn] = 0
+                say("srv: the 9P server at ")
+                say(&ad[4])
+                if p9s_new == 1:
+                    say(" is new here: its key is kept in /etc/ssh/known_hosts (")
+                else:
+                    say(" is new here, and its key could NOT be kept: /etc/ssh/known_hosts is full or cannot be written (")
+                say(&kl[0])
+                say(")\n")
     if mnt != 0:
         old: Ptr[uint8] = cast[Ptr[uint8]](argv[i + 1])
         if old[0] != 47:

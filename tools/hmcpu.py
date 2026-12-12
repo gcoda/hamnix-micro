@@ -29,6 +29,15 @@ On a terminal this program puts it in raw mode (the shell edits the line
 itself, as over ssh); Ctrl-] leaves at once.  With -c the device runs
 `hamsh -c CMD` and this program ends with its exit status.
 
+The call is encrypted ("hamnix-9ps v1", docs/9p.md, "Encryption between
+machines"; tools/hm9psec.py, Python's `cryptography` package): the device
+shows its ssh host key, which is kept at the first call (in
+~/.config/hamnix-micro/known_hosts, or --known-hosts FILE, or
+$HM9P_KNOWN_HOSTS) and compared at every later one; a changed key ends the
+call.  --server-key 'ssh-ed25519 AAAA...' takes only that key and keeps
+nothing.  --plaintext talks in the clear, to a device whose listener is
+`cpu -R -P` (an old image).
+
 --devices FILE   the device must prove itself too, with its own key
                  (/etc/ssh/id_ed25519 there, `ssh -k` makes it) listed in
                  FILE (authorized_keys lines); without it the device is
@@ -269,46 +278,58 @@ class CpuServer(hm9pd.Server):
                     self.tr.write(r)
 
 
-def connect(where, key, cmd, timeout=60.0):
-    """The call and its authentication; returns the socket, ready for 9P."""
+def connect(where, key, cmd, timeout=60.0, plaintext=False, known=None, server_key=None):
+    """The call, its encryption and its authentication; returns the
+    transport (plain bytes both ways), ready for 9P."""
     host, _, port = where.partition(":")
     sk = socket.create_connection((host, int(port or PORT)), timeout=timeout)
-    buf = b""
-    while not buf.endswith(b"\n"):
-        d = sk.recv(1)
-        if not d:
-            raise hm9p.P9Error("the device closed the call (is cpu -R its listener on that port?)")
-        buf += d
-        if len(buf) > 200:
-            raise hm9p.P9Error("the device's greeting is not cpu's: %r" % buf[:60])
-    pre = b"hamnix-cpu ed25519 v1 "
+    sk.settimeout(None)
+    tr = hm9p.Transport(sk.fileno(), sk.fileno())
+    tr.sock = sk
+    v = b"v1"
+    tail = b""
+    if not plaintext:
+        import hm9psec
+        try:
+            tr = hm9psec.wrap_client(tr, b"c", "%s:%d" % (host, int(port or PORT)), known=known, expect=server_key,
+                                     say=lambda m: sys.stderr.write("hmcpu: %s\n" % m), timeout=timeout)
+        except hm9psec.SecError as e:
+            sk.close()
+            raise hm9p.P9Error(str(e))
+        v = b"v2"
+        tail = tr.H.hex().encode() + b"\n"
+    try:
+        buf = tr.read_until(b"\n", timeout)
+    except hm9p.P9Error:
+        raise hm9p.P9Error("the device closed the call, or said nothing (is cpu -R its listener on that port?%s)"
+                           % (" An encrypting device waits for the exchange: without --plaintext" if plaintext else ""))
+    pre = b"hamnix-cpu ed25519 " + v + b" "
+    if buf.startswith(b"ERR "):
+        raise hm9p.P9Error(buf.decode("utf-8", "replace").strip().replace("ERR ", "refused: ", 1))
     if not buf.startswith(pre) or len(buf) != len(pre) + 65:
         raise hm9p.P9Error("the device's greeting is not cpu's: %r" % buf[:60])
     nonce = buf[len(pre):len(pre) + 64]
-    sig = hm9p.sshsig(key, b"hamnix-cpu auth v1\n" + nonce + b"\ncpu\n" + cmd + b"\n")
-    sk.sendall(struct.pack(">H", len(sig)) + sig + struct.pack(">H", len(cmd)) + cmd)
-    buf = b""
-    while not buf.endswith(b"\n"):
-        d = sk.recv(1)                  # the device takes over a second to check a signature
-        if not d:
-            raise hm9p.P9Error("the device closed the call")
-        buf += d
+    sig = hm9p.sshsig(key, b"hamnix-cpu auth " + v + b"\n" + nonce + b"\ncpu\n" + cmd + b"\n" + tail)
+    tr.write(struct.pack(">H", len(sig)) + sig + struct.pack(">H", len(cmd)) + cmd)
+    try:
+        buf = tr.read_until(b"\n", timeout)     # the device takes over a second to check a signature
+    except hm9p.P9Error:
+        raise hm9p.P9Error("the device closed the call")
     if buf != b"OK\n":
         raise hm9p.P9Error(buf.decode("utf-8", "replace").strip().replace("ERR ", "refused: ", 1))
-    sk.settimeout(None)
-    return sk
+    return tr
 
 
-def run(where, key, root=".", cmd=b"", devices=None, readonly=False, stdin=None, stdout=None):
+def run(where, key, root=".", cmd=b"", devices=None, readonly=False, stdin=None, stdout=None,
+        plaintext=False, known=None, server_key=None):
     """A cpu session; returns the shell's exit status (or 1 when the device
     said nothing about it)."""
     stdin = stdin if stdin is not None else sys.stdin.buffer
     stdout = stdout if stdout is not None else sys.stdout.buffer
     if not os.path.isdir(root):
         raise hm9p.P9Error("%s: not a directory" % root)
-    sk = connect(where, key, cmd)
-    tr = hm9p.Transport(sk.fileno(), sk.fileno())
-    tr.sock = sk
+    tr = connect(where, key, cmd, plaintext=plaintext, known=known, server_key=server_key)
+    sk = tr.sock
     ifd = stdin.fileno()
     tty = os.isatty(ifd)
     saved = None
@@ -369,6 +390,7 @@ def run(where, key, root=".", cmd=b"", devices=None, readonly=False, stdin=None,
 
 def main(argv, where=None, key=None):
     root, cmd, devices, ro = ".", b"", None, False
+    plaintext, known, server_key = False, None, None
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -384,6 +406,15 @@ def main(argv, where=None, key=None):
         elif a == "--read-only":
             ro = True
             i += 1
+        elif a == "--plaintext":
+            plaintext = True
+            i += 1
+        elif a == "--known-hosts":
+            known = argv[i + 1]
+            i += 2
+        elif a == "--server-key":
+            server_key = argv[i + 1]
+            i += 2
         elif a == "-c":
             cmd = argv[i + 1].encode()
             i += 2
@@ -395,7 +426,7 @@ def main(argv, where=None, key=None):
     if not where or not key:
         raise SystemExit(__doc__)
     try:
-        return run(where, key, root, cmd, devices, ro)
+        return run(where, key, root, cmd, devices, ro, plaintext=plaintext, known=known, server_key=server_key)
     except (OSError, hm9p.P9Error) as e:
         sys.stderr.write("hmcpu: %s\n" % e)
         return 1

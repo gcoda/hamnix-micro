@@ -277,10 +277,10 @@ bind '#d' /fd
 bind '#t/tmp/mybin' /tmp/mybin
 mount /srv/ex /n/ex
 --- status 0
-@ 122 | mount takes Plan 9's SPEC (the server's tree) since 2026-12-04 (network mounts): its usage says so.
+@ 122 | mount takes Plan 9's SPEC (the server's tree) since 2026-12-04 (network mounts): its usage says so. Since 2026-12-12 also -P and -k KEYLINE (a network mount in the clear; the server's key: docs/9p.md "Encryption between machines").
 === mount /srv/ex
 hamsh$ mount /srv/ex
-mount: mount: usage: mount [-b|-a] src path [spec] [as label]
+mount: mount: usage: mount [-b|-a] [-P] [-k KEYLINE] src path [spec] [as label]
 --- status 1
 @ 124 | ls now lists a path as POSIX's ls does (2026-12-04): a missing path is "ls: PATH: no such file or directory" (0.8: "ls: listdir failed: PATH")
 === ls /n/ex

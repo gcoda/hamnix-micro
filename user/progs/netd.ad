@@ -14,7 +14,9 @@
 #   /net/ipifc               read: addresses, counters, listeners; write:
 #                            addr, host, dhcp, listen, unlisten lines
 #   /net/tcp/clone           open: a new conversation N; the file is then N's ctl
-#   /net/tcp/N/ctl           read: N; write: connect A!P [S], announce P [S], hangup
+#   /net/tcp/N/ctl           read: N; write: connect A!P [S], announce P [S], hangup;
+#                            seal hold IN OUT, seal keys OUT IN (a raw stream's
+#                            record layer: seal_in, below)
 #   /net/tcp/N/data          the bytes (Plan 9's data file, through 9P)
 #   /net/tcp/N/local, remote, status
 #   /net/udp/..., /net/icmp/...   the same for UDP datagrams and ICMP echo
@@ -43,6 +45,13 @@
 # given as a mount's transport (mount ADDRESS, cpu) and what a plain program can
 # be a listener with.
 #
+# A raw stream can be SEALED (docs/9p.md, "Encryption between machines"):
+# the program that holds it does a key exchange with the other side on it
+# (lib/p9s.ad), then gives netd the two keys through the conversation's ctl
+# file, and from that byte on netd sends what the program writes in sealed
+# records and opens what arrives.  9P between machines runs this way; the
+# kernel and the programs above keep reading and writing plain 9P.
+#
 # netd's main loop waits on nothing: /net/ether0/data blocks, so a second
 # thread of netd (rx_thread, lib/thread.ad) reads it into `rf` and hands
 # each frame over with a semaphore (until 2026-12-03 a helper process,
@@ -53,6 +62,7 @@
 
 from board.progs import NET_NCONN, NET_TXBUF, NET_RXBUF, NET_NQ, NET_DNSC
 from lib.thread import thr_start, semacquire, semrelease
+from lib.crypto.chacha import ccp_seal, ccp_open, ccp_length
 
 extern def sys_open(path: Ptr[uint8]) -> int32
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
@@ -151,9 +161,22 @@ class Conn:
     nrx: uint32                 # bytes received (statistics)
     ntx: uint32                 # bytes sent
     nrtx: uint32                # retransmissions
+    # a raw stream's record layer (docs/9p.md, "Encryption between machines")
+    sealed: uint32              # 0 plain; 1 `seal hold`: the exchange's bytes in the clear, the rest waits; 2 `seal keys`: records
+    rclear: uint32              # bytes that may still be handed to the program in the clear
+    tclear: uint32              # ... and taken from it
+    rdel: uint32                # bytes handed to the program so far
+    ttak: uint32                # ... and taken from it
+    rseq: uint32                # the number of the next record to arrive
+    tseq: uint32                # ... and of the next to send
+    rneed: uint32               # the record at the head of the receive buffer: its bytes in all (0: not known yet)
+    rplain: uint32              # opened bytes at the head of the receive buffer, for the program
 
 
 conns: Array[NET_NCONN, Conn]
+skeys: Array[NET_NCONN * 128, uint8]    # a sealed conversation's keys: 64 bytes for what it sends, 64 for what arrives
+SEAL_MAX: uint32 = 2048                 # the most a record holds (a whole one, with its 20 bytes, lies in the receive buffer)
+E_SEAL: uint32 = 5                      # a record that did not verify
 txb: Array[NET_NCONN * NET_TXBUF, uint8]
 rxb: Array[NET_NCONN * NET_RXBUF, uint8]
 
@@ -181,6 +204,7 @@ n_out: uint32 = 0
 n_bad: uint32 = 0
 n_dhcp: uint32 = 0
 n_rst: uint32 = 0
+n_sealbad: uint32 = 0           # records refused (each ended its conversation)
 
 # listeners: port, a command line (in lcmd), proto TCP
 NL: uint32 = 4
@@ -596,6 +620,10 @@ def cnew(proto: uint32) -> Ptr[Conn]:
             while k < sizeof(Conn):
                 b[k] = 0
                 k = k + 1
+            k = 0
+            while k < 128:
+                skeys[i * 128 + k] = 0          # no key of the conversation that had this place
+                k = k + 1
             c[0].used = 1
             c[0].proto = proto
             c[0].sfd = -1
@@ -687,6 +715,8 @@ def errname(e: uint32) -> Ptr[uint8]:
         return "connection reset by peer"
     if e == E_HANGUP:
         return "hangup"
+    if e == E_SEAL:
+        return "a record did not verify (changed, replayed or out of order)"
     return "closed"
 
 
@@ -1452,6 +1482,10 @@ def raw_in(c: Ptr[Conn]) -> uint32:
             stream_gone(c)
             return 1
         return 0
+    if c[0].sealed != 0 and c[0].tclear == 0:
+        return seal_in(c, room)
+    if c[0].sealed != 0 and room > c[0].tclear:
+        room = c[0].tclear                  # the exchange's bytes, and not one more, in the clear
     r: int64 = sys_read_nb(c[0].sfd, &cbuf_tx(cidx(c))[c[0].txlen], cast[uint64](room))
     if r < 0:
         stream_close(c)
@@ -1460,8 +1494,105 @@ def raw_in(c: Ptr[Conn]) -> uint32:
     if r == 0:
         return 0
     c[0].txlen = c[0].txlen + cast[uint32](r)
+    c[0].ttak = c[0].ttak + cast[uint32](r)
+    if c[0].sealed != 0:
+        c[0].tclear = c[0].tclear - cast[uint32](r)
     tcp_output(c, 0)
     return 1
+
+
+# The record layer of a raw stream (docs/9p.md, "Encryption between
+# machines"; lib/p9s.ad does the exchange in the program that holds the
+# stream and writes two lines to the conversation's ctl file):
+#   seal hold IN OUT    of this call, IN bytes arriving and OUT bytes sent
+#                       are the exchange's and travel in the clear; nothing
+#                       beyond them is handed to the program or taken from
+#                       it until the keys are there
+#   seal keys OUT IN    (64 bytes each, hex) from that byte on, what the
+#                       program writes is sent in records sealed with OUT
+#                       and what arrives is opened with IN
+# A record is SSH's chacha20-poly1305@openssh.com packet without its
+# padding: E(len[4]) E(data[len]) tag[16], 1 <= len <= SEAL_MAX, its nonce
+# the record's number in its direction (never sent; the two directions
+# have different keys).  One that does not verify under the next number
+# ends the conversation; so does the last number (2^32 - 1).
+
+# What the program wrote, sealed into the send buffer: one record of as
+# much as the buffer has room for.
+def seal_in(c: Ptr[Conn], room: uint32) -> uint32:
+    if c[0].sealed != 2 or room < 21:
+        return 0                            # no keys yet: it waits in the program's pipe
+    n: uint32 = room - 20
+    if n > SEAL_MAX:
+        n = SEAL_MAX
+    b: Ptr[uint8] = &cbuf_tx(cidx(c))[c[0].txlen]
+    r: int64 = sys_read_nb(c[0].sfd, &b[4], cast[uint64](n))
+    if r < 0:
+        stream_close(c)
+        stream_gone(c)
+        return 1
+    if r == 0:
+        return 0
+    n = cast[uint32](r)
+    p32(b, n)
+    ccp_seal(&skeys[cidx(c) * 128], c[0].tseq, b, cast[uint64](n))
+    c[0].txlen = c[0].txlen + n + 20
+    c[0].ttak = c[0].ttak + n
+    c[0].tseq = c[0].tseq + 1
+    tcp_output(c, 0)
+    if c[0].tseq == 0xFFFFFFFF:
+        # no number is used twice, and there is no new key: the end
+        stream_close(c)
+        stream_gone(c)
+    return 1
+
+
+# A record that is not the next one, whole and unchanged: the conversation
+# ends here, for both sides.
+def seal_bad(c: Ptr[Conn]):
+    n_sealbad = n_sealbad + 1
+    if c[0].state > S_LISTEN and c[0].state != S_CLOSED:
+        tcp_seg(c, TH_RST | TH_ACK, c[0].snd_nxt, 0, 0)
+    c[0].rxlen = 0
+    c[0].rplain = 0
+    cabort(c, E_SEAL)
+
+
+# The head of the receive buffer of a sealed stream: the exchange's bytes
+# as they are, then records, each opened where it lies once it is whole.
+# Returns how many bytes at the head are the program's now (0: none yet),
+# or 0xFFFFFFFF when the conversation was ended.
+def seal_head(c: Ptr[Conn]) -> uint32:
+    b: Ptr[uint8] = cbuf_rx(cidx(c))
+    if c[0].rclear > 0:
+        if c[0].rxlen < c[0].rclear:
+            return c[0].rxlen
+        return c[0].rclear
+    if c[0].rplain > 0:
+        return c[0].rplain
+    if c[0].sealed != 2 or c[0].rxlen < 4:
+        return 0
+    k: Ptr[uint8] = &skeys[cidx(c) * 128 + 64]
+    if c[0].rneed == 0:
+        n: uint32 = ccp_length(k, c[0].rseq, b)
+        if n == 0 or n > SEAL_MAX or c[0].rseq == 0xFFFFFFFF:
+            seal_bad(c)
+            return 0xFFFFFFFF
+        c[0].rneed = n + 20
+    if c[0].rxlen < c[0].rneed:
+        return 0
+    dl: uint32 = c[0].rneed - 20
+    if ccp_open(k, c[0].rseq, b, cast[uint64](dl)) != 0:
+        seal_bad(c)
+        return 0xFFFFFFFF
+    # the data to the front; the tag behind it goes
+    mmove(b, &b[4], dl)
+    mmove(&b[dl], &b[dl + 20], c[0].rxlen - dl - 20)
+    c[0].rxlen = c[0].rxlen - 20
+    c[0].rseq = c[0].rseq + 1
+    c[0].rneed = 0
+    c[0].rplain = dl
+    return dl
 
 
 # A raw stream: received bytes to the program as far as its pipe has room
@@ -1469,8 +1600,13 @@ def raw_in(c: Ptr[Conn]) -> uint32:
 def raw_out(c: Ptr[Conn]) -> uint32:
     got: uint32 = 0
     b: Ptr[uint8] = cbuf_rx(cidx(c))
-    if c[0].rxlen > 0:
-        w: int64 = sys_write_nb(c[0].sfd, b, cast[uint64](c[0].rxlen))
+    have: uint32 = c[0].rxlen               # bytes at the head that are the program's
+    if c[0].sealed != 0:
+        have = seal_head(c)
+        if have == 0xFFFFFFFF:
+            return 1
+    if have > 0:
+        w: int64 = sys_write_nb(c[0].sfd, b, cast[uint64](have))
         if w < 0:
             stream_close(c)
             stream_gone(c)
@@ -1479,14 +1615,26 @@ def raw_out(c: Ptr[Conn]) -> uint32:
             n: uint32 = cast[uint32](w)
             mmove(b, &b[n], c[0].rxlen - n)
             c[0].rxlen = c[0].rxlen - n
+            c[0].rdel = c[0].rdel + n
+            if c[0].sealed != 0:
+                if c[0].rclear > 0:
+                    c[0].rclear = c[0].rclear - n
+                else:
+                    c[0].rplain = c[0].rplain - n
+            have = have - n
             got = 1
             if c[0].state > S_SYNRCVD:
                 wn: uint32 = win(c)
                 if wn > c[0].adv and (wn - c[0].adv >= c[0].mss or wn - c[0].adv >= NET_RXBUF / 2):
                     tcp_seg(c, TH_ACK, c[0].snd_nxt, 0, 0)      # the window has opened
-    if c[0].rxlen == 0 and ((c[0].flags & F_RXFIN) != 0 or c[0].state == S_CLOSED or c[0].state == S_TIMEW):
+    # (a sealed stream: what is left when the peer is done and no whole
+    # record lies there is a record cut short, which nobody gets)
+    if (c[0].rxlen == 0 or (c[0].sealed != 0 and have == 0 and got == 0)) and ((c[0].flags & F_RXFIN) != 0 or c[0].state == S_CLOSED or c[0].state == S_TIMEW):
         # a pipe cannot be half closed: what the program wrote by now is
         # sent, then the stream ends (its reader sees the end of file)
+        if c[0].sealed != 0 and c[0].rxlen > 0:
+            n_sealbad = n_sealbad + 1       # a record cut short: counted with the refused ones
+            c[0].rxlen = 0
         raw_in(c)
         if c[0].sfd >= 0:
             stream_close(c)
@@ -1958,6 +2106,8 @@ def ftext(q: uint32):
         t_u(n_bad)
         t_s(" resets ")
         t_u(n_rst)
+        t_s(" records refused ")
+        t_u(n_sealbad)
         t_c(10)
         li: uint32 = 0
         while li < NL:
@@ -1999,6 +2149,10 @@ def ftext(q: uint32):
             t_s(" stream")
             if c[0].raw != 0:
                 t_s(" raw")
+            if c[0].sealed == 1:
+                t_s(" sealed (no keys yet)")
+            if c[0].sealed == 2:
+                t_s(" sealed")
         if c[0].err != E_NONE:
             t_s(" (")
             t_s(errname(c[0].err))
@@ -2079,9 +2233,77 @@ def data_read(c: Ptr[Conn], tag: uint32, cnt: uint32) -> uint32:
     return 1
 
 
+def shexv(c: uint8) -> uint32:
+    if c >= 48 and c <= 57:
+        return cast[uint32](c - 48)
+    if c >= 97 and c <= 102:
+        return cast[uint32](c - 87)
+    return 99
+
+
+def seal_ctl(c: Ptr[Conn], d: Ptr[uint8], n: uint32) -> Ptr[uint8]:
+    # "seal hold IN OUT" or "seal keys OUT IN"; 0, or why not
+    if c[0].proto != P_TCP or c[0].raw == 0 or c[0].sfd < 0:
+        return "seal: a raw TCP stream only"
+    if n >= 12 and word(d, 5, "hold") != 0 and n < 40:
+        l: Array[40, uint8]
+        cpy(&l[0], d, n)
+        l[n] = 0
+        i: uint32 = skipsp(&l[0], 9)
+        if isdig(l[i]) == 0:
+            return "seal hold: want two numbers"
+        nin: uint32 = pnum(&l[0], &i)
+        i = skipsp(&l[0], i)
+        if isdig(l[i]) == 0:
+            return "seal hold: want two numbers"
+        nout: uint32 = pnum(&l[0], &i)
+        if c[0].sealed != 0:
+            return "seal hold: said before"
+        if c[0].rdel > nin or c[0].ttak > nout:
+            # more than the exchange's bytes have passed in the clear already
+            return "seal hold: too late (bytes beyond the exchange have passed)"
+        c[0].rclear = nin - c[0].rdel
+        c[0].tclear = nout - c[0].ttak
+        c[0].sealed = 1
+        return cast[Ptr[uint8]](0)
+    if n >= 266 and word(d, 5, "keys") != 0:
+        if c[0].sealed != 1:
+            return "seal keys: no `seal hold` before, or keys given already"
+        k: Ptr[uint8] = &skeys[cidx(c) * 128]
+        j: uint32 = 0
+        while j < 128:
+            o: uint32 = 10 + 2 * j
+            if j >= 64:
+                o = o + 1                   # the space between the two keys
+            a: uint32 = shexv(d[o])
+            b: uint32 = shexv(d[o + 1])
+            if a > 15 or b > 15 or d[138] != 32:
+                while j > 0:
+                    j = j - 1
+                    k[j] = 0
+                return "seal keys: want two keys of 128 hex digits"
+            k[j] = cast[uint8](a * 16 + b)
+            j = j + 1
+        c[0].rseq = 0
+        c[0].tseq = 0
+        c[0].rneed = 0
+        c[0].rplain = 0
+        c[0].sealed = 2
+        return cast[Ptr[uint8]](0)
+    return "seal: hold IN OUT, or keys OUT IN"
+
+
 def ctl_write(c: Ptr[Conn], tag: uint32, d: Ptr[uint8], n: uint32) -> uint32:
     line: Array[96, uint8]
     cnt: uint32 = n
+    if n >= 5 and d[0] == 115 and d[1] == 101 and d[2] == 97 and d[3] == 108 and d[4] == 32:      # "seal "
+        why: Ptr[uint8] = seal_ctl(c, d, n)
+        if cast[uint64](why) != 0:
+            r_err(tag, why)
+            return 1
+        s32(&p9out[7], cnt)
+        r_send(119, tag, 4)
+        return 1
     if n > 95:
         n = 95
     cpy(&line[0], d, n)

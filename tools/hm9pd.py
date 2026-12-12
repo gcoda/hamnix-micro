@@ -7,8 +7,19 @@ serial line, with 9P2000.  Python standard library only.
     hm9pd.py --tty /dev/ttyUSB1 DIR          a serial port wired to the device
     hm9pd.py --unix PATH DIR                 a Unix socket (an emulator's port)
     hm9pd.py --tcp HOST:PORT DIR             a TCP socket
-    hm9pd.py --listen [ADDR:]PORT DIR        wait for TCP calls (each served on
-                                             its own, until Ctrl-C): a device's mount
+    hm9pd.py --listen [ADDR:]PORT --key KEYFILE DIR
+                                             wait for TCP calls (each served on
+                                             its own, until Ctrl-C): a device's
+                                             mount.  Encrypted ("hamnix-9ps v1",
+                                             docs/9p.md): KEYFILE is this
+                                             server's ed25519 key (an OpenSSH
+                                             private key file without a
+                                             passphrase: ssh-keygen -t ed25519
+                                             -N '' -f KEYFILE), which a device
+                                             keeps from its first mount on
+    hm9pd.py --listen [ADDR:]PORT --plaintext DIR
+                                             ... in the clear (a device's
+                                             `mount -P`; Linux's own 9P client)
 
 On the device, with that line as a device file (/dev/eia1 on the QEMU
 boards; docs/9p.md):
@@ -30,7 +41,11 @@ name that would lead outside it does not exist); the attach's tree name
 "Authentication": the device signs with /etc/ssh/id_ed25519) with a key
 listed in FILE (authorized_keys lines: ssh-ed25519 AAAA... comment); the
 signature is checked by `ssh-keygen -Y verify`.  Without it Tauth is
-answered "authentication is not required".  Runs until the line closes or
+answered "authentication is not required".  On an encrypted connection the
+signature is the scheme's v2: it names the connection (its exchange hash),
+so it is good for no other.  Encryption needs Python's `cryptography`
+package (tools/hm9psec.py); without it --listen says so and stops unless
+--plaintext is given.  Runs until the line closes or
 Ctrl-C (--listen: until Ctrl-C).
 """
 import base64
@@ -98,6 +113,9 @@ class Auth:
 class Server:
     def __init__(self, tr, root, readonly=False, msize=8192, devices=None):
         self.tr = tr
+        # an encrypted connection (hm9psec.Sealed): its exchange hash, which
+        # the authentication's v2 signs; None: v1
+        self.bind = getattr(tr, "H", None)
         self.root = os.path.realpath(root)
         self.readonly = readonly
         self.maxmsize = msize
@@ -155,11 +173,14 @@ class Server:
     def auth_io(self, t, b):
         fid, off, count = struct.unpack_from("<IQI", b, 0)
         a = self.auths[fid]
+        v = b"v2" if self.bind else b"v1"
         if t == 116:
-            ch = b"hamnix-9p ed25519 v1 " + a.nonce + b"\n"
+            ch = b"hamnix-9p ed25519 " + v + b" " + a.nonce + b"\n"
             d = ch[off:off + count]
             return struct.pack("<I", len(d)) + d
-        msg = b"hamnix-9p auth v1\n" + a.nonce + b"\n" + a.uname + b"\n" + a.aname + b"\n"
+        msg = b"hamnix-9p auth " + v + b"\n" + a.nonce + b"\n" + a.uname + b"\n" + a.aname + b"\n"
+        if self.bind:
+            msg += self.bind.hex().encode() + b"\n"
         a.ok = verify_sshsig(self.devices, msg, b[16:16 + count])
         if not a.ok:
             raise OSError("auth: the key is not one of the allowed devices, or the signature does not match")
@@ -347,7 +368,12 @@ class Server:
         """Until the line closes.  Returns the number of requests served."""
         while True:
             try:
-                size, t, tag = struct.unpack("<IBH", self.tr.read_exact(7, 1e9))
+                hdr = self.tr.read_exact(7, 1e9)
+                if self.requests == 0 and hdr == b"hamnix-":
+                    # an encrypting caller ("hamnix-9ps v1") reached this plain
+                    # server: the end of the call tells it at once
+                    return self.requests
+                size, t, tag = struct.unpack("<IBH", hdr)
                 if size < 7 or size > 65536:
                     continue                    # noise on the line: look for the next header
                 body = self.tr.read_exact(size - 7, 30)
@@ -393,17 +419,47 @@ def main(argv):
         i = argv.index("--devices")
         devices = argv[i + 1]
         del argv[i:i + 2]
+    plain = "--plaintext" in argv
+    argv = [a for a in argv if a != "--plaintext"]
+    keyfile = None
+    if "--key" in argv:
+        i = argv.index("--key")
+        keyfile = argv[i + 1]
+        del argv[i:i + 2]
     if len(argv) != 3 or argv[0] not in ("--tty", "--unix", "--tcp", "--listen") or not os.path.isdir(argv[2]):
         raise SystemExit(__doc__)
+    if argv[0] != "--listen" and (plain or keyfile):
+        raise SystemExit("hm9pd: --key and --plaintext are for --listen (a serial line is not encrypted)")
     if argv[0] == "--listen":
         import threading
+        import hm9psec
+        key = None
+        if not plain:
+            if not keyfile:
+                raise SystemExit("hm9pd: --listen is encrypted: name this server's key with --key KEYFILE "
+                                 "(ssh-keygen -t ed25519 -N '' -f KEYFILE makes one), or give --plaintext")
+            try:
+                key = hm9psec.load_private(keyfile)
+            except hm9psec.SecError as e:
+                raise SystemExit("hm9pd: %s" % e)
+            sys.stderr.write("hm9pd: this server's key: %s\n" % hm9psec.keyline(key[1]))
         ls = listen_tcp(argv[1])
         served = [0]
 
         def one(sk):
             tr = hm9p.Transport(sk.fileno(), sk.fileno())
             tr.sock = sk
-            served[0] += Server(tr, argv[2], ro, devices=devices).serve()
+            if key is not None:
+                try:
+                    tr, _ = hm9psec.wrap_server(tr, key, b"9")
+                except (hm9psec.SecError, hm9p.P9Error, OSError) as e:
+                    sys.stderr.write("hm9pd: %s\n" % e)
+                    tr.close()
+                    return
+            try:
+                served[0] += Server(tr, argv[2], ro, devices=devices).serve()
+            except hm9psec.SecError as e:
+                sys.stderr.write("hm9pd: %s\n" % e)
             tr.close()
         try:
             while True:
