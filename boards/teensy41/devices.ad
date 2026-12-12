@@ -61,6 +61,9 @@ from soc.imxrt1062.mqs import mqs_init, mqs_start, mqs_stop, MQS_BLOCK, MQS_RATE
 from drivers.audio.audio import audio_init, audio_fill
 from soc.imxrt1062.trng import trng_init, trng_rd
 from drivers.rtc.snvsdev import snvs_start
+from soc.imxrt1062.progflash import progflash_start, pf_flush_fn, pf_flush_set
+from soc.imxrt1062.soc import dcache_inval_dma, icache_invalidate
+from kernel.rt import rt_memcpy
 from fs.devtree import devtree_add
 
 extern def __audio_mem_start()
@@ -187,6 +190,26 @@ def _audio_start():
     kputs(" frames of ring in ITCM: /dev/audio\n")
 
 
+# The code that runs while the flash chip cannot be read (section .ramfunc,
+# boards/teensy41/link.ld: soc/imxrt1062/flexnor.c) copied from the image to
+# its place in ITCM.  Before the flash device is registered.
+extern def __ramfunc_start()
+extern def __ramfunc_end()
+extern def __ramfunc_load()
+
+
+def t41_ramfunc_load():
+    rt_memcpy(cast[uint64](&__ramfunc_start), cast[uint64](&__ramfunc_load), cast[uint64](&__ramfunc_end) - cast[uint64](&__ramfunc_start))
+    icache_invalidate()
+
+
+# After a program or an erase: the data cache's copies of that part of the
+# chip are thrown away (it is read in place, through the cache).
+def _pf_uncache(addr: uint64, n: uint64) -> int32:
+    dcache_inval_dma(addr, n)
+    return 0
+
+
 # Device files of this board beyond the ones every board has: the I2C
 # controller behind /dev/i2c/0 (drivers/devfiles.ad), /dev/screen/* while
 # the panel runs (drivers/display/ccon.ad), /dev/audio and /dev/audioctl,
@@ -195,6 +218,12 @@ def board_devices_start() -> int32:
     _audio_start()
     trng_init()
     devtree_add("random", cast[uint64](&trng_rd), 0, 0)
+    # the flash device: the chip's last 252 KB (the kernel then looks there
+    # for a flash file system, drivers/flash/flashfs.ad: /n/flash, /etc)
+    t41_ramfunc_load()
+    pf_flush_fn = _pf_uncache
+    pf_flush_set = 1
+    progflash_start()
     # the on-chip clock: the system clock is set from it if it holds a
     # time, and it is set whenever the system clock is; /dev/rtc
     if snvs_start() != 0:

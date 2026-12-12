@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the last 252 KB of the Teensy 4.1's flash chip as the
+# system's flash device (drivers/flash/flash.ad), where the flash file
+# system keeps /etc (docs/flash.md, "The Teensy 4.1"; 2026-12-12).
+#
+# The chip holds the system's image, which runs in place from it, and PJRC's
+# loader erases what it writes over.  PJRC's layout leaves the chip's top to
+# a program's own data: the program area is 7936 KB (0x000000..0x7BFFFF;
+# boards/teensy41/link.ld), above it lie 63 sectors of 4 KB that Teensyduino
+# uses for its EEPROM emulation (0x7C0000..0x7FEFFF), and the last sector
+# (0x7FF000) belongs to the bootloader's restore image.  The device this
+# file registers is exactly those 63 sectors: address 0 of the device is
+# 0x7C0000 of the chip.
+#
+#   read      the chip is memory at 0x60000000 (it is executed in place):
+#             a read is a copy from there.  pf_read_fn replaces it where
+#             there is no such memory (the emulator's tests: the model's).
+#   program,  soc/imxrt1062/flexnor.c, which runs from RAM with interrupts
+#   erase     masked until the chip is idle (up to 0.4 s for an erase, about
+#             a millisecond for a page: the clock's ticks of that time are
+#             late, sound stops).  Then the data cache's lines of the range
+#             are thrown away (pf_flush_fn: the board's).
+#
+# NOTHING OUTSIDE THE REGION IS EVER WRITTEN.  Three checks, each on its
+# own: drivers/flash/flash.ad refuses an address past the device's size;
+# this file refuses a range that is not inside [0, PF_SIZE) before it adds
+# the region's start; flexnor.c refuses a chip address outside
+# [0x7C0000, 0x7FF000) with constants of its own.
+# UNTESTED ON HARDWARE (tests/imxrt/models/flexnor_model.ad only).  What
+# must be looked at on a board before this is trusted is in docs/flash.md.
+
+from drivers.flash.flash import flash_register
+
+extern "C" def flexnor_op(op: uint32, addr: uint32, data: Ptr[uint8], n: uint32) -> int32
+
+PF_LO: uint32 = 0x7C0000            # unchecked: PJRC's layout: the end of the 7936 KB program area (imxrt1062_t41.ld)
+PF_HI: uint32 = 0x7FF000            # unchecked: PJRC's layout: the last 4 KB sector is the bootloader's
+PF_SIZE: uint32 = 0x3F000           # unchecked: 63 sectors of 4 KB
+PF_SECTOR: uint32 = 4096            # unchecked: W25Q64JV data sheet, the 20h erase
+PF_PAGE: uint32 = 256               # unchecked: W25Q64JV data sheet, the page program
+PF_XIP: uint64 = 0x60000000         # unchecked: = FlexSPI_AMBA_BASE (checked by check_boot.py's map)
+
+pf_read_fn: Fn[int32, uint32, Ptr[uint8], uint32]       # (chip address, buffer, bytes)
+pf_read_set: uint32 = 0
+pf_flush_fn: Fn[int32, uint64, uint64]                  # (memory address, bytes): forget cached copies
+pf_flush_set: uint32 = 0
+pf_refused: uint32 = 0              # requests this file refused (a range outside the device)
+pf_failed: uint32 = 0               # program or erase operations the chip did not do
+
+
+def _pf_in(addr: uint32, n: uint32) -> uint32:
+    if addr >= PF_SIZE or n > PF_SIZE - addr:
+        pf_refused = pf_refused + 1
+        return 0
+    return 1
+
+
+def _pf_flush(addr: uint32, n: uint32):
+    if pf_flush_set != 0:
+        f: Fn[int32, uint64, uint64] = pf_flush_fn
+        f(PF_XIP + cast[uint64](PF_LO + addr), cast[uint64](n))
+
+
+def _pf_read(addr: uint32, buf: Ptr[uint8], n: uint32) -> int32:
+    if _pf_in(addr, n) == 0:
+        return -22
+    if pf_read_set != 0:
+        f: Fn[int32, uint32, Ptr[uint8], uint32] = pf_read_fn
+        return f(PF_LO + addr, buf, n)
+    src: Ptr[volatile uint8] = cast[Ptr[volatile uint8]](PF_XIP + cast[uint64](PF_LO + addr))
+    i: uint32 = 0
+    while i < n:
+        buf[i] = src[i]
+        i = i + 1
+    return 0
+
+
+def _pf_prog(addr: uint32, buf: Ptr[uint8], n: uint32) -> int32:
+    if _pf_in(addr, n) == 0:
+        return -22
+    # a page at a time, from a copy on the stack: what is programmed must
+    # not itself be read from the chip (a constant of the image) while the
+    # chip takes the command
+    page: Array[256, uint8]
+    done: uint32 = 0
+    r: int32 = 0
+    while done < n and r == 0:
+        a: uint32 = addr + done
+        k: uint32 = PF_PAGE - (a % PF_PAGE)
+        if k > n - done:
+            k = n - done
+        i: uint32 = 0
+        while i < k:
+            page[i] = buf[done + i]
+            i = i + 1
+        r = flexnor_op(1, PF_LO + a, &page[0], k)
+        done = done + k
+    _pf_flush(addr, n)
+    if r != 0:
+        pf_failed = pf_failed + 1
+        return -5
+    return 0
+
+
+def _pf_erase(addr: uint32) -> int32:
+    if _pf_in(addr, PF_SECTOR) == 0 or (addr % PF_SECTOR) != 0:
+        return -22
+    r: int32 = flexnor_op(2, PF_LO + addr, cast[Ptr[uint8]](0), 0)
+    _pf_flush(addr, PF_SECTOR)
+    if r != 0:
+        pf_failed = pf_failed + 1
+        return -5
+    return 0
+
+
+def _pf_sync() -> int32:
+    return 0                            # (every operation waits for the chip itself)
+
+
+# Register the device.  The board has put flexnor.c's code in RAM before.
+def progflash_start():
+    flash_register("program flash, the last 252 KB", PF_SIZE, PF_SECTOR, PF_PAGE, 0, _pf_read, _pf_prog, _pf_erase, _pf_sync)

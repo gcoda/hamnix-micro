@@ -35,6 +35,13 @@
 #  9c. the on-chip clock keeps the time across a restart: the kit's image
 #      with the SNVS model, whose battery the test carries from one
 #      emulator to the next                                    (rtc_test.py)
+#  9d. a flash /etc: the flash file system in the last 252 KB of the chip
+#      the image runs from.  The driver and the C code that programs and
+#      erases the chip, against a model of FlexSPI1 and the chip (flexnor.sh);
+#      the linked image's code in RAM calls and reads nothing outside
+#      itself (check_ramfunc.py, after step 4); the kit's image with the
+#      driver over the model, the chip kept from one emulator to the next
+#                                                              (etc_test.py)
 #  10. what playback costs, in instructions under -icount     (audioload.sh)
 #  11. the USB device controller driver against the register model of the
 #      RT1062's controller: register level, the test playing core and
@@ -112,9 +119,11 @@ rwpi() {
 step boot python3 -I tests/imxrt/check_boot.py $B/hmicro.elf $B/hmicro.bin $B/hmicro.hex $NXP $PJ_BOOT
 step rwpi rwpi
 step t41flash python3 -I tests/imxrt/t41flash_test.py $B/hmicro.elf $B/hmicro.hex
+step ramfunc python3 -I tests/imxrt/check_ramfunc.py $B/hmicro.elf
 step usdhc_qemu bash tests/imxrt/usdhc_qemu.sh
 [ -f tests/imxrt/drvtest.sh ] && step drvtest bash tests/imxrt/drvtest.sh
 step pwrtest bash tests/imxrt/pwrtest.sh
+step flexnor bash tests/imxrt/flexnor.sh
 step kittest bash tests/imxrt/kittest.sh
 [ -f tests/imxrt/t41mem.sh ] && step t41mem bash tests/imxrt/t41mem.sh
 step t41mem_psram env T41_PSRAM_MB=7 bash tests/imxrt/t41mem.sh
@@ -124,6 +133,11 @@ step t41subshell python3 -I tests/shell/subshell_test.py --elf build/imxrt/t41me
 step kitsys bash tests/imxrt/kitsys.sh
 step kitboot5 bash tests/imxrt/kitboot5.sh
 step rtc python3 -I tests/imxrt/rtc_test.py build/imxrt/kitsys $B
+etcsys() {
+    KITSYS_TAG=etcsys KITSYS_FLASH=1 KITSYS_SESSION=tests/imxrt/etcsys_session.sh bash tests/imxrt/kitsys.sh > $LOG/etcsys-build.log 2>&1 || { echo "FAIL: the image with the flash region driver was not built or did not boot ($LOG/etcsys-build.log)"; return 1; }
+    python3 -I tests/imxrt/etc_test.py build/imxrt/etcsys $B
+}
+step etc etcsys
 step audioload bash tests/imxrt/audioload.sh
 step usbdc bash tests/imxrt/usbdctest.sh
 step usbsys bash tests/imxrt/usbsys.sh

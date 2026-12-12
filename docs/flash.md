@@ -51,8 +51,8 @@ flash0        /n/flash     norfs  rw  2024K, free 2000K
 Which board has what: the QEMU boards (`qemu-mps2`, `qemu-m4`) a 1 MB chip
 model in RAM (blank at every start unless the emulator is given an image:
 `-device loader,file=chip.img,addr=0x20100000`); the Feather nRF52840 its
-2 MB chip; the Teensy 4.1 none (`/dev/flash` does not exist there and
-`mkflashfs` says so).
+2 MB chip; the Teensy 4.1 the last 252 KB of the chip its image runs from
+(since 2026-12-12, emulator-tested only: section 10).
 
 ## 2. Using it
 
@@ -569,6 +569,133 @@ In this order. Steps 1 to 4 write nothing to the chip.
 
 Report what steps 2 to 4 print whatever happens; they are what tells
 whether the driver's reading of the peripheral is right.
+
+## 10. The Teensy 4.1: a flash `/etc` in the chip the system runs from
+
+Status: **emulator-tested only (2026-12-12). Nothing of this section has
+run on a board**, and it writes to the chip that holds the system's image,
+so read "What must be looked at on a board" before the first `mkflashfs`
+there.
+
+**Why.** The Teensy's `/etc` was memory: the default runlevel had to live on
+the card, and `/etc/ssh/host_ed25519`, the device's host key, was made anew
+at every boot, so ssh and the encrypted 9P tools of a PC refused the
+"changed" key after each restart. Now:
+
+```
+hamsh$ mkflashfs                # once per board: the file system in the chip's last 252 KB
+hamsh$ mkdir /n/flash/etc       # ... and the directory that makes /etc last
+hamsh$ halt                     # (or restart: the convention is applied at boot)
+...
+hamsh$ init default 5           # writes /etc/runlevel: on the flash
+hamsh$ echo 'CST6CDT,M3.2.0,M11.1.0' > /dev/timezone     # kept in /etc/timezone: on the flash
+```
+
+and `/etc/hamsh.rc`, `/etc/usb.conf`, `/etc/net.conf`, `/etc/ssh/*` (the
+host key, `authorized_keys`, `known_hosts`) written from then on are the
+flash's, as on the QEMU boards (section 2: `/n/flash/etc` is searched
+before `/etc` and takes new files). **Private keys are on the chip, not on
+the removable card.** `/home` stays where it was (the card's `/sd/home`, or
+memory): the flash has no `home` directory unless you make one, and 252 KB
+is small (`mkdir /n/flash/home` would move `/home` there at the next boot).
+
+**Where.** The one flash chip (a W25Q64JV, 8 MB, on FlexSPI1) holds the
+image, which executes in place, and PJRC's loader erases what it writes
+over. PJRC's layout leaves the top of the chip to a program's own data:
+
+| Chip addresses | What | Who writes it |
+|--|--|--|
+| `0x000000`..`0x7BFFFF` (7936 KB) | the program area: this system's image (`boards/teensy41/link.ld`: `FLASH`, 7936 KB; the link fails if the image passes `0x7C0000`) | the loader |
+| `0x7C0000`..`0x7FEFFF` (252 KB, 63 sectors of 4 KB) | where Teensyduino keeps its EEPROM emulation; here **the flash file system** (`/n/flash`) | this system |
+| `0x7FF000`..`0x7FFFFF` (4 KB) | the bootloader's restore image | never this system |
+
+The device the file system sees is exactly the 63 sectors
+(`soc/imxrt1062/progflash.ad`; `cat /dev/flashctl`: 258048 bytes).
+
+**Nothing outside the region is ever written**, by three checks that do not
+depend on each other: the flash layer refuses an address past the device's
+size; the driver refuses a range outside `[0, 0x3F000)` before it adds the
+region's start; and the code that sends the chip's commands
+(`soc/imxrt1062/flexnor.c`) refuses a chip address outside `[0x7C0000,
+0x7FF000)` with constants of its own, before it writes a register. The
+tests call each layer past the one above it.
+
+**How the chip is written while the system runs from it.** While the chip
+programs or erases it answers no read, so no instruction may be fetched
+from it. The program and erase commands are a C function linked into RAM
+(ITCM, 1.6 KB above the sound's memory; copied there at boot) that masks
+interrupts, sends the command through FlexSPI's IP command interface (look-up
+sequence 15, rewritten per command; the boot ROM's read sequence is not
+touched), reads the chip's status until it is idle, empties FlexSPI's read
+buffers and unmasks. The order of register accesses is that of PJRC's
+EEPROM code, which does the same on every Teensy 4. A page program takes
+about a millisecond, **a sector erase 45 ms as a rule and up to 0.4 s, with
+interrupts off**: the clock's ticks of that time come late and sound stops
+for it. norfs appends, so erases are rare (a format of a used chip: 63 of
+them).
+
+**A new image and the flash file system.** The region is not part of the
+image (the `.hex` has no byte there). Whether a file system survives an
+upload depends on what the loader erases:
+PJRC documents that the EEPROM area is kept across uploads, and it is this
+area. **That is not proven here** (an emulator has no loader). If it turned
+out false for some loader, the best alternative is the one the kernel
+already has: `/sd/etc` on the card for what is not secret (`init default`
+falls back to it), and the host key lost at each upload (never at a
+restart).
+What the 15-second "restore" (holding the program button) does is erase
+the whole chip: the file system is gone after it, as Teensyduino's EEPROM
+is.
+
+**What must be looked at on a board**, in this order (the main session;
+nothing is written to the chip before step 4):
+
+1. Boot the new image. The line `flash: program flash, the last 252 KB,
+   252 KB: not mounted (...)` must appear, and nothing else must change
+   (this boot only reads the chip as memory; no command is sent to it).
+   `cat /dev/flashctl` then `echo check > /dev/flashctl ; cat /dev/flashctl`
+   says whether the region is blank (`content blank`) or holds something
+   (an Arduino sketch's EEPROM data: then decide whether it may go).
+2. `hm9p get /dev/flash region-before.img` on the PC: a copy of the 252 KB
+   (expect all `FF` on a board that never ran a sketch using EEPROM).
+3. Note `cat /proc/version` and `cat /proc/uptime`: the system that runs
+   now is what must still run after the next steps.
+4. `mkflashfs` (programs a few pages; if the system hangs here the code in
+   RAM or the command sequence is wrong: press the program button and load
+   the previous image; nothing outside the region can have been written if
+   the three checks hold, and the image is still what the loader wrote).
+   Then `mkdir /n/flash/etc ; echo hello > /n/flash/note ; cat /n/flash/note`,
+   `cat /dev/flashctl` (`io: ... errors 0`), `hm9p get /dev/flash
+   region-after.img` and `tools/norfs.py check region-after.img` on the PC.
+5. Restart (`halt`, or the power): `cat /n/flash/note`; the system boots
+   as before (the image was not damaged).
+6. **The loader:** upload the same image again with `make BOARD=teensy41
+   flash` (tools/t41flash.py, teensy_loader_cli), boot, `cat /n/flash/note`.
+   Then with PJRC's graphical Teensy Loader, if it is used. Then upload an
+   image that is a different size (any other build). If the note is there
+   each time, the region survives uploads.
+7. `init default 3`, restart, `init default`: says `/etc/runlevel` on the
+   flash. `ssh` to the device twice across a restart: the host key is the
+   same (no "host key changed").
+8. Sound: play a file and `echo x > /n/flash/t` meanwhile: a click of a
+   millisecond is expected; `mkflashfs -f` (63 erases, each up to 0.4 s with
+   interrupts off) is not for when something plays.
+
+**Tests** (emulators): `tests/imxrt/flexnor.sh` (the driver and the very C
+source that runs on the board, compiled so that its register accesses go
+to a model of FlexSPI1 and the chip: 19 checks, the refusals of each layer
+among them, a chip that never becomes idle); `tests/imxrt/check_ramfunc.py`
+(the linked Teensy image: the code in RAM calls and reads nothing outside
+its section, names no device but FlexSPI1, holds the region's two
+bounds); `tests/imxrt/etc_test.py` (the kit's system image with the driver
+over the model, the chip's region kept from one emulator to the next: a
+blank chip left alone, `mkflashfs`, `/etc` on the flash, the runlevel, the
+start-up script and a key file across restarts, a chip with foreign content
+left byte for byte, `tools/norfs.py` on the saved chips; the model counts
+any command outside the region, any register access with interrupts on
+during an operation, any read of the chip while it is busy: all zero).
+What the model cannot show: the real controller's timing, the chip's real
+busy times, the loader.
 
 ## Run on the real Feather, 2026-11-28
 

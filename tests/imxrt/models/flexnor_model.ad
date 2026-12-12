@@ -1,0 +1,303 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Model of FlexSPI1 with the Teensy 4.1's flash chip (a W25Q64JV) behind it,
+# as far as programming and erasing the chip goes
+# (soc/imxrt1062/flexnor.c, soc/imxrt1062/progflash.ad).  My reading of the
+# RT1060 reference manual's FlexSPI chapter and the chip's data sheet; not
+# an independent oracle.
+#
+# The controller:
+#   LUTKEY / LUTCR   the look-up table takes writes only after the key
+#                    0x5AF05AF0 and LUTCR UNLOCK (mfn_locked_writes counts
+#                    the others); a write to any sequence but 15 is counted
+#                    in mfn_lut_other (sequence 0 is how the system's own
+#                    code is read: it must never change)
+#   IPCR0, IPCR1     the address, and sequence << 16 | data bytes
+#   IPCMD TRG        runs the sequence: CMD_SDR, then RADDR_SDR 24,
+#                    WRITE_SDR or READ_SDR as it says.  IPCMDDONE is set
+#                    mfn_lag reads of INTR later; a program command with
+#                    data is not done before all its bytes were pushed
+#   TFDR0, TFDR1     staged; writing 1 to INTR's IPTXWE pushes the eight
+#                    bytes into the transmit FIFO
+#   RFDR0            what the last READ_SDR read
+#   IPRXFCR, IPTXFCR bit 0 empties a FIFO
+#   MCR0 SWRESET     clears itself; counted (mfn_purges): the AHB read
+#                    buffers are thrown away
+# The chip:
+#   06h  write enable (the latch is cleared by the program or erase that
+#        follows, as the chip does)
+#   02h  page program: without the latch nothing happens (mfn_no_wel); the
+#        bytes are ANDed in, the address wraps inside its 256-byte page
+#   20h  sector erase: the 4 KB sector to FF
+#   05h  status: bit 0 busy for mfn_busy readings after a program or an
+#        erase, bit 1 the latch
+#   anything else is counted in mfn_bad.
+# What is watched for the tests:
+#   mfn_outside    a program or erase that touches a byte outside
+#                  [0x7C0000, 0x7FF000): the driver must never send one
+#   mfn_irq_on     a register access while a program or erase is under way
+#                  (from its write enable to the status that says idle and
+#                  the SWRESET after it) with interrupts not masked
+#   mfn_fetch      a read of the chip's memory (mfn_read) while it is busy
+# Memory: only the region is kept, mfn_mem (0x3F000 bytes), which a system
+# test puts where the emulator's memory is kept from one run to the next.
+
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+
+MFN_LO: uint32 = 0x7C0000
+MFN_HI: uint32 = 0x7FF000
+
+mfn_mem: Ptr[uint8]
+mfn_lut: Array[64, uint32]
+mfn_unlocked: uint32 = 0
+mfn_keyed: uint32 = 0
+mfn_locked_writes: uint32 = 0
+mfn_lut_other: uint32 = 0
+mfn_mcr0: uint32 = 0
+mfn_intr: uint32 = 0
+mfn_ipcr0: uint32 = 0
+mfn_ipcr1: uint32 = 0
+mfn_tfdr: Array[2, uint32]
+mfn_rfdr: uint32 = 0
+mfn_tx: Array[512, uint8]           # the transmit FIFO (a page and some)
+mfn_txn: uint32 = 0
+mfn_lag: uint32 = 2                 # INTR reads until a command is done
+mfn_left: uint32 = 0
+mfn_pending: uint32 = 0             # a command is running: 1 plain, 2 a program waiting for its data
+mfn_need: uint32 = 0                # ... bytes it still needs
+mfn_addr: uint32 = 0
+mfn_wel: uint32 = 0
+mfn_busy: uint32 = 3                # status readings a program or erase stays busy
+mfn_busy_left: uint32 = 0
+mfn_stuck: uint32 = 0               # 1: the chip stays busy for ever
+mfn_inop: uint32 = 0                # between a write enable and the purge after the chip is idle
+mfn_cmds: uint32 = 0
+mfn_progs: uint32 = 0
+mfn_erases: uint32 = 0
+mfn_purges: uint32 = 0
+mfn_bad: uint32 = 0
+mfn_no_wel: uint32 = 0
+mfn_outside: uint32 = 0
+mfn_irq_on: uint32 = 0
+mfn_fetch: uint32 = 0
+mfn_short: uint32 = 0               # a program that ended with fewer bytes pushed than it was to send
+
+
+def mfn_reset(mem: Ptr[uint8]):
+    mfn_mem = mem
+    i: uint32 = 0
+    while i < 64:
+        mfn_lut[i] = 0
+        i = i + 1
+    mfn_lut[0] = 0x0A1804EB             # (something that is not zero: the boot ROM's read sequence)
+    mfn_unlocked = 0
+    mfn_keyed = 0
+    mfn_locked_writes = 0
+    mfn_lut_other = 0
+    mfn_mcr0 = 0
+    mfn_intr = 0x40                     # IPTXWE: the transmit FIFO has room
+    mfn_ipcr0 = 0
+    mfn_ipcr1 = 0
+    mfn_rfdr = 0
+    mfn_txn = 0
+    mfn_lag = 2
+    mfn_left = 0
+    mfn_pending = 0
+    mfn_need = 0
+    mfn_wel = 0
+    mfn_busy = 3
+    mfn_busy_left = 0
+    mfn_stuck = 0
+    mfn_inop = 0
+    mfn_cmds = 0
+    mfn_progs = 0
+    mfn_erases = 0
+    mfn_purges = 0
+    mfn_bad = 0
+    mfn_no_wel = 0
+    mfn_outside = 0
+    mfn_irq_on = 0
+    mfn_fetch = 0
+    mfn_short = 0
+
+
+# The chip's memory as the system reads it in place: n bytes at chip
+# address addr (inside the region).  A read while the chip is busy is
+# counted and gives 0x00 bytes (the real chip gives no data at all).
+def mfn_read(addr: uint32, buf: Ptr[uint8], n: uint32):
+    i: uint32 = 0
+    if mfn_busy_left != 0 or mfn_pending != 0:
+        mfn_fetch = mfn_fetch + 1
+        while i < n:
+            buf[i] = 0
+            i = i + 1
+        return
+    while i < n:
+        a: uint32 = addr + i
+        if a >= MFN_LO and a < MFN_HI:
+            buf[i] = mfn_mem[a - MFN_LO]
+        else:
+            buf[i] = 0xFF
+        i = i + 1
+
+
+def _mfn_watch():
+    if mfn_inop == 0:
+        return
+    m: uint32 = cpu_irq_save()
+    cpu_irq_restore(m)
+    if m == 0:
+        mfn_irq_on = mfn_irq_on + 1
+
+
+def _mfn_program():
+    n: uint32 = mfn_ipcr1 & 0xFFFF
+    if mfn_wel == 0:
+        mfn_no_wel = mfn_no_wel + 1
+        return
+    mfn_wel = 0
+    mfn_progs = mfn_progs + 1
+    if mfn_txn < n:
+        mfn_short = mfn_short + 1
+        n = mfn_txn
+    page: uint32 = mfn_addr & 0xFFFFFF00
+    i: uint32 = 0
+    while i < n:
+        a: uint32 = page | ((mfn_addr + i) & 0xFF)
+        if a < MFN_LO or a >= MFN_HI:
+            mfn_outside = mfn_outside + 1
+        else:
+            mfn_mem[a - MFN_LO] = mfn_mem[a - MFN_LO] & mfn_tx[i]
+        i = i + 1
+    mfn_busy_left = mfn_busy
+
+
+def _mfn_erase():
+    if mfn_wel == 0:
+        mfn_no_wel = mfn_no_wel + 1
+        return
+    mfn_wel = 0
+    mfn_erases = mfn_erases + 1
+    base: uint32 = mfn_addr & 0xFFFFF000
+    if base < MFN_LO or base >= MFN_HI:
+        mfn_outside = mfn_outside + 1
+    else:
+        i: uint32 = 0
+        while i < 4096:
+            mfn_mem[base - MFN_LO + i] = 0xFF
+            i = i + 1
+    mfn_busy_left = mfn_busy
+
+
+# The command a triggered sequence is.  Returns 2 for a program that waits
+# for its data, else 1.
+def _mfn_run() -> uint32:
+    s: uint32 = (mfn_ipcr1 >> 16) & 15
+    w0: uint32 = mfn_lut[s * 4]
+    w1: uint32 = mfn_lut[s * 4 + 1]
+    i0: uint32 = w0 & 0xFFFF
+    i1: uint32 = w0 >> 16
+    i2: uint32 = w1 & 0xFFFF
+    mfn_cmds = mfn_cmds + 1
+    mfn_addr = mfn_ipcr0 & 0x7FFFFF
+    if (i0 >> 10) != 0x01 or ((i0 >> 8) & 3) != 0:
+        mfn_bad = mfn_bad + 1
+        return 1
+    c: uint32 = i0 & 0xFF
+    if mfn_busy_left != 0 and c != 0x05:
+        mfn_bad = mfn_bad + 1           # the chip takes nothing but a status read while busy
+        return 1
+    if c == 0x06 and i1 == 0:
+        mfn_wel = 1
+        mfn_inop = 1
+    elif c == 0x05 and i1 == ((0x09 << 10) | 1):
+        st: uint32 = mfn_wel << 1
+        if mfn_stuck != 0:
+            st = st | 1
+        elif mfn_busy_left != 0:
+            st = st | 1
+            mfn_busy_left = mfn_busy_left - 1
+        mfn_rfdr = st
+    elif c == 0x02 and i1 == ((0x02 << 10) | 24) and i2 == ((0x08 << 10) | 1):
+        mfn_need = mfn_ipcr1 & 0xFFFF
+        return 2
+    elif c == 0x20 and i1 == ((0x02 << 10) | 24) and i2 == 0:
+        _mfn_erase()
+    else:
+        mfn_bad = mfn_bad + 1
+    return 1
+
+
+def mfn_rd(off: uint64) -> uint32:
+    _mfn_watch()
+    if off == 0x00:
+        return mfn_mcr0
+    if off == 0x14:
+        if mfn_pending == 2 and mfn_txn >= mfn_need:
+            _mfn_program()
+            mfn_pending = 1
+            mfn_left = mfn_lag
+        if mfn_pending == 1:
+            if mfn_left > 0:
+                mfn_left = mfn_left - 1
+            if mfn_left == 0:
+                mfn_pending = 0
+                mfn_intr = mfn_intr | 0x1
+        return mfn_intr
+    if off == 0xA0:
+        return mfn_ipcr0
+    if off == 0xA4:
+        return mfn_ipcr1
+    if off == 0x100:
+        return mfn_rfdr
+    if off >= 0x200 and off < 0x300:
+        return mfn_lut[(off - 0x200) >> 2]
+    return 0
+
+
+def mfn_wr(off: uint64, v: uint32):
+    _mfn_watch()
+    if off == 0x00:
+        mfn_mcr0 = v & 0xFFFFFFFE
+        if (v & 1) != 0:
+            mfn_purges = mfn_purges + 1
+            if mfn_busy_left == 0 and mfn_pending == 0:
+                mfn_inop = 0            # the operation is over: the chip idle, the buffers thrown away
+    elif off == 0x14:
+        if (v & 0x40) != 0:
+            # push the eight staged bytes
+            k: uint32 = 0
+            while k < 8 and mfn_txn < 512:
+                mfn_tx[mfn_txn] = cast[uint8]((mfn_tfdr[k >> 2] >> ((k & 3) * 8)) & 0xFF)
+                mfn_txn = mfn_txn + 1
+                k = k + 1
+        mfn_intr = (mfn_intr & (0xFFFFFFFF ^ (v & 0x2F))) | 0x40
+    elif off == 0x18:
+        mfn_keyed = cast[uint32](v == 0x5AF05AF0)
+    elif off == 0x1C:
+        if mfn_keyed != 0:
+            mfn_unlocked = cast[uint32]((v & 2) != 0)
+        mfn_keyed = 0
+    elif off == 0xA0:
+        mfn_ipcr0 = v
+    elif off == 0xA4:
+        mfn_ipcr1 = v
+    elif off == 0xB0:
+        if (v & 1) != 0:
+            mfn_pending = _mfn_run()
+            mfn_left = mfn_lag
+    elif off == 0xB8:
+        if (v & 1) != 0:
+            mfn_rfdr = 0
+    elif off == 0xBC:
+        if (v & 1) != 0:
+            mfn_txn = 0
+    elif off == 0x180 or off == 0x184:
+        mfn_tfdr[(off - 0x180) >> 2] = v
+    elif off >= 0x200 and off < 0x300:
+        if mfn_unlocked == 0:
+            mfn_locked_writes = mfn_locked_writes + 1
+        else:
+            if off < 0x2F0:
+                mfn_lut_other = mfn_lut_other + 1
+            mfn_lut[(off - 0x200) >> 2] = v

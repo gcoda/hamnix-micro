@@ -16,7 +16,7 @@ PROG_ABI := rwpi
 # The glyphs of the panel's text console (drivers/display/ccon.ad), and the
 # small font (drivers/display/font4x6.c) and the icons
 # (drivers/display/icons.c) of /dev/draw.
-BOARD_COBJS := $(B)/c/font6x13.o $(B)/c/font4x6.o $(B)/c/icons.o
+BOARD_COBJS := $(B)/c/font6x13.o $(B)/c/font4x6.o $(B)/c/icons.o $(B)/c/flexnor.o
 PROG_AFLAGS := --llvm-optsize
 # crel is a test of PIE relocations (an RWPI program cannot have them).
 PROGS_SKIP := crel

@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# The Teensy 4.1's flash region driver (soc/imxrt1062/progflash.ad and the
+# program and erase commands of soc/imxrt1062/flexnor.c, compiled for the
+# tests: every register access goes to the model) against the model of
+# FlexSPI1 and the chip (tests/imxrt/models/flexnor_model.ad), in QEMU
+# mps2-an500 (tests/imxrt/flexnor.sh).  The same C source runs on the board
+# from RAM with the registers themselves.
+# Output: PASS/FAIL lines; the exit status is the number of failures.
+
+from kernel.start import hmicro_start
+from kernel.fault import hmicro_fault
+from kernel.print import kputs, kput_u64, kputc
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from drivers.flash.flash import flash_read, flash_prog, flash_erase, flash_sync, fl_size, fl_sector, fl_page, fl_present
+from soc.imxrt1062.progflash import progflash_start, pf_read_fn, pf_read_set, pf_flush_fn, pf_flush_set, pf_refused, pf_failed, _pf_prog, _pf_erase, _pf_read
+from soc.imxrt.reg import m_unmodelled
+from tests.imxrt.models.flexnor_model import mfn_reset, mfn_read, mfn_mem, mfn_cmds, mfn_progs, mfn_erases, mfn_purges, mfn_bad, mfn_no_wel, mfn_outside, mfn_irq_on, mfn_fetch, mfn_short, mfn_lut_other, mfn_locked_writes, mfn_lut, mfn_stuck, mfn_busy, mfn_lag
+from tests.imxrt.models.flexnor_glue import flexnor_test_rd
+
+extern "C" def flexnor_op(op: uint32, addr: uint32, data: Ptr[uint8], n: uint32) -> int32
+
+chip: Array[258048, uint8]              # the region: 63 sectors
+buf: Array[1024, uint8]
+back: Array[1024, uint8]
+failures: uint32 = 0
+flushes: uint32 = 0
+flush_lo: uint64 = 0
+
+
+def check(ok: uint32, name: Ptr[uint8]):
+    if ok != 0:
+        kputs("PASS ")
+    else:
+        kputs("FAIL ")
+        failures = failures + 1
+    kputs(name)
+    kputc(10)
+
+
+def _rd(addr: uint32, b: Ptr[uint8], n: uint32) -> int32:
+    mfn_read(addr, b, n)
+    return 0
+
+
+def _flush(addr: uint64, n: uint64) -> int32:
+    flushes = flushes + 1
+    flush_lo = addr
+    return 0
+
+
+def _all(lo: uint32, hi: uint32, v: uint8) -> uint32:
+    i: uint32 = lo
+    while i < hi:
+        if chip[i] != v:
+            return 0
+        i = i + 1
+    return 1
+
+
+def _clean() -> uint32:
+    # what must hold after every operation
+    m: uint32 = cpu_irq_save()
+    cpu_irq_restore(m)
+    return cast[uint32](mfn_outside == 0 and mfn_irq_on == 0 and mfn_fetch == 0 and mfn_bad == 0 and mfn_no_wel == 0 and mfn_short == 0 and mfn_lut_other == 0 and mfn_locked_writes == 0 and mfn_lut[0] == 0x0A1804EB and m == 0)
+
+
+def main() -> int32:
+    kputs("\nHamnix Micro: the Teensy 4.1's flash region driver against the model of FlexSPI1 and the chip\n")
+    i: uint32 = 0
+    while i < 258048:
+        chip[i] = cast[uint8](0x30 + (i & 7))     # something that is not erased
+        i = i + 1
+    mfn_reset(&chip[0])
+    pf_read_fn = _rd
+    pf_read_set = 1
+    pf_flush_fn = _flush
+    pf_flush_set = 1
+    progflash_start()
+    m0: uint32 = cpu_irq_save()
+    cpu_irq_restore(m0)
+    check(cast[uint32](m0 == 0), "(the test runs with interrupts on)")
+    check(cast[uint32](fl_present == 1 and fl_size == 258048 and fl_sector == 4096 and fl_page == 256), "the device: 258048 bytes (63 sectors of 4096), pages of 256")
+    # erase
+    check(cast[uint32](flash_erase(4096) == 0) & _all(4096, 8192, 0xFF), "erase of the second sector: it is FF")
+    check(cast[uint32](chip[4095] == 0x37 and chip[8192] == 0x30 and mfn_erases == 1 and mfn_progs == 0), "... its neighbours as they were; one erase command")
+    check(cast[uint32](mfn_purges == 1 and flushes == 1 and flush_lo == 0x607C1000) & _clean(), "... with interrupts masked from the write enable to the idle status, FlexSPI's buffers then thrown away, the cache's lines of 0x607C1000 forgotten; the read sequence of the look-up table untouched")
+    # program across pages
+    i = 0
+    while i < 700:
+        buf[i] = cast[uint8]((i * 7 + 3) & 0xFF)
+        i = i + 1
+    check(cast[uint32](flash_prog(4096 + 100, &buf[0], 700) == 0 and mfn_progs == 4), "program of 700 bytes at offset 100 of the sector: four page commands (156, 256, 256, 32 bytes)")
+    flash_read(4096 + 100, &back[0], 700)
+    same: uint32 = 1
+    i = 0
+    while i < 700:
+        if back[i] != buf[i]:
+            same = 0
+        i = i + 1
+    check(same & _all(4096, 4196, 0xFF) & _all(4896, 8192, 0xFF) & _clean(), "... read back as written; the bytes before and after still FF")
+    # bits only clear
+    buf[0] = 0x0F
+    back[0] = 0
+    flash_prog(4096 + 100, &buf[0], 1)
+    flash_read(4096 + 100, &back[0], 1)
+    check(cast[uint32](back[0] == (0x03 & 0x0F)), "a second program of a byte: its bits ANDed in (NOR)")
+    # the first and the last byte of the region
+    check(cast[uint32](flash_erase(0) == 0 and flash_erase(258048 - 4096) == 0 and flash_prog(0, &buf[1], 1) == 0 and flash_prog(258047, &buf[2], 1) == 0 and chip[0] == buf[1] and chip[258047] == buf[2]) & _clean(), "the first and the last sector erased, the first and the last byte of the region programmed")
+    # refusals: nothing may reach the chip
+    c0: uint32 = mfn_cmds
+    r0: uint32 = pf_refused
+    check(cast[uint32](flash_prog(258040, &buf[0], 16) == -22 and flash_erase(258048) == -22 and flash_erase(100) == -22 and flash_read(258048, &back[0], 1) == -22), "the flash layer refuses a range past the device, an erase that is not a sector's start")
+    check(cast[uint32](_pf_prog(258040, &buf[0], 16) == -22 and _pf_prog(0xFFFFFFF0, &buf[0], 32) == -22 and _pf_erase(258048) == -22 and _pf_erase(0xFFFFF000) == -22 and _pf_read(258048, &back[0], 4) == -22 and pf_refused == r0 + 5), "the driver itself refuses them too (called past the flash layer), also a range that wraps")
+    check(cast[uint32](flexnor_op(1, 0x7BFFF0, &buf[0], 16) == -22 and flexnor_op(1, 0x7BFFF8, &buf[0], 16) == -22 and flexnor_op(2, 0x7BF000, &buf[0], 0) == -22 and flexnor_op(2, 0x0, &buf[0], 0) == -22 and flexnor_op(1, 0x1000, &buf[0], 16) == -22), "the program and erase code refuses the image's area: just below the region, across its start, the first sector of the chip")
+    check(cast[uint32](flexnor_op(2, 0x7FF000, &buf[0], 0) == -22 and flexnor_op(1, 0x7FF000, &buf[0], 1) == -22 and flexnor_op(1, 0x7FEFF8, &buf[0], 16) == -22 and flexnor_op(1, 0xFFFFFFF8, &buf[0], 16) == -22), "... and the chip's last sector (the bootloader's): at it, across the region's end, a range that wraps")
+    check(cast[uint32](flexnor_op(2, 0x7C0800, &buf[0], 0) == -22 and flexnor_op(1, 0x7C00F8, &buf[0], 16) == -22 and flexnor_op(1, 0x7C0000, &buf[0], 257) == -22 and flexnor_op(1, 0x7C0000, &buf[0], 0) == -22 and flexnor_op(1, 0x7C0000, cast[Ptr[uint8]](0), 4) == -22 and flexnor_op(3, 0x7C0000, &buf[0], 4) == -22 and flexnor_op(0, 0x7C0000, &buf[0], 4) == -22), "... an erase inside a sector, a program across a page, of more than a page, of nothing, without data, an operation it does not know")
+    check(cast[uint32](mfn_cmds == c0 and mfn_outside == 0) & _clean(), "not one command reached the controller for any of them")
+    # a chip that never becomes idle
+    mfn_stuck = 1
+    e0: uint32 = pf_failed
+    check(cast[uint32](flash_erase(8192) == -5 and pf_failed == e0 + 1 and mfn_irq_on == 0 and mfn_purges >= 1), "a chip that stays busy: given up after a bounded number of status reads, -5")
+    m1: uint32 = cpu_irq_save()
+    cpu_irq_restore(m1)
+    check(cast[uint32](m1 == 0), "... and interrupts are on again")
+    # (the chip of the model is put back in order: it was left busy)
+    mfn_reset(&chip[0])
+    mfn_busy = 200
+    mfn_lag = 9
+    check(cast[uint32](flash_erase(8192) == 0 and flash_prog(8192, &buf[0], 300) == 0) & _all(8192 + 300, 12288, 0xFF) & _clean(), "a slow chip (200 status reads busy, commands 9 reads long): erased and programmed")
+    check(cast[uint32](flash_sync() == 0 and flexnor_test_rd(0) == 0 and m_unmodelled == 0), "every register access was to a modelled block")
+    kputs("[flexnor] ")
+    kput_u64(cast[uint64](failures))
+    kputs(" failed\n")
+    return cast[int32](failures)

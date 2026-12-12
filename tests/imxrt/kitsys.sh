@@ -21,6 +21,8 @@
 #                        run beside the session's (tests/imxrt/kitboot5.sh)
 #   KITSYS_CARD_RUNLEVEL=N   put etc/runlevel with N on the card before the
 #                        boot: the boot shell enters level N by itself
+#   KITSYS_FLASH=1       the image also has the Teensy's flash region driver
+#                        over its model (tests/imxrt/etc_test.py)
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 ADDER="${ADDER:-../adder}"
@@ -41,6 +43,17 @@ T41_PSRAM_MB=7
 T41_SWAPS="boards/mps2_an500/devices.ad=tests/imxrt/kitsys/devices.ad soc/imxrt/reg.ad=tests/imxrt/models/reg.ad soc/imxrt/delay.ad=tests/imxrt/models/delay.ad"
 T41_OBJS="$T/c/font6x13.o $T/c/font4x6.o $T/c/icons.o"
 PROGS="halt echo cat ls cp rm mkdir wc head grep ps hamsh uptime uname free sleep flick play edit plumb"
+# KITSYS_FLASH=1 (tests/imxrt/etc_test.py's image): the Teensy's flash region
+# driver (soc/imxrt1062/progflash.ad, flexnor.c compiled for the tests) over
+# the model of FlexSPI1 and the chip, whose memory is the emulator's flash
+# model area
+if [ -n "${KITSYS_FLASH:-}" ]; then
+    mkdir -p $B
+    python3 -I tests/imxrt/etcsys_patch.py tests/imxrt/kitsys/devices.ad $B/devices_flash.ad || exit 1
+    clang $CPU -O2 -std=c11 -ffreestanding -nostdlibinc -fno-pic -ffunction-sections -fdata-sections -Wall -Wextra -Werror -isystem lib/cshim/include -fno-builtin -fno-jump-tables -c soc/imxrt1062/flexnor.c -o $B/flexnor_c.o || exit 1
+    T41_SWAPS="boards/mps2_an500/devices.ad=$B/devices_flash.ad soc/imxrt/reg.ad=tests/imxrt/models/reg.ad soc/imxrt/delay.ad=tests/imxrt/models/delay.ad"
+    T41_OBJS="$T41_OBJS $B/flexnor_c.o"
+fi
 . tests/imxrt/t41image.sh
 t41_image || exit 1
 

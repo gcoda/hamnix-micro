@@ -402,6 +402,15 @@ $(B)/c/icons.o: drivers/display/icons.c $(B)/c/icons.h | $(B)
 	@mkdir -p $(B)/c
 	$(CLANG) $(CFLAGS) -I$(B)/c -c $< -o $@
 
+# The flash chip's program and erase commands (soc/imxrt1062/flexnor.c): for
+# the board, in RAM, with the registers' own addresses (-DFLEXNOR_RAM;
+# no builtin calls: nothing of it may be fetched from the chip).  The
+# emulator's tests compile the same file without the flag, over the models
+# (tests/imxrt/flexnor.sh).
+$(B)/c/flexnor.o: soc/imxrt1062/flexnor.c | $(B)
+	@mkdir -p $(B)/c
+	$(CLANG) $(CFLAGS) -DFLEXNOR_RAM -fno-builtin -fno-jump-tables -c $< -o $@
+
 $(B)/c/%.o: tests/c/%.c | $(B)
 	@mkdir -p $(B)/c
 	$(CLANG) $(CFLAGS) -c $< -o $@

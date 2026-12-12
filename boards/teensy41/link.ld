@@ -146,13 +146,34 @@ SECTIONS
         __stack_top = .;
     } > DTCM
 
+    /* Code that must run while the flash chip cannot be read: the chip's
+     * own program and erase commands (soc/imxrt1062/flexnor.c, for the
+     * flash file system in the chip's last 252 KB).  It is stored in the
+     * image behind .data and copied to ITCM, above the sound's memory,
+     * before its first use (boards/teensy41/devices.ad: t41_ramfunc_load).
+     * tests/imxrt/check_ramfunc.py reads the linked image: nothing in this
+     * section may call or read anything outside it. */
+    .ramfunc __audio_mem_end : ALIGN(4)
+    {
+        __ramfunc_start = .;
+        KEEP(*(.ramfunc .ramfunc.*))
+        . = ALIGN(4);
+        __ramfunc_end = .;
+    } > ITCM AT > FLASH
+    __ramfunc_load = LOADADDR(.ramfunc);
+    ASSERT(__ramfunc_end <= ORIGIN(ITCM) + LENGTH(ITCM), "the RAM code does not fit in ITCM above the sound's memory")
+
     .fault_stack (NOLOAD) : ALIGN(8)
     {
         . = . + 0x800;
         __fault_stack_top = .;
     } > DTCM
 
-    __flash_end = LOADADDR(.data) + SIZEOF(.data);
+    __flash_end = LOADADDR(.ramfunc) + SIZEOF(.ramfunc);
+    /* The image must end below the chip's last 256 KB: 252 KB of them are
+     * the flash file system's (soc/imxrt1062/progflash.ad), which a new
+     * image must never overlap, and the last sector is the bootloader's. */
+    ASSERT(__flash_end <= ORIGIN(FLASH) + 0x7C0000, "the image reaches the flash file system's region (0x607C0000)")
     __flash_image_len = ALIGN(__flash_end - ORIGIN(FLASH), 1024);
     __ram_end = ORIGIN(DTCM) + LENGTH(DTCM);
 

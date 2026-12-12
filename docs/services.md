@@ -103,9 +103,11 @@ hamsh$ init default 5            # this board boots to 5 from now on (below)
   comes before the first process), so the boot shell finds `/sd` mounted
   or absent and waits for nothing; without a card the cost is one failed
   open. (How long the kernel's own look at an empty socket takes on the
-  real board, two commands that time out, was not measured.) A flash file
-  system for the Teensy's `/etc` is on the roadmap ([`roadmap.md`](roadmap.md));
-  when it exists, `init default N` uses it without a change.
+  real board, two commands that time out, was not measured.) Since 2026-12-12
+  the Teensy has a flash file system for `/etc` (the chip's last 252 KB,
+  [`flash.md`](flash.md) section 10; emulator-tested only): once `mkflashfs`
+  and `mkdir /n/flash/etc` were run there, `init default N` writes
+  `/etc/runlevel` on the flash, without a change to it.
 * **Directories on the card.** `mkdir` works on `/sd` since 2026-12-11
   (`fs/fat.ad`, `fat_mkdir`; it was "read-only file system"): the new
   directory's name may be long, as a file's (`My Projects`; 8.3 only

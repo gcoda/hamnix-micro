@@ -71,7 +71,7 @@ console before the shell's first:
 | neither | the RAM file system | `home: /home is in memory (no card): what is saved there is lost at a restart` |
 | a card whose `home` could not be made (a full volume, a *file* named `home`) | the RAM file system | `home: /home is in memory (/sd/home could not be made on the card: is it full, is home a file?): what is saved there is lost at a restart` |
 
-So on the Teensy 4.1 (no flash file system) a file written in `~` with a
+So on the Teensy 4.1 (whose flash file system, if one was made, has no `home`: [`flash.md`](flash.md) section 10) a file written in `~` with a
 card in the socket is a file in `home/` on the card: there after a
 restart, and readable on a PC. It is a plain bind, not a union: the ROM
 ships nothing in `/home`, so there is nothing of the RAM file system's to

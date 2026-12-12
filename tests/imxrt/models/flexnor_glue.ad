@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# What soc/imxrt1062/flexnor.c calls when it is compiled for the emulator's
+# tests (without FLEXNOR_RAM): each register access goes to the model of
+# FlexSPI1 and the flash chip (flexnor_model.ad) through the tests' register
+# map, and the interrupt mask is the kernel's.  Exported to C.
+
+from soc.imxrt.reg import reg_rd, reg_wr
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+
+
+extern "C" def flexnor_test_rd(off: uint32) -> uint32:
+    return reg_rd(0x402A8000 + cast[uint64](off))
+
+
+extern "C" def flexnor_test_wr(off: uint32, v: uint32):
+    reg_wr(0x402A8000 + cast[uint64](off), v)
+
+
+extern "C" def flexnor_test_irq_off() -> uint32:
+    return cpu_irq_save()
+
+
+extern "C" def flexnor_test_irq_back(m: uint32):
+    cpu_irq_restore(m)
