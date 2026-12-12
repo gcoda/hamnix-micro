@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+"""hamnix -- Hamnix Micro on this PC: the system image in QEMU, this terminal
+as its console, and the directory it was started in at /n/host.
+
+    tools/hamnix                    start it here (Ctrl-] leaves)
+    tools/hamnix --host ~/work      another directory at /n/host
+    echo 'ls /n/host ; halt' | tools/hamnix      commands from a pipe
+
+It is the image `make` builds for the QEMU board (build/hmicro.elf, machine
+mps2-an500): the real kernel, shell, namespaces and 9P, emulated
+(docs/hosted.md).  No root, and nothing of this PC's network configuration
+changes.
+
+  the console   this terminal, in raw mode: every key goes to the system,
+                Ctrl-C too.  Ctrl-] leaves (the system is stopped where it
+                stands, as a board that is switched off); `halt` in the
+                shell ends it as well, and its status is this command's.
+                Not a terminal (a pipe, a file): what is read is typed once
+                the shell is ready, and the system runs until `halt`.
+  /n/host       the directory this was started in (or --host DIR), served
+                by tools/hm9pd.py on the machine's second serial line and
+                mounted by a line of the system's /etc/hamsh.rc.
+                --read-only: nothing there can be changed from inside.
+                --no-host: no directory is served.
+  what lasts    the card (/sd) and the flash chip (/n/flash, with /etc and
+                /home on it) are two files in ~/.local/share/hamnix-micro
+                ($XDG_DATA_HOME/hamnix-micro; --data DIR or $HAMNIX_DATA for
+                another place), made at the first start.  They are written
+                when the system ends and every 30 seconds while it runs.
+  the network   QEMU's user-mode network: the system is 192.168.7.2, this
+                PC is 192.168.7.1 to it.  Three ports of the system are
+                forwarded to 127.0.0.1 of this PC, and to nothing else:
+                    ssh   22     -> 127.0.0.1:2222    (--ssh-port N)
+                    9P    564    -> 127.0.0.1:5640    (--9p-port N)
+                    cpu   17013  -> 127.0.0.1:17013   (--cpu-port N)
+                A port that is taken here is replaced by a free one; the
+                first line printed says which.  --no-net: no network.
+
+--image FILE    another system image (default: build/hmicro.elf of this tree;
+                $HAMNIX_IMAGE)
+--reset         with --data or $HAMNIX_DATA only: start from a new card and
+                a new flash chip (the old files are removed)
+
+Needs qemu-system-arm (Debian: apt install qemu-system-arm; $QEMU names
+another) and the built image (`make` in this tree).  Python standard
+library only.
+"""
+import fcntl
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+TOOLS = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(TOOLS)
+sys.path.insert(0, TOOLS)
+
+MACHINE = "mps2-an500"
+FLASH_BASE, FLASH_SIZE = 0x20100000, 0x100000     # the flash chip's model (boards/mps2_an500)
+CARD_BASE, CARD_SIZE = 0x20200000, 2 << 20        # the card: a FAT image in RAM
+SAVE_EVERY = 30.0
+READY = b"ed-readline-first"                      # the shell's first prompt reads keys from here on
+
+RC = """# Hamnix Micro on a PC (tools/hamnix): the shell runs this at its start.
+# Made at the first start; yours to change (it is /n/flash/etc/hamsh.rc).
+
+# The PC's directory that tools/hamnix was started in: tools/hm9pd.py
+# serves it on the machine's second serial line.
+srv /dev/eia1 host
+mount /srv/host /n/host
+
+# The network: QEMU's user-mode network; this machine is 192.168.7.2 and
+# the PC is 192.168.7.1.  Listeners: /etc/net.conf.
+netd &
+"""
+
+RC_NOHOST_MARK = "srv /dev/eia1 host"
+
+NETCONF = """# Hamnix Micro on a PC (tools/hamnix): read by netd when it starts.
+# tools/hamnix forwards these three ports to 127.0.0.1 of the PC.
+# Each takes only callers whose key is listed in /etc/ssh/authorized_keys:
+#     cat /n/host/my-key.pub >> /etc/ssh/authorized_keys
+listen tcp 22 /bin/ssh -D
+listen tcp 17013 raw /bin/cpu -R
+listen tcp 564 /bin/exportfs -a -n /
+"""
+
+
+def say(s):
+    sys.stderr.write("hamnix: " + s + "\n")
+    sys.stderr.flush()
+
+
+def data_dir(arg):
+    if arg:
+        return os.path.abspath(arg)
+    if os.environ.get("HAMNIX_DATA"):
+        return os.path.abspath(os.environ["HAMNIX_DATA"])
+    base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, "hamnix-micro")
+
+
+def free_port(want):
+    """`want` if nothing listens on 127.0.0.1:want, else a port that is free now."""
+    for p in (want, 0):
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", p))
+            return s.getsockname()[1]
+        except OSError:
+            pass
+        finally:
+            s.close()
+    raise SystemExit("hamnix: no free TCP port on 127.0.0.1")
+
+
+class Qmp:
+    """QEMU's monitor protocol on a Unix socket: commands, and the events in between."""
+
+    def __init__(self, path, proc):
+        end = time.monotonic() + 20
+        while True:
+            try:
+                self.s = socket.socket(socket.AF_UNIX)
+                self.s.connect(path)
+                break
+            except OSError:
+                self.s.close()
+                if proc.poll() is not None or time.monotonic() > end:
+                    raise
+                time.sleep(0.05)
+        self.buf = b""
+        self.events = []
+        self._line(20)                  # the greeting
+        self.cmd("qmp_capabilities")
+
+    def fileno(self):
+        return self.s.fileno()
+
+    def _line(self, timeout):
+        end = time.monotonic() + timeout
+        while b"\n" not in self.buf:
+            left = end - time.monotonic()
+            if left <= 0 or not select.select([self.s], [], [], left)[0]:
+                raise OSError("QEMU's monitor does not answer")
+            d = self.s.recv(65536)
+            if not d:
+                raise OSError("QEMU's monitor closed")
+            self.buf += d
+        line, self.buf = self.buf.split(b"\n", 1)
+        return json.loads(line)
+
+    def cmd(self, name, timeout=30, **args):
+        m = {"execute": name}
+        if args:
+            m["arguments"] = args
+        self.s.sendall(json.dumps(m).encode() + b"\n")
+        while True:
+            r = self._line(timeout)
+            if "event" in r:
+                self.events.append(r["event"])
+            elif "return" in r or "error" in r:
+                return r
+
+    def poll(self):
+        """Events that have arrived (the socket is readable)."""
+        d = self.s.recv(65536)
+        if not d:
+            raise OSError("QEMU's monitor closed")
+        self.buf += d
+        while b"\n" in self.buf:
+            line, self.buf = self.buf.split(b"\n", 1)
+            r = json.loads(line)
+            if "event" in r:
+                self.events.append(r["event"])
+        ev, self.events = self.events, []
+        return ev
+
+
+def first_files(d, card_seed, reset):
+    """The card and the flash chip in the data directory, made if missing."""
+    import norfs
+    card, flash = os.path.join(d, "card.img"), os.path.join(d, "flash.img")
+    if reset:
+        for f in (card, flash):
+            if os.path.exists(f):
+                os.unlink(f)
+    made = []
+    if not os.path.exists(card):
+        if not os.path.exists(card_seed):
+            raise SystemExit("hamnix: no card image at %s: run `make` in %s first (it makes the card beside the system image)" % (card_seed, ROOT))
+        shutil.copyfile(card_seed, card + ".new")
+        os.replace(card + ".new", card)
+        made.append("the card (/sd)")
+    if not os.path.exists(flash):
+        seed = tempfile.mkdtemp(prefix="seed-", dir=d)
+        try:
+            os.makedirs(os.path.join(seed, "etc", "ssh"))
+            os.makedirs(os.path.join(seed, "home"))
+            open(os.path.join(seed, "etc", "hamsh.rc"), "w").write(RC)
+            open(os.path.join(seed, "etc", "net.conf"), "w").write(NETCONF)
+            out = open(os.devnull, "w")
+            old = sys.stdout
+            sys.stdout = out
+            try:
+                rc = norfs.main(["build", seed, flash + ".new", "--size", str(FLASH_SIZE)])
+            finally:
+                sys.stdout = old
+                out.close()
+            if rc != 0:
+                raise SystemExit("hamnix: the flash chip's first image could not be made (tools/norfs.py build)")
+            os.replace(flash + ".new", flash)
+        finally:
+            shutil.rmtree(seed, ignore_errors=True)
+        made.append("the flash chip (/n/flash: /etc, /home)")
+    for f, size in ((card, CARD_SIZE), (flash, FLASH_SIZE)):
+        if os.path.getsize(f) > size:
+            raise SystemExit("hamnix: %s is larger than the machine's %d bytes for it" % (f, size))
+    return card, flash, made
+
+
+def main(argv):
+    host, data, image = os.getcwd(), None, os.environ.get("HAMNIX_IMAGE")
+    ro = nohost = nonet = reset = False
+    ports = {"ssh": 2222, "9p": 5640, "cpu": 17013}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--host", "--data", "--image", "--ssh-port", "--9p-port", "--cpu-port") and i + 1 < len(argv):
+            v = argv[i + 1]
+            if a == "--host":
+                host = v
+            elif a == "--data":
+                data = v
+            elif a == "--image":
+                image = v
+            else:
+                if not v.isdigit() or not 0 < int(v) < 65536:
+                    raise SystemExit("hamnix: %s wants a port number" % a)
+                ports[a[2:-5]] = int(v)
+            i += 2
+        elif a == "--read-only":
+            ro = True
+            i += 1
+        elif a == "--no-host":
+            nohost = True
+            i += 1
+        elif a == "--no-net":
+            nonet = True
+            i += 1
+        elif a == "--reset":
+            reset = True
+            i += 1
+        else:
+            sys.stderr.write(__doc__)
+            return 0 if a in ("-h", "--help") else 2
+
+    qemu = os.environ.get("QEMU", "qemu-system-arm")
+    if shutil.which(qemu) is None:
+        say("%s is not installed (or not on PATH): Hamnix Micro on a PC runs in QEMU.  Debian and Ubuntu: sudo apt install qemu-system-arm; "
+            "or name the program with QEMU=..." % qemu)
+        return 3
+    image = os.path.abspath(image or os.path.join(ROOT, "build", "hmicro.elf"))
+    if not os.path.isfile(image):
+        say("no system image at %s: run `make` in %s first (README.md says what the build needs)" % (image, ROOT))
+        return 3
+    if not nohost and not os.path.isdir(host):
+        say("%s is not a directory (--host)" % host)
+        return 2
+    if reset and not (data or os.environ.get("HAMNIX_DATA")):
+        say("--reset removes the card and the flash chip: name their directory with --data DIR (the default one is not removed this way)")
+        return 2
+    d = data_dir(data)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    lock = open(os.path.join(d, "lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        say("another hamnix is running with the data in %s (its card and flash chip have one user at a time): --data DIR starts a second system" % d)
+        return 3
+    card, flash, made = first_files(d, os.path.join(os.path.dirname(image), "sd.img"), reset)
+
+    run = tempfile.mkdtemp(prefix="hamnix-", dir=os.environ.get("XDG_RUNTIME_DIR") or None)
+    os.chmod(run, 0o700)
+    qsock, esock = os.path.join(run, "qmp.sock"), os.path.join(run, "eia1.sock")
+    argv_q = [qemu, "-M", MACHINE, "-nographic", "-monitor", "none", "-no-reboot", "-no-shutdown",
+              "-serial", "stdio",                                   # the console
+              "-serial", "null",                                    # the panel's line (frames nobody looks at)
+              "-serial", "unix:%s,server=on,wait=off" % esock,      # /dev/eia1: the PC's directory
+              "-qmp", "unix:%s,server=on,wait=off" % qsock,
+              "-device", "loader,file=%s,addr=0x%x" % (flash, FLASH_BASE),
+              "-device", "loader,file=%s,addr=0x%x" % (card, CARD_BASE)]
+    where = []
+    if nonet:
+        argv_q += ["-nic", "none"]
+    else:
+        fwd = ""
+        for name, dport in (("ssh", 22), ("9p", 564), ("cpu", 17013)):
+            p = free_port(ports[name])
+            if p != ports[name]:
+                where.append("(127.0.0.1:%d is taken)" % ports[name])
+            ports[name] = p
+            fwd += ",hostfwd=tcp:127.0.0.1:%d-192.168.7.2:%d" % (p, dport)
+        argv_q += ["-nic", "user,net=192.168.7.0/24,host=192.168.7.1" + fwd]
+        where = ["ssh -p %d hamnix@127.0.0.1" % ports["ssh"], "9P 127.0.0.1:%d" % ports["9p"], "cpu 127.0.0.1:%d" % ports["cpu"]] + where
+    argv_q += ["-kernel", image]
+
+    tty = os.isatty(0)
+    qerr = open(os.path.join(run, "qemu.err"), "w+b")
+    q = subprocess.Popen(argv_q, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=qerr, bufsize=0)
+    srv = None
+    qmp = None
+    saved = None
+    status = [None]
+    state = {"last_save": time.monotonic(), "dirty": False}
+
+    def save():
+        """The card and the flash chip as they are now, into the data directory."""
+        ok = True
+        for f, base, size in ((flash, FLASH_BASE, FLASH_SIZE), (card, CARD_BASE, CARD_SIZE)):
+            r = qmp.cmd("pmemsave", val=base, size=size, filename=f + ".new")
+            if "return" in r:
+                os.replace(f + ".new", f)
+            else:
+                ok = False
+        state["last_save"] = time.monotonic()
+        return ok
+
+    def on_signal(sig, frame):
+        state["sig"] = sig
+        raise KeyboardInterrupt
+
+    rc = 0
+    try:
+        for s in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s, on_signal)
+        try:
+            qmp = Qmp(qsock, q)
+        except OSError as e:
+            qerr.seek(0)
+            err = qerr.read().decode("latin-1").strip()
+            say("QEMU did not start: %s" % (err or e))
+            return 3
+        if not nohost:
+            a = [sys.executable, "-I", os.path.join(TOOLS, "hm9pd.py"), "--unix", esock, os.path.abspath(host)]
+            if ro:
+                a.insert(3, "--read-only")
+            srv = subprocess.Popen(a, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if made:
+            say("first start with %s: made %s" % (d, " and ".join(made)))
+        say("Hamnix Micro on QEMU %s; /sd and /n/flash are kept in %s%s%s; Ctrl-] leaves"
+            % (MACHINE, d, "" if nohost else "; /n/host is %s%s" % (os.path.abspath(host), " (read-only)" if ro else ""),
+               "".join("; " + w for w in where)))
+        if tty:
+            import termios
+            import tty as ttymod
+            saved = termios.tcgetattr(0)
+            ttymod.setraw(0)
+        out = sys.stdout.buffer
+        seen = b""                      # the console's last bytes: the shell's ready mark, halt's status line
+        ready = False
+        held = b""                      # typed before the shell was ready
+        t_ready = time.monotonic() + 30
+        inputs = [q.stdout, qmp, 0]
+        leave = False
+        while not leave:
+            r, _, _ = select.select(inputs, [], [], 1.0)
+            if q.stdout in r:
+                dta = os.read(q.stdout.fileno(), 65536)
+                if not dta:
+                    break
+                out.write(dta)
+                out.flush()
+                seen = (seen + dta)[-4096:]
+                m = re.findall(rb"\[hmicro\] exit status (\d+)", seen)
+                if m:
+                    status[0] = int(m[-1])
+                if not ready and READY in seen:
+                    ready = True
+                state["dirty"] = True
+            if not ready and time.monotonic() > t_ready:
+                ready = True            # an image without the mark: type anyway
+            if ready and held:
+                q.stdin.write(held)
+                held = b""
+            if 0 in r:
+                try:
+                    dta = os.read(0, 4096)
+                except OSError:
+                    dta = b""
+                if not dta:
+                    inputs.remove(0)    # a pipe's end: the system runs on until it halts
+                else:
+                    if tty and b"\x1d" in dta:
+                        dta = dta[:dta.index(b"\x1d")]
+                        leave = True
+                    if not tty:
+                        dta = dta.replace(b"\n", b"\r")
+                    if ready:
+                        q.stdin.write(dta)
+                    else:
+                        held += dta
+            if qmp in r:
+                ev = qmp.poll()
+                if "SHUTDOWN" in ev or "RESET" in ev:
+                    break               # halt: the machine asked for a reset
+            if q.poll() is not None:
+                break
+            if state["dirty"] and time.monotonic() - state["last_save"] > SAVE_EVERY:
+                save()
+                state["dirty"] = False
+    except KeyboardInterrupt:
+        rc = 128 + state.get("sig", signal.SIGINT)
+    except OSError as e:
+        if saved is not None:
+            import termios
+            termios.tcsetattr(0, termios.TCSADRAIN, saved)
+            saved = None
+        say(str(e))
+        rc = 1
+    finally:
+        if saved is not None:
+            import termios
+            termios.tcsetattr(0, termios.TCSADRAIN, saved)
+            sys.stderr.write("\r\n")
+        for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(s, signal.SIG_IGN)
+        kept = False
+        if qmp is not None and q.poll() is None:
+            try:
+                qmp.cmd("stop")
+                kept = save()
+                qmp.cmd("quit", timeout=5)
+            except (OSError, ValueError):
+                pass
+        if q.poll() is None:
+            try:
+                q.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                q.kill()
+                q.wait()
+        if srv is not None:
+            if srv.poll() is None:
+                srv.terminate()
+            try:
+                srv.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                srv.kill()
+                srv.wait()
+        shutil.rmtree(run, ignore_errors=True)
+        if qmp is not None:
+            say("the system has ended; %s" % ("/sd and /n/flash are kept in %s" % d if kept else
+                                              "its card and flash chip could NOT be written to %s (they are as at the last save)" % d))
+    if rc == 0 and status[0] is not None:
+        rc = status[0]
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

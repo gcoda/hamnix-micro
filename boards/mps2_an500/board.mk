@@ -11,4 +11,7 @@ BOARD_COBJS := $(B)/c/font8x8.o
 BOARD_SHT4X := 1
 # The LAN9118 Ethernet controller of the machine is /net/ether0
 # (drivers/net/lan9118.ad): netd and its tools run here as on the USB link.
-PROGS_BOARD := netd ping nc
+# ssh since 2026-12-12: this image is Hamnix Micro on a PC (tools/hamnix,
+# docs/hosted.md), which forwards its ssh port, and the test of 9P through
+# ssh runs here (the Cortex-M4 board's image stays without).
+PROGS_BOARD := netd ping nc ssh

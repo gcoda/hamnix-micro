@@ -21,6 +21,7 @@
 #  11. flash: the file system's own tests over a chip model (power cuts),
 #      then the system across emulator restarts with the chip's content kept
 #  13. the hamsh language engine (lib/py) on the PC: the compatibility corpus
+#  14. Hamnix Micro on the PC: tools/hamnix started as a user starts it
 # Exit status is non-zero if anything fails.  Every check is counted: a check
 # that does not run makes the count wrong, which is a failure.
 set -uo pipefail
@@ -37,7 +38,7 @@ OBJCOPY="${OBJCOPY:-llvm-objcopy}"
 B="${HMICRO_B:-build}"
 MACHINE="${HMICRO_MACHINE:-mps2-an500}"
 XP="${HMICRO_XP:-60}"
-ONLY="${HMICRO_ONLY:-1 2 3 4 5 6 7 8 9 10 11 12 13}"
+ONLY="${HMICRO_ONLY:-1 2 3 4 5 6 7 8 9 10 11 12 13 14}"
 want() { case " $ONLY " in *" $1 "*) return 0;; esac; return 1; }
 # An image ends its run by printing "[hmicro] exit status N" and requesting a
 # system reset; -no-reboot turns the reset into the end of the emulator run.
@@ -1670,6 +1671,18 @@ fi
 python3 -I tests/pycompat/bench.py --dir tests/pycompat/ondev --elf $B/hmicro.elf --machine $MACHINE --out $B/pyondev --check > $B/pyondev.log 2>&1 \
     && ok "engine: on the board, the modules written in Python: $(grep -c '^ok: ' $B/pyondev.log) scripts print what they should (json, re, asyncio, binascii collections io errno random)" \
     || { bad "engine: a module script on the board ($B/pyondev.log)"; grep '^FAIL' $B/pyondev.log | cut -c1-300; }
+fi
+if want 14; then
+echo "[test] === 14. Hamnix Micro on the PC: tools/hamnix (docs/hosted.md, tests/hosted/hosted_test.py)"
+# The launcher started as a user starts it, with a throwaway data directory
+# ($B/hosted/data, never ~/.local/share/hamnix-micro): what is missing is
+# said; commands from a pipe, /n/host, the card and the flash chip kept from
+# one start to the next, the forwarded 9P and ssh ports, a terminal (a pty),
+# Ctrl-], SIGTERM, nothing left running.
+python3 -I tests/hosted/hosted_test.py $B > $B/hosted.txt 2>&1; horc=$?
+cat $B/hosted.txt
+nho="$(grep -c '^\[hosted\] ok: ' $B/hosted.txt)"
+[ $horc -eq 0 ] && [ "$nho" -ge 30 ] && ok "hosted: tools/hamnix: $nho checks" || bad "hosted: tools/hamnix: status $horc, $nho checks ok (32; one less without an ssh client, one less on a PC with no network address but 127.0.0.1)"
 fi
 echo
 if [ $fails -eq 0 ]; then echo "[test] ALL TESTS PASSED"; exit 0; fi

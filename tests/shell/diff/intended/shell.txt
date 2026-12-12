@@ -25,12 +25,12 @@ two
 @ 22 | hamsh is one language since 2026-12-04, Python with commands in it (docs/hamsh-python.md): `$( )` is command capture (David, 2026-12-04): it runs the words as a command and gives its output /bin has plumb since the plumber (2026-12-08).
 === echo "in quotes $(ls /bin | grep -v flash | wc)"
 hamsh$ echo "in quotes $(ls /bin | grep -v flash | wc)"
-in quotes 52 52 279
+in quotes 53 53 283
 --- status 0
 @ 24 | hamsh is one language since 2026-12-04, Python with commands in it (docs/hamsh-python.md): Python's answer (0.8's evaluator answered differently, or refused valid Python) /bin has plumb since the plumber (2026-12-08).
 === echo captured $c
 hamsh$ echo captured $c
-captured 52 52 279
+captured 53 53 283
 --- status 0
 @ 25 | hamsh is one language since 2026-12-04, Python with commands in it (docs/hamsh-python.md): an error is a Python exception and its traceback is printed (status 1); 0.8 printed `hamsh: ...` lines or went on
 === echo $(n * 2)
@@ -57,12 +57,12 @@ hamsh$ echo /bin/*e*
 @ 97 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. /bin has plumb since the plumber (2026-12-08).
 === ls /bin | grep -v flash | wc
 hamsh$ ls /bin | grep -v flash | wc
-52 52 279
+53 53 283
 --- status 0
 @ 98 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. /bin has plumb since the plumber (2026-12-08).
 === ls /bin | grep -v flash | cat | cat | cat | cat | cat | cat | wc
 hamsh$ ls /bin | grep -v flash | cat | cat | cat | cat | cat | cat | wc
-52 52 279
+53 53 283
 --- status 0
 @ 99 | uptime, uname (2026-12-01), thrtest and p9test (2026-12-03) are programs in /bin and have an e. trace (/proc/N/syscall): 2026-12-04.
 === ls /bin | grep e | sort -r | uniq | head -7 | tail -3 | tr a-z A-Z
@@ -97,7 +97,7 @@ hamsh$ /tmp/g/a1
 @ 117 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. /bin has plumb since the plumber (2026-12-08).
 === ls /bin | grep -v flash | count
 hamsh$ ls /bin | grep -v flash | count
-52
+53
 --- status 0
 @ 129 | hamsh is one language since 2026-12-04, Python with commands in it (docs/hamsh-python.md): an error is a Python exception and its traceback is printed (status 1); 0.8 printed `hamsh: ...` lines or went on
 === V=local
@@ -124,7 +124,7 @@ script word beta
 script word gamma
 script n is 42
 twice gives 42
-52 52 279
+53 53 283
 --- status 0
 @ 148 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. /bin has plumb since the plumber (2026-12-08).
 === source /tmp/s.hsh
@@ -135,7 +135,7 @@ script word beta
 script word gamma
 script n is 42
 twice gives 42
-52 52 279
+53 53 283
 --- status 0
 @ 154 | `hamsh FILE` runs the script and ends since 2026-12-04 (one language), printing nothing of its own (no start-up banner, no prompt after); /bin's programs are as in @97 /bin has plumb since the plumber (2026-12-08).
 === hamsh /tmp/s2.hsh
@@ -146,7 +146,7 @@ script word beta
 script word gamma
 script n is 42
 twice gives 42
-52 52 279
+53 53 283
 --- status 0
 @ 158 | hamsh is one language since 2026-12-04, Python with commands in it (docs/hamsh-python.md): `hamsh FILE` runs the script and ends, printing nothing of its own (no start-up banner, no prompt after)
 === hamsh /tmp/a2.hsh one two
@@ -332,7 +332,7 @@ editedinien
 hamsh$ echo ho tab one
 ho tab one
 hamsh$ ls /bin/ | grep -v flash | wc
-52 52 279
+53 53 283
 hamsh$ cat /tmp/g/a
 a1
 a2

@@ -24,8 +24,10 @@ Ethernet controller as `/net/ether0` (`drivers/net/lan9118.ad`), on QEMU's
 user-mode network (`-nic user,net=192.168.7.0/24,host=192.168.7.1`): the
 device is 192.168.7.2 as on the USB link and 192.168.7.1 is the PC's own
 127.0.0.1, with no root and nothing changed on the PC. netd, ping and nc
-are in their images; `make test` and `make test-m4` run network mounts and cpu
-over it (`tests/9p/net9p_test.py`).
+are in their images, and ssh in the Cortex-M7 board's since 2026-12-12
+(that image is Hamnix Micro on a PC, [`hosted.md`](hosted.md), which
+forwards its ssh port); `make test` and `make test-m4` run network mounts
+and cpu over it (`tests/9p/net9p_test.py`).
 
 It was emulator-tested (Renode, the Feather image, frames through the USB
 controller model: `tests/nrf52/net_test.py`) and **run on the real Feather

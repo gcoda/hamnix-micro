@@ -132,6 +132,7 @@ the untested parts.
 |--|--|
 | [`docs/handbook.md`](docs/handbook.md) | **how the system works**: boot, memory, processes, system calls, files, namespaces, 9P, console, power, boards, tests, and the table of what is tested where |
 | [`docs/tour.md`](docs/tour.md) | a hands-on session, in QEMU or on a Teensy |
+| [`docs/hosted.md`](docs/hosted.md) | **Hamnix Micro on a PC in one command**, `tools/hamnix`: the QEMU image with the terminal as its console, the directory you are in at `/n/host`, a card and a flash chip that last, ssh, 9P and cpu on ports of 127.0.0.1; no root |
 | [`docs/namespaces.md`](docs/namespaces.md) | namespaces in detail: examples, lookup, cost, differences from Hamnix |
 | [`docs/devices.md`](docs/devices.md) | the files under `/dev`, which board has which, PWM, servos, ADC, SPI, a second UART, pin changes, a robot walkthrough, how a driver adds a file |
 | [`docs/9p.md`](docs/9p.md) | 9P: mounting a server, `/srv`, `exportfs`, the PC tools, what is and is not tested |
@@ -257,6 +258,7 @@ what emulators cannot show: the handbook, section 15.
 | `fs/svcfs.ad` | `/proc/svc`: the kernel's side of the shell's service supervisor |
 | `user/progs/exportfs.ad`, `srv.ad` | a 9P file server for a directory of its own namespace (to `/srv`, or over the console line); posting a serial device in `/srv` |
 | `tools/hm9p.py`, `tools/hm9pd.py` | the PC's side of 9P over a serial line: a client for the device's tree, a server for a PC directory (Python standard library) |
+| `tools/hamnix` | Hamnix Micro on the PC: starts the QEMU image as a user's program ([`docs/hosted.md`](docs/hosted.md)); `tests/hosted/hosted_test.py` |
 | `tests/9p/host_test.py` | the device's tree used from the host over the console UART |
 | `drivers/tty/conmux.ad`, `muxfs.ad` | milestone 8: the console line shared with a host tool (frames, three channels, flow control); its 9P channels as `/dev/mux/export`, `/dev/mux/pc`, `/srv/pc` |
 | `tools/hmterm.py` | the PC's side of that: a terminal, `--share DIR` for the device to mount, `--9p` a socket on which the device's tree is served (to `hm9p.py --bridge`, or to Linux's 9P client) |
