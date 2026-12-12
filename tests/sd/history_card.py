@@ -224,7 +224,7 @@ def main():
 
     print("[hist] --- run 3: a third emulator with that card", flush=True)
     r = rc.Run(card2)
-    o = out(r.sh("history | grep -c cut- ; ls /sd/home"))
+    o = out(r.sh("history | grep -c cut- ; ls -a /sd/home"))
     check(o[:1] == ["46"] or (o and o[0].isdigit() and 40 <= int(o[0]) <= 48), "the ring was loaded from the cut file (%r lines with cut- in them)" % o[:1])
     check(".hamsh_history" in o and "ap.txt" in o, "the file is one entry of /sd/home (%r)" % o[1:])
     check(r.end(), "halt")

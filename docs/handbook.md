@@ -1355,6 +1355,12 @@ while it runs: [`shell-memory.md`](shell-memory.md), section 6).
   average to print), `uname [-srma]` (from `/proc/version`; `-m` is the
   board) and `cmp [-s] A B` (the first byte that differs, POSIX's output).
 
+`ls` leaves out names that start with a dot (`.hamsh_history` in `~`)
+unless `-a` (or `-A`) is given, as on Unix (since 2026-12-12; until then
+it hid no names). A name given on the command line is always listed. The
+shell's `*` is not changed by this: it matches such names as before.
+flick's Files leaves them out too, and has no switch to show them.
+
 `ls`, `cp` and `mv` tell a directory from a file by its stat record (since
 2026-12-04; before, they opened the path and read it, so `ls FILE` printed
 the file and `cp -r` of a `/tmp` directory wrote its listing to a file).
@@ -1540,7 +1546,8 @@ was typed is there at the next boot.
   a time: a line entered in one shell at the very moment another shell
   writes its own is not added to the file.
 
-`ls ~` shows the file (`ls` hides no names). `tests/sd/history_card.py`
+`ls -a ~` shows the file (`ls` alone leaves out names that start with a
+dot, since 2026-12-12). `tests/sd/history_card.py`
 (`make test`, 11e) types lines, stops the emulator where it stands and
 reads the card on the PC and in a new emulator; it also runs three shells
 fed by pipes beside the console's (their lines run and are not kept), two

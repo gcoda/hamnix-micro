@@ -54,6 +54,13 @@ hamsh$ cd -
 hamsh$ echo /bin/*e*
 /bin/hello /bin/help /bin/ptest /bin/crel /bin/regprobe /bin/sleep /bin/setdate /bin/suspend /bin/idlestat /bin/keypress /bin/exportfs /bin/notetest /bin/uptime /bin/uname /bin/thrtest /bin/p9test /bin/trace /bin/netd /bin/echo /bin/head /bin/grep /bin/date /bin/free /bin/tee /bin/seq /bin/p9srv_demo
 --- status 0
+@ 80 | ls leaves out a name that starts with a dot unless -a is given, as on Unix, since 2026-12-12 (/tmp/g holds .hidden; 0.8's ls hid no names)
+=== ls /tmp/g
+hamsh$ ls /tmp/g
+a1
+a2
+b1
+--- status 0
 @ 97 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. /bin has plumb since the plumber (2026-12-08). sntp since 2026-12-12 (the clock from a time server).
 === ls /bin | grep -v flash | wc
 hamsh$ ls /bin | grep -v flash | wc
@@ -94,10 +101,10 @@ NameError: nosuchcommand: not a variable or command
 hamsh$ /tmp/g/a1
 /tmp/g/a1: exec: not a program (too short)
 --- status 126
-@ 115 | ls -l of a directory prints a long line for each name since 2026-12-12 (mode, owner, size, and the date when the file has one; 0.8 printed the names alone)
+@ 115 | ls -l of a directory prints a long line for each name since 2026-12-12 (mode, owner, size, and the date when the file has one; 0.8 printed the names alone) Since the same day ls leaves out a name that starts with a dot unless -a is given (/tmp/g holds .hidden): nine lines.
 === ll /tmp/g | wc
 hamsh$ ll /tmp/g | wc
-10 40 245
+9 36 217
 --- status 0
 @ 117 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. /bin has plumb since the plumber (2026-12-08). sntp since 2026-12-12 (the clock from a time server).
 === ls /bin | grep -v flash | count
@@ -220,6 +227,11 @@ hamsh$ hamsh -c "echo dash c"
 dash c
 hamsh$ echo after dash c
 after dash c
+--- status 0
+@ 197 | ls leaves out a name that starts with a dot unless -a is given, as on Unix, since 2026-12-12 (/tmp/g holds .hidden; 0.8's ls hid no names)
+=== ls /tmp/g | wc
+hamsh$ ls /tmp/g | wc
+9 9 34
 --- status 0
 @ 198 | the process numbers are higher: `$( )` lines earlier in the session start a process each now
 === sleep 1 &

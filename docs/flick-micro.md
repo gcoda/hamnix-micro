@@ -477,7 +477,9 @@ numbers; swiping it closed with unsaved changes; `/dev/power/ctl`;
 
 **Files** shows the namespace as flick's process sees it, from `/` (the
 boot namespace's `/bin`, `/dev`, `/fd`, `/proc`, `/sd`, `/srv`, `/tmp`, and
-`/n/flash` where there is one), one folder at a time:
+`/n/flash` where there is one), one folder at a time. Names that start
+with a dot (`~/.hamsh_history`) are not shown, as `ls` leaves them out
+without `-a` (since 2026-12-12); there is no switch to show them:
 
 ```
  ┌──────────────────────────────┐

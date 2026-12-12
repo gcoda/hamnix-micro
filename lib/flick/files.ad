@@ -297,8 +297,11 @@ def fx_stat(path: Ptr[uint8], ty: Ptr[uint32], ro: Ptr[uint32], size: Ptr[uint32
 
 
 def _add(name: Ptr[uint8], n: uint32):
-    if n == 0 or (name[0] == 46 and (n == 1 or (n == 2 and name[1] == 46))):
-        return                          # "." and ".." (a FAT folder lists them): the back button is ".."
+    if n == 0 or name[0] == 46:
+        # Names that start with a dot are not shown, as ls leaves them out
+        # without -a (2026-12-12: ~/.hamsh_history), "." and ".." among
+        # them (a FAT folder lists them): the back button is "..".
+        return
     if fx_n >= FL_MAX or fx_pool + n + 1 > FL_POOL:
         fx_more = fx_more + 1
         return
