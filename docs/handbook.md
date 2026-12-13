@@ -2125,7 +2125,7 @@ frames, as an echo comes back in the host's time: [`usb.md`](usb.md)).  On a boa
 output goes on and only the line's input is ignored while it echoes.
 Text a person types never has the mark, and is never held for more than a
 moment (0.03 s for a reader that waits, up to 0.25 s for the shell, which
-polls).  `/proc/console` shows `echo_recognised`, `echo_bytes_held`,
+polls), and held bytes always come before the bytes that came after them, also when the console's mode changes meanwhile (a 9P server's `wireon`: until 2026-12-13 the rest of a message passed a held byte, which then came last).  `/proc/console` shows `echo_recognised`, `echo_bytes_held`,
 `echo_filter`, `echo_muted_uart`, `echo_muted_usb`, `echo_unmutes` and
 `echo_muted_bytes`; `/dev/usb` shows `console_muted`;
 `echo echofilter off > /dev/consctl` turns it off (`on` again).

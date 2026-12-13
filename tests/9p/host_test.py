@@ -193,6 +193,31 @@ def main(argv):
         tr.write(b"echo after-a-kill | wc\r")
         tr.read_until(b"1 1 13", 20)
         check(True, "the server killed in mid-session (a note written through its own connection): the console is a console again")
+        # --- a host that answers the banner at once, in two pieces: the
+        # console's echo filter remembers the first bytes printed after a
+        # quiet moment (here " x", so a space) and holds a received byte that
+        # matches them.  Until 2026-12-13 exportfs printed its whole banner
+        # before switching the line to a wire, so the start of a Tversion
+        # could come in raw mode, its 0x20 (msize 8192) was held, and the
+        # rest, in wire mode, passed it: exportfs read the version string
+        # one byte short and answered "unknown" (tests/flash/session.py
+        # failed so under load, one run in 30 or so).  Here it failed 7 runs
+        # in 8.  Now the banner's line end comes after "wireon", and the
+        # console never lets a later byte pass a held one.
+        tr.write(b"\r")
+        time.sleep(0.3)
+        tr.write(b"sleep 1 ; printf ' x' ; exportfs /dev/console /\r")
+        tr.read_until(hm9p.BANNER, 20)
+        tr.read_until(b"\n", 5)
+        m = hm9p.struct.pack("<IBHI", 19, hm9p.TVERSION, 0xFFFF, 8192) + hm9p.struct.pack("<H", 6) + b"9P2000"
+        s.active = True
+        tr.write(m[:9])
+        time.sleep(0.02)
+        tr.write(m[9:])
+        size, t, tag = hm9p.struct.unpack("<IBH", tr.read_exact(7, 10))
+        body = tr.read_exact(size - 7, 10)
+        s.end()
+        check(t == hm9p.TVERSION + 1 and body.endswith(b"9P2000"), "a Tversion sent in two pieces the moment the banner's line ends, after a space was printed: answered 9P2000 (%r)" % body[6:])
         # --- authentication (exportfs -a, lib/auth9p.ad): the keys listed in
         # /etc/ssh/authorized_keys; throwaway keys made here, in the build
         # directory, and removed afterwards (with the device's file)

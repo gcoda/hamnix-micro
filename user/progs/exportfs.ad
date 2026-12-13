@@ -1380,7 +1380,14 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         say("exportfs: not a directory\n")
         return 1
     if wire >= 0:
-        say("exportfs: 9P on the console until four zero bytes arrive\n")
+        # The banner's line end is the host's word to begin (tools/hm9p.py
+        # waits for it), so it goes out after the line is a wire: until
+        # 2026-12-13 the whole banner came first, and a host that answered
+        # at once had the start of its Tversion read in raw mode, where the
+        # console's echo filter may hold a byte back (drivers/tty/console.ad)
+        # and where Ctrl-C, Ctrl-\ and 0x1E mean something.  The text goes
+        # first, so that a display of the console shows it.
+        say("exportfs: 9P on the console until four zero bytes arrive")
         if idle != cast[Ptr[uint8]](0):
             copy(&wk[0].tmp[0], "wireon ")
             copy(&wk[0].tmp[7], idle)
@@ -1389,8 +1396,9 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         elif sys_write(wire, "wireon", 6) < 0:
             wire = -2
         if wire == -2:
-            say("exportfs: the console line is shared with a host tool: serve /dev/mux/export instead\n")
+            say("\nexportfs: the console line is shared with a host tool: serve /dev/mux/export instead\n")
             return 1
+        say("\n")
     r: int32 = 1
     while r > 0:
         r = serve_one()

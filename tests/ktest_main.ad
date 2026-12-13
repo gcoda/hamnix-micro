@@ -23,7 +23,7 @@ from kernel.syscall import sys_count, sys_bad_ptr
 from mm.slab import kheap, uheap, kmalloc, kfree, kmalloc_aligned, umalloc_aligned, ufree, km_fail_after
 from mm.heap import Heap, heap_free, heap_check, heap_free_blocks, heap_largest_free, heap_total
 from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_write, vfs_lseek, vfs_mkdir, vfs_unlink, vfs_rename, vfs_open_stdio, vfs_open_count, OREAD, OWRITE, ORDWR, OTRUNC, OCREATE, OAPPEND
-from drivers.tty.console import console_rx_enable, console_input, console_set_mode, console_read, con_rx_bytes, con_rx_dropped, con_rx_irqs, CON_RAW, CON_COOKED
+from drivers.tty.console import console_rx_enable, console_input, console_set_mode, console_read, con_rx_bytes, con_rx_dropped, con_rx_irqs, CON_RAW, CON_COOKED, console_line_input, console_ctl, _ec_tx, ec_n
 from user.faults import fault_stack_overflow, fault_read, fault_write, fault_jump, fault_udf, fault_badsvc
 from tests.kt_user import stress_mix, u_stress, u_fphold, u_syscalls, u_child, f64_bits, u_bench_sys, u_bench_loop
 
@@ -1088,6 +1088,30 @@ def test_console():
     n = console_read(&buf[0], 16, 1)
     console_set_mode(CON_COOKED)
     check(cast[uint32](n == 4 and buf[0] == 27 and buf[2] == 65 and buf[3] == 13), "console: raw mode passes bytes through unedited (fed by the test, not the UART)")
+    # The echo filter (a PC line that echoes what the device prints) holds
+    # a byte that matches the start of what was printed last; a mode change
+    # to wire must not let later bytes pass it (2026-12-13: a Tversion's
+    # 0x20 held as the echo of a printed space, the rest of the message in
+    # wire mode ahead of it: tests/flash/session.py under load).
+    console_set_mode(CON_RAW)
+    while console_read(&buf[0], 16, 1) > 0:
+        pass
+    thread_sleep(250)                   # a quiet line: what is printed next is the filter's head
+    _ec_tx(32)
+    _ec_tx(120)                         # " x" printed
+    irq = cpu_irq_save()
+    console_line_input(0, 32)           # held: it could be the echo of the space
+    cpu_irq_restore(irq)
+    held: uint32 = ec_n[0]
+    wr: int32 = console_ctl("wireon 0", 8)
+    irq = cpu_irq_save()
+    console_line_input(0, 65)
+    console_line_input(0, 66)
+    cpu_irq_restore(irq)
+    n = console_read(&buf[0], 16, 1)
+    console_ctl("wireoff", 7)
+    console_set_mode(CON_COOKED)
+    check(cast[uint32](held == 1 and wr == 0 and n == 3 and buf[0] == 32 and buf[1] == 65 and buf[2] == 66), "console: a byte the echo filter holds when the line becomes a wire is read before the bytes that came after it")
 
 
 # ============================================================ 10. C code

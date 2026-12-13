@@ -187,7 +187,11 @@ con_tmp: Array[64, uint8]          # ... and echo or held messages on their way 
 # USB port left in its default mode).  On the line being typed on, a CR
 # there is Enter and is given at once (no delay for a person who types
 # Enter just after a key); the matching goes on from the LF of its echo.
-# Not while a host tool shares the line, and not in wire mode.
+# Not while a host tool shares the line, and not in wire mode.  Bytes held
+# when the line becomes a wire are given back first, as input of the mode
+# they came in; a byte that comes while the filter is not used never passes
+# held ones (until 2026-12-13 they waited for EC_HOLD and were given back
+# behind the wire's bytes: a 9P message with a byte moved to its end).
 EC_HEAD: uint32 = 24
 EC_WINDOW: uint64 = 200
 EC_HOLD: uint64 = 30
@@ -438,6 +442,15 @@ def _ec_filter(l: uint32, c: uint32) -> uint32:
     return 0
 
 
+# Whatever the lines hold is input now, in order.  Interrupts masked.
+def _ec_give_back():
+    l: uint32 = 0
+    while l < 2:
+        if ec_n[l] != 0:
+            _ec_flush(l)
+        l = l + 1
+
+
 # Held bytes that nothing followed for EC_HOLD ms: from a reader of the
 # console that would otherwise wait (console_read), and once a second from
 # the reaper thread.
@@ -621,6 +634,11 @@ def console_ctl(msg: Ptr[uint8], n: uint64) -> int32:
                 i = i + 1
         irq: uint32 = cpu_irq_save()
         if con_mode != CON_WIRE:
+            # bytes the echo filter holds came before the wire: they are
+            # input of the mode they came in, and ahead of the wire's bytes
+            # (2026-12-13: a Tversion's 0x20, held as the echo of a printed
+            # space, was given back after the rest of the message)
+            _ec_give_back()
             con_mode_saved = con_mode
             con_wire_sessions = con_wire_sessions + 1
         con_wire_owner = current_thread()[0].pid
@@ -1155,6 +1173,11 @@ def console_line_input(src: uint32, ch: uint32):
         if _ec_filter(src, ch & 255) != 0:
             return
         ec_typed = src
+    elif src < 2 and ec_n[src] != 0:
+        # the filter is not used now (wire mode, the shared mode, `echofilter
+        # off`), but holds bytes from before: they go first, a byte that
+        # came later never passes them
+        _ec_flush(src)
     console_uart_input(ch)
 
 
