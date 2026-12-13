@@ -636,8 +636,8 @@ changes with every run.
 
 | lane | what |
 |--|--|
-| `make test` (section 2) | the crypto's known-answer tests on the PC (`tests/crypto/host.sh`: lib/crypto compiled by Adder's LLVM lane for x86-64; RFC 6234, 7748, 8032, 8439 vectors and an OpenSSH packet, generated against OpenSSL); TweetNaCl's files as recorded |
-| `make test-m4` (section 8) | `cryptotest`, the whole known-answer set, in the shell session on QEMU's Cortex-M4F |
+| `make test` (section 2) | the crypto's known-answer tests on the PC (`tests/crypto/host.sh`: lib/crypto compiled by Adder's LLVM lane for x86-64; RFC 6234, 7748, 8032, 8439 vectors and an OpenSSH packet, generated against OpenSSL; for TLS, lib/tls/tlskat.ad: FIPS 197 AES, AES-GCM, RFC 8439's AEAD, SHA-384, RFC 4231 HMAC, RFC 5869 HKDF, ECDSA P-256 and P-384, RSA PKCS#1 and PSS up to 4096 bits); TweetNaCl's files as recorded |
+| `make test-m4` (section 8) | `cryptotest`, the whole known-answer set, TLS's too, in the shell session on QEMU's Cortex-M4F |
 | `make test-nrf52` | `tests/nrf52/net_test.py` in Renode: the Feather image, frames through the USB controller model (ARP, ping, DHCP, a reset for a closed port, two calls at once into `nc -l` with a lost segment and two out of order, a call out with retransmission against a small window and MSS, UDP both ways, ping from the device, `/net`'s files; names: the script is the DNS server on 192.168.7.1, with A answers, NXDOMAIN and silence: `/etc/ndb`, `csquery`, `dnsquery`, the cache, `nc new.test hm-echo` and `ping pc`; 51 checks); `usb_fn_test.py` with netd in pingd's place. The same script runs against the Teensy's image (`make test-teensy`, step `usbsys`). It never reaches a real network |
 | `make test-nrf52`, `make test-teensy` | `/dev/random`: two reads through Renode's RNG model (`renode_robot`); the TRNG driver against a register model in `tests/imxrt/drvtest.sh` (six checks: set-up, word order, a block boundary, continuing a block, ERR, a dead TRNG) |
 | the device | `ssh -T`: one vector of each primitive, and their times |

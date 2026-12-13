@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
 # tests/crypto/host.sh -- the known-answer tests of lib/crypto on the PC:
-# lib/crypto/kat.ad compiled by the Adder compiler's LLVM lane for x86-64
-# (host_ac --backend=llvm, clang), then run.  The same file runs on the
-# device as `ssh -T`.  Exit status 0 when every check passed.
+# lib/crypto/kat.ad and lib/tls/tlskat.ad compiled by the Adder compiler's
+# LLVM lane for x86-64 (host_ac --backend=llvm, clang), then run.  The same
+# files run on the device as `ssh -T` and `cryptotest`.  Exit status 0 when
+# every check passed.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 ADDER="${ADDER:-../adder}"

@@ -151,7 +151,7 @@ done < <(sed -n '/^Files taken/,/^$/p' third_party/tweetnacl/UPSTREAM | grep -E 
 # Adder LLVM lane for x86-64; the device runs them as `ssh -T`, qemu-m4 as
 # `cryptotest` in section 8)
 if B=$B/crypto-host ADDER=$ADDER bash tests/crypto/host.sh > $B/crypto-host.log 2>&1; then
-    ok "crypto: $(grep -c '^kat: ok' $B/crypto-host.log) known-answer checks (SHA-2, X25519, Ed25519, ChaCha20, Poly1305, the OpenSSH packet, hamnix-9ps v1's exchange hash, keys and record) on the PC"
+    ok "crypto: $(grep -c '^kat: ok' $B/crypto-host.log) known-answer checks (SHA-2, X25519, Ed25519, ChaCha20, Poly1305, the OpenSSH packet, hamnix-9ps v1's exchange hash, keys and record; for TLS: AES-GCM, ChaCha20-Poly1305, SHA-384, HKDF, ECDSA, RSA) on the PC"
 else
     bad "crypto: known-answer tests on the PC ($B/crypto-host.log)"; grep -v '^kat: ok' $B/crypto-host.log | tail -5
 fi

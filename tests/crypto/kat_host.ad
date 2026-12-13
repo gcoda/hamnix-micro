@@ -3,10 +3,11 @@
 # Hamnix Micro -- the crypto known-answer tests as a program for the PC
 # (tests/crypto/host.sh): lib/crypto compiled by the same Adder LLVM lane
 # as the device's programs, for x86-64.  Both the full set and the subset
-# the device's ssh carries.
+# the device's ssh carries, and TLS's (lib/tls/tlskat.ad).
 from lib.crypto.kat import kat_run
 from lib.crypto.katmini import kat_mini
+from lib.tls.tlskat import tls_kat_run
 
 
 def main() -> int32:
-    return kat_run() + kat_mini()
+    return kat_run() + kat_mini() + tls_kat_run()

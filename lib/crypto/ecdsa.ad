@@ -1,0 +1,377 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- ECDSA signature verification (FIPS 186-4, SEC 1 4.1.4)
+# on the NIST curves P-256 and P-384: what certificates and TLS 1.3
+# servers sign with besides RSA (lib/tls).  Written from the standards;
+# the curve arithmetic is Jacobian coordinates with a = -3 (the "dbl-2001-b"
+# and "add-2007-bl" formulas of the Explicit-Formulas Database) over the
+# Montgomery numbers of lib/crypto/bn.ad, u1*G + u2*Q in one pass
+# (Shamir's trick).  Verification only: every value is public, so the code
+# branches on data and is not constant-time.
+#
+#   ecdsa_verify(curve, pub, plen, digest, dlen, r, rlen, s, slen) -> 1 / 0
+#   ecdsa_verify_der(curve, pub, plen, digest, dlen, sig, siglen) -> 1 / 0
+#       curve EC_P256 or EC_P384; pub the uncompressed point (04 || X || Y);
+#       sig the DER SEQUENCE { r INTEGER, s INTEGER } that X.509 and TLS use.
+
+from lib.crypto.bn import Mont, mont_init, mont_mul, mont_to, mont_from, mont_exp, bn_from_be, bn_to_be, bn_cmp, bn_add, bn_sub, bn_zero, bn_copy, bn_is_zero
+
+EC_P256: uint32 = 1
+EC_P384: uint32 = 2
+
+
+class EcPt:
+    x: Array[12, uint32]
+    y: Array[12, uint32]
+    z: Array[12, uint32]
+    inf: uint32
+
+
+_P: Mont
+_N: Mont
+_curve: uint32 = 0
+_nl: uint32 = 0                        # limbs
+_nb: uint32 = 0                        # bytes
+_pm2: Array[48, uint8]                 # p - 2, n - 2: the exponents of an inverse
+_nm2: Array[48, uint8]
+_b: Array[12, uint32]                  # b, in Montgomery form
+_one: Array[12, uint32]                # 1, in Montgomery form
+_g: EcPt
+_q: EcPt
+_gq: EcPt
+_r: EcPt
+
+
+def _c_p(c: uint32) -> Ptr[uint8]:
+    if c == EC_P256:
+        return "\xff\xff\xff\xff\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
+    return "\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff"
+
+
+def _c_b(c: uint32) -> Ptr[uint8]:
+    if c == EC_P256:
+        return "\x5a\xc6\x35\xd8\xaa\x3a\x93\xe7\xb3\xeb\xbd\x55\x76\x98\x86\xbc\x65\x1d\x06\xb0\xcc\x53\xb0\xf6\x3b\xce\x3c\x3e\x27\xd2\x60\x4b"
+    return "\xb3\x31\x2f\xa7\xe2\x3e\xe7\xe4\x98\x8e\x05\x6b\xe3\xf8\x2d\x19\x18\x1d\x9c\x6e\xfe\x81\x41\x12\x03\x14\x08\x8f\x50\x13\x87\x5a\xc6\x56\x39\x8d\x8a\x2e\xd1\x9d\x2a\x85\xc8\xed\xd3\xec\x2a\xef"
+
+
+def _c_n(c: uint32) -> Ptr[uint8]:
+    if c == EC_P256:
+        return "\xff\xff\xff\xff\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xbc\xe6\xfa\xad\xa7\x17\x9e\x84\xf3\xb9\xca\xc2\xfc\x63\x25\x51"
+    return "\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xc7\x63\x4d\x81\xf4\x37\x2d\xdf\x58\x1a\x0d\xb2\x48\xb0\xa7\x7a\xec\xec\x19\x6a\xcc\xc5\x29\x73"
+
+
+def _c_gx(c: uint32) -> Ptr[uint8]:
+    if c == EC_P256:
+        return "\x6b\x17\xd1\xf2\xe1\x2c\x42\x47\xf8\xbc\xe6\xe5\x63\xa4\x40\xf2\x77\x03\x7d\x81\x2d\xeb\x33\xa0\xf4\xa1\x39\x45\xd8\x98\xc2\x96"
+    return "\xaa\x87\xca\x22\xbe\x8b\x05\x37\x8e\xb1\xc7\x1e\xf3\x20\xad\x74\x6e\x1d\x3b\x62\x8b\xa7\x9b\x98\x59\xf7\x41\xe0\x82\x54\x2a\x38\x55\x02\xf2\x5d\xbf\x55\x29\x6c\x3a\x54\x5e\x38\x72\x76\x0a\xb7"
+
+
+def _c_gy(c: uint32) -> Ptr[uint8]:
+    if c == EC_P256:
+        return "\x4f\xe3\x42\xe2\xfe\x1a\x7f\x9b\x8e\xe7\xeb\x4a\x7c\x0f\x9e\x16\x2b\xce\x33\x57\x6b\x31\x5e\xce\xcb\xb6\x40\x68\x37\xbf\x51\xf5"
+    return "\x36\x17\xde\x4a\x96\x26\x2c\x6f\x5d\x9e\x98\xbf\x92\x92\xdc\x29\xf8\xf4\x1d\xbd\x28\x9a\x14\x7c\xe9\xda\x31\x13\xb5\xf0\xb8\xc0\x0a\x60\xb1\xce\x1d\x7e\x81\x9d\x7a\x43\x1d\x7c\x90\xea\x0e\x5f"
+
+
+def _minus2(d: Ptr[uint8], s: Ptr[uint8], n: uint32):
+    i: uint32 = 0
+    while i < n:
+        d[i] = s[i]
+        i = i + 1
+    b: uint32 = 2
+    i = n
+    while i > 0 and b != 0:
+        i = i - 1
+        v: uint32 = cast[uint32](d[i])
+        if v >= b:
+            d[i] = cast[uint8](v - b)
+            b = 0
+        else:
+            d[i] = cast[uint8](v + 256 - b)
+            b = 1
+
+
+def _setup(c: uint32) -> int32:
+    if _curve == c:
+        return 0
+    _curve = 0
+    nb: uint32 = 32
+    if c == EC_P384:
+        nb = 48
+    elif c != EC_P256:
+        return -1
+    if mont_init(&_P, _c_p(c), nb) < 0 or mont_init(&_N, _c_n(c), nb) < 0:
+        return -1
+    _nb = nb
+    _nl = nb >> 2
+    _minus2(&_pm2[0], _c_p(c), nb)
+    _minus2(&_nm2[0], _c_n(c), nb)
+    bn_from_be(&_b[0], _nl, _c_b(c), nb)
+    mont_to(&_P, &_b[0], &_b[0])
+    bn_zero(&_one[0], _nl)
+    _one[0] = 1
+    mont_to(&_P, &_one[0], &_one[0])
+    bn_from_be(&_g.x[0], _nl, _c_gx(c), nb)
+    bn_from_be(&_g.y[0], _nl, _c_gy(c), nb)
+    mont_to(&_P, &_g.x[0], &_g.x[0])
+    mont_to(&_P, &_g.y[0], &_g.y[0])
+    bn_copy(&_g.z[0], &_one[0], _nl)
+    _g.inf = 0
+    _curve = c
+    return 0
+
+
+@noinline
+def _fadd(r: Ptr[uint32], a: Ptr[uint32], b: Ptr[uint32]):
+    c: uint32 = bn_add(r, a, b, _nl)
+    if c != 0 or bn_cmp(r, &_P.m[0], _nl) >= 0:
+        bn_sub(r, r, &_P.m[0], _nl)
+
+
+@noinline
+def _fsub(r: Ptr[uint32], a: Ptr[uint32], b: Ptr[uint32]):
+    if bn_sub(r, a, b, _nl) != 0:
+        bn_add(r, r, &_P.m[0], _nl)
+
+
+@noinline
+def _fmul(r: Ptr[uint32], a: Ptr[uint32], b: Ptr[uint32]):
+    mont_mul(&_P, r, a, b)
+
+
+def _pcopy(d: Ptr[EcPt], s: Ptr[EcPt]):
+    bn_copy(&d[0].x[0], &s[0].x[0], _nl)
+    bn_copy(&d[0].y[0], &s[0].y[0], _nl)
+    bn_copy(&d[0].z[0], &s[0].z[0], _nl)
+    d[0].inf = s[0].inf
+
+
+# r = 2a (r may be a)
+@noinline
+def _dbl(r: Ptr[EcPt], a: Ptr[EcPt]):
+    if a[0].inf != 0 or bn_is_zero(&a[0].y[0], _nl) != 0:
+        r[0].inf = 1
+        return
+    delta: Array[12, uint32]
+    gamma: Array[12, uint32]
+    beta: Array[12, uint32]
+    alpha: Array[12, uint32]
+    t1: Array[12, uint32]
+    t2: Array[12, uint32]
+    x3: Array[12, uint32]
+    _fmul(&delta[0], &a[0].z[0], &a[0].z[0])
+    _fmul(&gamma[0], &a[0].y[0], &a[0].y[0])
+    _fmul(&beta[0], &a[0].x[0], &gamma[0])
+    _fsub(&t1[0], &a[0].x[0], &delta[0])
+    _fadd(&t2[0], &a[0].x[0], &delta[0])
+    _fmul(&t1[0], &t1[0], &t2[0])
+    _fadd(&alpha[0], &t1[0], &t1[0])
+    _fadd(&alpha[0], &alpha[0], &t1[0])
+    # X3 = alpha^2 - 8 beta
+    _fmul(&x3[0], &alpha[0], &alpha[0])
+    _fadd(&t1[0], &beta[0], &beta[0])          # 2 beta
+    _fadd(&t1[0], &t1[0], &t1[0])              # 4 beta
+    _fadd(&t2[0], &t1[0], &t1[0])              # 8 beta
+    _fsub(&x3[0], &x3[0], &t2[0])
+    # Z3 = (Y + Z)^2 - gamma - delta
+    _fadd(&t2[0], &a[0].y[0], &a[0].z[0])
+    _fmul(&t2[0], &t2[0], &t2[0])
+    _fsub(&t2[0], &t2[0], &gamma[0])
+    _fsub(&r[0].z[0], &t2[0], &delta[0])
+    # Y3 = alpha (4 beta - X3) - 8 gamma^2
+    _fsub(&t1[0], &t1[0], &x3[0])
+    _fmul(&t1[0], &alpha[0], &t1[0])
+    _fmul(&gamma[0], &gamma[0], &gamma[0])
+    _fadd(&gamma[0], &gamma[0], &gamma[0])
+    _fadd(&gamma[0], &gamma[0], &gamma[0])
+    _fadd(&gamma[0], &gamma[0], &gamma[0])
+    _fsub(&r[0].y[0], &t1[0], &gamma[0])
+    bn_copy(&r[0].x[0], &x3[0], _nl)
+    r[0].inf = 0
+
+
+# r = a + b (r may be a or b)
+@noinline
+def _add(r: Ptr[EcPt], a: Ptr[EcPt], b: Ptr[EcPt]):
+    if a[0].inf != 0:
+        _pcopy(r, b)
+        return
+    if b[0].inf != 0:
+        _pcopy(r, a)
+        return
+    z1z1: Array[12, uint32]
+    z2z2: Array[12, uint32]
+    u1: Array[12, uint32]
+    u2: Array[12, uint32]
+    s1: Array[12, uint32]
+    s2: Array[12, uint32]
+    h: Array[12, uint32]
+    i: Array[12, uint32]
+    j: Array[12, uint32]
+    v: Array[12, uint32]
+    t: Array[12, uint32]
+    _fmul(&z1z1[0], &a[0].z[0], &a[0].z[0])
+    _fmul(&z2z2[0], &b[0].z[0], &b[0].z[0])
+    _fmul(&u1[0], &a[0].x[0], &z2z2[0])
+    _fmul(&u2[0], &b[0].x[0], &z1z1[0])
+    _fmul(&s1[0], &a[0].y[0], &b[0].z[0])
+    _fmul(&s1[0], &s1[0], &z2z2[0])
+    _fmul(&s2[0], &b[0].y[0], &a[0].z[0])
+    _fmul(&s2[0], &s2[0], &z1z1[0])
+    _fsub(&h[0], &u2[0], &u1[0])
+    _fsub(&s2[0], &s2[0], &s1[0])              # s2 - s1
+    if bn_is_zero(&h[0], _nl) != 0:
+        if bn_is_zero(&s2[0], _nl) != 0:
+            _dbl(r, a)
+        else:
+            r[0].inf = 1
+        return
+    _fadd(&i[0], &h[0], &h[0])
+    _fmul(&i[0], &i[0], &i[0])                 # I = (2H)^2
+    _fmul(&j[0], &h[0], &i[0])                 # J = H I
+    _fadd(&s2[0], &s2[0], &s2[0])              # r = 2 (S2 - S1)
+    _fmul(&v[0], &u1[0], &i[0])                # V = U1 I
+    # Z3 = ((Z1 + Z2)^2 - Z1Z1 - Z2Z2) H
+    _fadd(&t[0], &a[0].z[0], &b[0].z[0])
+    _fmul(&t[0], &t[0], &t[0])
+    _fsub(&t[0], &t[0], &z1z1[0])
+    _fsub(&t[0], &t[0], &z2z2[0])
+    _fmul(&r[0].z[0], &t[0], &h[0])
+    # X3 = r^2 - J - 2 V
+    _fmul(&t[0], &s2[0], &s2[0])
+    _fsub(&t[0], &t[0], &j[0])
+    _fsub(&t[0], &t[0], &v[0])
+    _fsub(&t[0], &t[0], &v[0])
+    # Y3 = r (V - X3) - 2 S1 J
+    _fsub(&v[0], &v[0], &t[0])
+    _fmul(&v[0], &s2[0], &v[0])
+    _fmul(&s1[0], &s1[0], &j[0])
+    _fadd(&s1[0], &s1[0], &s1[0])
+    _fsub(&r[0].y[0], &v[0], &s1[0])
+    bn_copy(&r[0].x[0], &t[0], _nl)
+    r[0].inf = 0
+
+
+def _bit(k: Ptr[uint32], i: uint32) -> uint32:
+    return (k[i >> 5] >> (i & 31)) & 1
+
+
+# 1 when (r, s) is a valid signature of digest by the key pub, else 0.
+def ecdsa_verify(curve: uint32, pub: Ptr[uint8], plen: uint32, digest: Ptr[uint8], dlen: uint32, r: Ptr[uint8], rlen: uint32, s: Ptr[uint8], slen: uint32) -> uint32:
+    if _setup(curve) < 0:
+        return 0
+    nl: uint32 = _nl
+    nb: uint32 = _nb
+    rr: Array[12, uint32]
+    ss: Array[12, uint32]
+    e: Array[12, uint32]
+    w: Array[12, uint32]
+    u1: Array[12, uint32]
+    u2: Array[12, uint32]
+    t: Array[12, uint32]
+    t2: Array[12, uint32]
+    if bn_from_be(&rr[0], nl, r, rlen) < 0 or bn_from_be(&ss[0], nl, s, slen) < 0:
+        return 0
+    if bn_is_zero(&rr[0], nl) != 0 or bn_is_zero(&ss[0], nl) != 0:
+        return 0
+    if bn_cmp(&rr[0], &_N.m[0], nl) >= 0 or bn_cmp(&ss[0], &_N.m[0], nl) >= 0:
+        return 0
+    # e: the digest's leftmost bits, as many as n has
+    el: uint32 = dlen
+    if el > nb:
+        el = nb
+    bn_from_be(&e[0], nl, digest, el)
+    if bn_cmp(&e[0], &_N.m[0], nl) >= 0:
+        bn_sub(&e[0], &e[0], &_N.m[0], nl)
+    # the public key: on the curve, y^2 = x^3 - 3x + b
+    if plen != 1 + 2 * nb or pub[0] != 4:
+        return 0
+    bn_from_be(&_q.x[0], nl, &pub[1], nb)
+    bn_from_be(&_q.y[0], nl, &pub[1 + nb], nb)
+    if bn_cmp(&_q.x[0], &_P.m[0], nl) >= 0 or bn_cmp(&_q.y[0], &_P.m[0], nl) >= 0:
+        return 0
+    mont_to(&_P, &_q.x[0], &_q.x[0])
+    mont_to(&_P, &_q.y[0], &_q.y[0])
+    bn_copy(&_q.z[0], &_one[0], nl)
+    _q.inf = 0
+    _fmul(&t[0], &_q.x[0], &_q.x[0])
+    _fmul(&t[0], &t[0], &_q.x[0])
+    _fsub(&t[0], &t[0], &_q.x[0])
+    _fsub(&t[0], &t[0], &_q.x[0])
+    _fsub(&t[0], &t[0], &_q.x[0])
+    _fadd(&t[0], &t[0], &_b[0])
+    _fmul(&t2[0], &_q.y[0], &_q.y[0])
+    if bn_cmp(&t[0], &t2[0], nl) != 0:
+        return 0
+    # w = s^-1 mod n; u1 = e w, u2 = r w (w in Montgomery form, so the
+    # products come out plain)
+    mont_to(&_N, &w[0], &ss[0])
+    mont_exp(&_N, &w[0], &w[0], &_nm2[0], nb)
+    mont_mul(&_N, &u1[0], &e[0], &w[0])
+    mont_mul(&_N, &u2[0], &rr[0], &w[0])
+    _add(&_gq, &_g, &_q)
+    _r.inf = 1
+    i: uint32 = 8 * nb
+    while i > 0:
+        i = i - 1
+        _dbl(&_r, &_r)
+        b1: uint32 = _bit(&u1[0], i)
+        b2: uint32 = _bit(&u2[0], i)
+        if b1 != 0 and b2 != 0:
+            _add(&_r, &_r, &_gq)
+        elif b1 != 0:
+            _add(&_r, &_r, &_g)
+        elif b2 != 0:
+            _add(&_r, &_r, &_q)
+    if _r.inf != 0:
+        return 0
+    # x = X / Z^2, mod n
+    _fmul(&t[0], &_r.z[0], &_r.z[0])
+    mont_exp(&_P, &t[0], &t[0], &_pm2[0], nb)
+    _fmul(&t[0], &_r.x[0], &t[0])
+    mont_from(&_P, &t[0], &t[0])
+    if bn_cmp(&t[0], &_N.m[0], nl) >= 0:
+        bn_sub(&t[0], &t[0], &_N.m[0], nl)
+    if bn_cmp(&t[0], &rr[0], nl) != 0:
+        return 0
+    return 1
+
+
+# One DER INTEGER at sig[*at]: its value's offset and length (a leading
+# zero byte dropped).  0, or -1.
+def _int(sig: Ptr[uint8], end: uint32, at: Ptr[uint32], off: Ptr[uint32], len: Ptr[uint32]) -> int32:
+    p: uint32 = at[0]
+    if p + 2 > end or sig[p] != 2:
+        return -1
+    l: uint32 = cast[uint32](sig[p + 1])
+    if l == 0 or l > 0x7F or p + 2 + l > end:
+        return -1
+    off[0] = p + 2
+    len[0] = l
+    while len[0] > 1 and sig[off[0]] == 0:
+        off[0] = off[0] + 1
+        len[0] = len[0] - 1
+    at[0] = p + 2 + l
+    return 0
+
+
+def ecdsa_verify_der(curve: uint32, pub: Ptr[uint8], plen: uint32, digest: Ptr[uint8], dlen: uint32, sig: Ptr[uint8], siglen: uint32) -> uint32:
+    if siglen < 8 or sig[0] != 0x30:
+        return 0
+    at: uint32 = 2
+    end: uint32 = 0
+    if sig[1] == 0x81:
+        end = 3 + cast[uint32](sig[2])
+        at = 3
+    elif sig[1] < 0x80:
+        end = 2 + cast[uint32](sig[1])
+    else:
+        return 0
+    if end != siglen:
+        return 0
+    ro: uint32 = 0
+    rl: uint32 = 0
+    so: uint32 = 0
+    sl: uint32 = 0
+    if _int(sig, end, &at, &ro, &rl) < 0 or _int(sig, end, &at, &so, &sl) < 0 or at != end:
+        return 0
+    return ecdsa_verify(curve, pub, plen, digest, dlen, &sig[ro], rl, &sig[so], sl)

@@ -9,7 +9,9 @@
 # halves of SHA-512's, so one table in flash serves both.
 #
 # Use: sha256_init(&c), sha256_update(&c, p, n) any number of times,
-# sha256_final(&c, out32); the same for sha512 with out64.  No allocation;
+# sha256_final(&c, out32); the same for sha512 with out64.  SHA-384 is
+# SHA-512 with its own initial value, cut to 48 bytes: sha384_init(&c),
+# sha512_update, sha384_final(&c, out48) (certificates, lib/tls).  No allocation;
 # a context is 108 (SHA-256) or 208 (SHA-512) bytes.
 
 
@@ -57,6 +59,13 @@ def _iv() -> Ptr[uint8]:
     return (
             "\x6a\x09\xe6\x67\xf3\xbc\xc9\x08\xbb\x67\xae\x85\x84\xca\xa7\x3b\x3c\x6e\xf3\x72\xfe\x94\xf8\x2b\xa5\x4f\xf5\x3a\x5f\x1d\x36\xf1"
             "\x51\x0e\x52\x7f\xad\xe6\x82\xd1\x9b\x05\x68\x8c\x2b\x3e\x6c\x1f\x1f\x83\xd9\xab\xfb\x41\xbd\x6b\x5b\xe0\xcd\x19\x13\x7e\x21\x79")
+
+
+# SHA-384's initial value, big-endian.
+def _iv384() -> Ptr[uint8]:
+    return (
+            "\xcb\xbb\x9d\x5d\xc1\x05\x9e\xd8\x62\x9a\x29\x2a\x36\x7c\xd5\x07\x91\x59\x01\x5a\x30\x70\xdd\x17\x15\x2f\xec\xd8\xf7\x0e\x59\x39"
+            "\x67\x33\x26\x67\xff\xc0\x0b\x31\x8e\xb4\x4a\x87\x68\x58\x15\x11\xdb\x0c\x2e\x0d\x64\xf9\x8f\xa7\x47\xb5\x48\x1d\xbe\xfa\x4f\xa4")
 
 
 def _be64(p: Ptr[uint8]) -> uint64:
@@ -286,3 +295,22 @@ def sha512(out: Ptr[uint8], p: Ptr[uint8], n: uint64):
     sha512_init(&c)
     sha512_update(&c, p, n)
     sha512_final(&c, out)
+
+
+def sha384_init(c: Ptr[Sha512]):
+    iv: Ptr[uint8] = _iv384()
+    i: uint32 = 0
+    while i < 8:
+        c[0].h[i] = _be64(&iv[8 * i])
+        i = i + 1
+    c[0].n = 0
+    c[0].total = 0
+
+
+def sha384_final(c: Ptr[Sha512], out: Ptr[uint8]):
+    t: Array[64, uint8]
+    sha512_final(c, &t[0])
+    i: uint32 = 0
+    while i < 48:
+        out[i] = t[i]
+        i = i + 1

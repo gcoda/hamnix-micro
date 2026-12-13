@@ -1,0 +1,228 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- big numbers modulo an odd number, Montgomery's way: what
+# RSA and ECDSA signature *verification* need (lib/crypto/rsa.ad,
+# lib/crypto/ecdsa.ad).  Written from Koc, Acar and Kaliski, "Analyzing and
+# Comparing Montgomery Multiplication Algorithms" (CIOS).
+#
+# Every value here is public (a signature, a public key, a hash), so the
+# code branches on data and is not constant-time: do not use it with a
+# secret.  Numbers are little-endian arrays of 32-bit limbs, up to
+# BN_LIMBS (4096 bits and a spare limb).
+#
+#   mont_init(&M, mod, len)       the modulus, big-endian bytes; 0 or -1
+#   mont_mul(&M, r, a, b)         r = a * b / R mod m  (R = 2^(32 n))
+#   mont_to(&M, r, a)             r = a * R mod m (into Montgomery form)
+#   mont_from(&M, r, a)           r = a / R mod m (out of it)
+#   mont_exp(&M, r, a, e, elen)   r = a^e, a and r in Montgomery form,
+#                                 e big-endian bytes
+#   bn_from_be, bn_to_be, bn_cmp, bn_add, bn_sub, bn_is_zero
+
+BN_LIMBS: uint32 = 130
+
+
+class Mont:
+    m: Array[130, uint32]
+    r2: Array[130, uint32]             # R^2 mod m
+    n: uint32                          # limbs in use
+    m0i: uint32                        # -m^-1 mod 2^32
+
+
+def bn_zero(a: Ptr[uint32], n: uint32):
+    i: uint32 = 0
+    while i < n:
+        a[i] = 0
+        i = i + 1
+
+
+def bn_copy(d: Ptr[uint32], s: Ptr[uint32], n: uint32):
+    i: uint32 = 0
+    while i < n:
+        d[i] = s[i]
+        i = i + 1
+
+
+def bn_is_zero(a: Ptr[uint32], n: uint32) -> uint32:
+    i: uint32 = 0
+    while i < n:
+        if a[i] != 0:
+            return 0
+        i = i + 1
+    return 1
+
+
+# a[0..n) from the big-endian bytes src[0..len), leading zero bytes
+# allowed.  0, or -1 when the value does not fit n limbs.
+@noinline
+def bn_from_be(a: Ptr[uint32], n: uint32, src: Ptr[uint8], len: uint32) -> int32:
+    bn_zero(a, n)
+    i: uint32 = 0
+    while i < len:
+        b: uint32 = cast[uint32](src[len - 1 - i])
+        if b != 0 and i >= 4 * n:
+            return -1
+        if i < 4 * n:
+            a[i >> 2] = a[i >> 2] | (b << ((i & 3) * 8))
+        i = i + 1
+    return 0
+
+
+# a as len big-endian bytes (cut at the top if it does not fit).
+def bn_to_be(dst: Ptr[uint8], len: uint32, a: Ptr[uint32], n: uint32):
+    i: uint32 = 0
+    while i < len:
+        v: uint32 = 0
+        if i < 4 * n:
+            v = (a[i >> 2] >> ((i & 3) * 8)) & 0xFF
+        dst[len - 1 - i] = cast[uint8](v)
+        i = i + 1
+
+
+# -1, 0, 1 as a < b, a == b, a > b.
+@noinline
+def bn_cmp(a: Ptr[uint32], b: Ptr[uint32], n: uint32) -> int32:
+    i: uint32 = n
+    while i > 0:
+        i = i - 1
+        if a[i] != b[i]:
+            if a[i] < b[i]:
+                return -1
+            return 1
+    return 0
+
+
+# r = a + b; the carry out.
+@noinline
+def bn_add(r: Ptr[uint32], a: Ptr[uint32], b: Ptr[uint32], n: uint32) -> uint32:
+    c: uint64 = 0
+    i: uint32 = 0
+    while i < n:
+        c = c + cast[uint64](a[i]) + cast[uint64](b[i])
+        r[i] = cast[uint32](c & 0xFFFFFFFF)
+        c = c >> 32
+        i = i + 1
+    return cast[uint32](c)
+
+
+# r = a - b; the borrow out (1 when a < b).
+@noinline
+def bn_sub(r: Ptr[uint32], a: Ptr[uint32], b: Ptr[uint32], n: uint32) -> uint32:
+    br: uint64 = 0
+    i: uint32 = 0
+    while i < n:
+        d: uint64 = cast[uint64](a[i]) - cast[uint64](b[i]) - br
+        r[i] = cast[uint32](d & 0xFFFFFFFF)
+        br = (d >> 32) & 1
+        i = i + 1
+    return cast[uint32](br)
+
+
+# 0, or -1: the modulus is even, zero, or longer than 4128 bits.
+def mont_init(M: Ptr[Mont], mod: Ptr[uint8], len: uint32) -> int32:
+    while len > 0 and mod[0] == 0:
+        mod = &mod[1]
+        len = len - 1
+    if len == 0 or (mod[len - 1] & 1) == 0:
+        return -1
+    n: uint32 = (len + 3) >> 2
+    if n > BN_LIMBS - 1:
+        return -1
+    M[0].n = n
+    bn_from_be(&M[0].m[0], n, mod, len)
+    # -m^-1 mod 2^32 by Newton's iteration (each step doubles the bits)
+    m0: uint32 = M[0].m[0]
+    x: uint32 = 1
+    k: uint32 = 0
+    while k < 5:
+        x = x * (2 - m0 * x)
+        k = k + 1
+    M[0].m0i = 0 - x
+    # R^2 mod m: 1 doubled 64 n times, reduced at each step
+    r: Ptr[uint32] = &M[0].r2[0]
+    bn_zero(r, n)
+    r[0] = 1
+    k = 0
+    while k < 64 * n:
+        top: uint32 = r[n - 1] >> 31
+        i: uint32 = n - 1
+        while i > 0:
+            r[i] = (r[i] << 1) | (r[i - 1] >> 31)
+            i = i - 1
+        r[0] = r[0] << 1
+        if top != 0 or bn_cmp(r, &M[0].m[0], n) >= 0:
+            bn_sub(r, r, &M[0].m[0], n)
+        k = k + 1
+    return 0
+
+
+@noinline
+def mont_mul(M: Ptr[Mont], r: Ptr[uint32], a: Ptr[uint32], b: Ptr[uint32]):
+    t: Array[132, uint32]
+    n: uint32 = M[0].n
+    m: Ptr[uint32] = &M[0].m[0]
+    bn_zero(&t[0], n + 2)
+    i: uint32 = 0
+    while i < n:
+        bi: uint64 = cast[uint64](b[i])
+        c: uint64 = 0
+        j: uint32 = 0
+        while j < n:
+            c = cast[uint64](t[j]) + cast[uint64](a[j]) * bi + c
+            t[j] = cast[uint32](c & 0xFFFFFFFF)
+            c = c >> 32
+            j = j + 1
+        c = cast[uint64](t[n]) + c
+        t[n] = cast[uint32](c & 0xFFFFFFFF)
+        t[n + 1] = cast[uint32](c >> 32)
+        q: uint64 = cast[uint64](t[0] * M[0].m0i)
+        c = (cast[uint64](t[0]) + cast[uint64](m[0]) * q) >> 32
+        j = 1
+        while j < n:
+            c = cast[uint64](t[j]) + cast[uint64](m[j]) * q + c
+            t[j - 1] = cast[uint32](c & 0xFFFFFFFF)
+            c = c >> 32
+            j = j + 1
+        c = cast[uint64](t[n]) + c
+        t[n - 1] = cast[uint32](c & 0xFFFFFFFF)
+        t[n] = t[n + 1] + cast[uint32](c >> 32)
+        i = i + 1
+    if t[n] != 0 or bn_cmp(&t[0], m, n) >= 0:
+        bn_sub(&t[0], &t[0], m, n)
+    bn_copy(r, &t[0], n)
+
+
+def mont_to(M: Ptr[Mont], r: Ptr[uint32], a: Ptr[uint32]):
+    mont_mul(M, r, a, &M[0].r2[0])
+
+
+def mont_from(M: Ptr[Mont], r: Ptr[uint32], a: Ptr[uint32]):
+    one: Array[130, uint32]
+    bn_zero(&one[0], M[0].n)
+    one[0] = 1
+    mont_mul(M, r, a, &one[0])
+
+
+# r = a^e (Montgomery form in and out), e the big-endian bytes e[0..elen):
+# square and multiply from the top bit.  For public exponents only.
+@noinline
+def mont_exp(M: Ptr[Mont], r: Ptr[uint32], a: Ptr[uint32], e: Ptr[uint8], elen: uint32):
+    acc: Array[130, uint32]
+    x: Array[130, uint32]
+    n: uint32 = M[0].n
+    bn_copy(&x[0], a, n)
+    bn_zero(&acc[0], n)
+    acc[0] = 1
+    mont_to(M, &acc[0], &acc[0])          # 1 in Montgomery form: R mod m
+    started: uint32 = 0
+    i: uint32 = 0
+    while i < elen:
+        bit: uint32 = 8
+        while bit > 0:
+            bit = bit - 1
+            if started != 0:
+                mont_mul(M, &acc[0], &acc[0], &acc[0])
+            if ((cast[uint32](e[i]) >> bit) & 1) != 0:
+                mont_mul(M, &acc[0], &acc[0], &x[0])
+                started = 1
+        i = i + 1
+    bn_copy(r, &acc[0], n)

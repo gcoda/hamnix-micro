@@ -1,0 +1,192 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- RSA signature verification (RFC 8017): RSASSA-PKCS1-v1_5
+# and RSASSA-PSS (MGF1 with the same hash, the salt as long as the hash,
+# as TLS 1.3 asks), with SHA-256, SHA-384 or SHA-512.  Moduli of 1024 to
+# 4096 bits; verification only (there is no RSA private key here).  Written
+# from the RFC.
+#
+#   rsa_verify(kind, hash_id, n, nlen, e, elen, digest, sig, slen) -> 1 / 0
+#       kind RSA_PKCS1 or RSA_PSS; hash_id HASH_SHA256/384/512; n and e the
+#       public key's big-endian bytes; digest the message's hash.
+
+from lib.crypto.bn import Mont, mont_init, mont_to, mont_from, mont_exp, bn_from_be, bn_to_be, bn_cmp
+from lib.crypto.sha2 import Sha256, Sha512, sha256_init, sha256_update, sha256_final, sha384_init, sha384_final, sha512_init, sha512_update, sha512_final
+
+RSA_PKCS1: uint32 = 1
+RSA_PSS: uint32 = 2
+HASH_SHA256: uint32 = 1
+HASH_SHA384: uint32 = 2
+HASH_SHA512: uint32 = 3
+
+_rm: Mont
+_rs: Array[130, uint32]
+_em: Array[520, uint8]
+_db: Array[520, uint8]
+
+
+def hash_len(id: uint32) -> uint32:
+    if id == HASH_SHA256:
+        return 32
+    if id == HASH_SHA384:
+        return 48
+    if id == HASH_SHA512:
+        return 64
+    return 0
+
+
+# One hash of the parts a[0..na) and b[0..nb) (either may be empty).
+@noinline
+def hash2(id: uint32, out: Ptr[uint8], a: Ptr[uint8], na: uint64, b: Ptr[uint8], nb: uint64):
+    if id == HASH_SHA256:
+        h: Sha256
+        sha256_init(&h)
+        sha256_update(&h, a, na)
+        sha256_update(&h, b, nb)
+        sha256_final(&h, out)
+        return
+    h5: Sha512
+    if id == HASH_SHA384:
+        sha384_init(&h5)
+    else:
+        sha512_init(&h5)
+    sha512_update(&h5, a, na)
+    sha512_update(&h5, b, nb)
+    if id == HASH_SHA384:
+        sha384_final(&h5, out)
+    else:
+        sha512_final(&h5, out)
+
+
+# The DER DigestInfo prefixes of PKCS#1 v1.5 (RFC 8017 9.2, note 1).
+def _prefix(id: uint32) -> Ptr[uint8]:
+    if id == HASH_SHA256:
+        return "\x30\x31\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04\x20"
+    if id == HASH_SHA384:
+        return "\x30\x41\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x02\x05\x00\x04\x30"
+    return "\x30\x51\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x03\x05\x00\x04\x40"
+
+
+def _pss(id: uint32, hl: uint32, digest: Ptr[uint8], k: uint32, embits: uint32) -> uint32:
+    # EM is the last emlen bytes of the k-byte value (RFC 8017 9.1.2)
+    emlen: uint32 = (embits + 7) >> 3
+    em: Ptr[uint8] = &_em[k - emlen]
+    if k > emlen and _em[0] != 0:
+        return 0
+    if emlen < 2 * hl + 2 or em[emlen - 1] != 0xbc:
+        return 0
+    dblen: uint32 = emlen - hl - 1
+    hh: Ptr[uint8] = &em[dblen]
+    top: uint32 = 8 * emlen - embits                # bits of the first byte that must be 0
+    if top > 0 and (cast[uint32](em[0]) >> (8 - top)) != 0:
+        return 0
+    # dbMask = MGF1(H, dblen); DB = maskedDB ^ dbMask
+    ctr: Array[4, uint8]
+    mk: Array[64, uint8]
+    done: uint32 = 0
+    c: uint32 = 0
+    while done < dblen:
+        ctr[0] = cast[uint8](c >> 24)
+        ctr[1] = cast[uint8]((c >> 16) & 0xFF)
+        ctr[2] = cast[uint8]((c >> 8) & 0xFF)
+        ctr[3] = cast[uint8](c & 0xFF)
+        hash2(id, &mk[0], hh, cast[uint64](hl), &ctr[0], 4)
+        i: uint32 = 0
+        while i < hl and done < dblen:
+            _db[done] = em[done] ^ mk[i]
+            done = done + 1
+            i = i + 1
+        c = c + 1
+    if top > 0:
+        _db[0] = cast[uint8](cast[uint32](_db[0]) & (0xFF >> top))
+    # DB = PS (zeros) || 0x01 || salt, the salt hl bytes
+    slen: uint32 = hl
+    ps: uint32 = dblen - slen - 1
+    i2: uint32 = 0
+    while i2 < ps:
+        if _db[i2] != 0:
+            return 0
+        i2 = i2 + 1
+    if _db[ps] != 1:
+        return 0
+    # H' = Hash(8 zero bytes || mHash || salt)
+    mp: Array[136, uint8]
+    i2 = 0
+    while i2 < 8:
+        mp[i2] = 0
+        i2 = i2 + 1
+    i2 = 0
+    while i2 < hl:
+        mp[8 + i2] = digest[i2]
+        mp[8 + hl + i2] = _db[ps + 1 + i2]
+        i2 = i2 + 1
+    hp: Array[64, uint8]
+    hash2(id, &hp[0], &mp[0], cast[uint64](8 + 2 * hl), &mp[0], 0)
+    i2 = 0
+    while i2 < hl:
+        if hp[i2] != hh[i2]:
+            return 0
+        i2 = i2 + 1
+    return 1
+
+
+# 1 when sig is a valid signature of digest under (n, e), else 0.
+def rsa_verify(kind: uint32, id: uint32, n: Ptr[uint8], nlen: uint32, e: Ptr[uint8], elen: uint32, digest: Ptr[uint8], sig: Ptr[uint8], slen: uint32) -> uint32:
+    hl: uint32 = hash_len(id)
+    if hl == 0:
+        return 0
+    while nlen > 0 and n[0] == 0:
+        n = &n[1]
+        nlen = nlen - 1
+    while elen > 0 and e[0] == 0:
+        e = &e[1]
+        elen = elen - 1
+    if nlen < 128 or nlen > 512 or elen == 0 or elen > 8:
+        return 0
+    k: uint32 = nlen
+    if slen != k:
+        return 0
+    if mont_init(&_rm, n, nlen) < 0:
+        return 0
+    nl: uint32 = _rm.n
+    if bn_from_be(&_rs[0], nl, sig, slen) < 0 or bn_cmp(&_rs[0], &_rm.m[0], nl) >= 0:
+        return 0
+    mont_to(&_rm, &_rs[0], &_rs[0])
+    mont_exp(&_rm, &_rs[0], &_rs[0], e, elen)
+    mont_from(&_rm, &_rs[0], &_rs[0])
+    bn_to_be(&_em[0], k, &_rs[0], nl)
+    if kind == RSA_PSS:
+        # the modulus's bits
+        topb: uint32 = cast[uint32](n[0])
+        bits: uint32 = 8 * (nlen - 1)
+        while topb != 0:
+            bits = bits + 1
+            topb = topb >> 1
+        return _pss(id, hl, digest, k, bits - 1)
+    if kind != RSA_PKCS1:
+        return 0
+    # 00 01 FF..FF 00 DigestInfo
+    pre: Ptr[uint8] = _prefix(id)
+    tl: uint32 = 19 + hl
+    if k < tl + 11:
+        return 0
+    if _em[0] != 0 or _em[1] != 1:
+        return 0
+    i: uint32 = 2
+    while i < k - tl - 1:
+        if _em[i] != 0xFF:
+            return 0
+        i = i + 1
+    if _em[k - tl - 1] != 0:
+        return 0
+    i = 0
+    while i < 19:
+        if _em[k - tl + i] != pre[i]:
+            return 0
+        i = i + 1
+    i = 0
+    while i < hl:
+        if _em[k - hl + i] != digest[i]:
+            return 0
+        i = i + 1
+    return 1

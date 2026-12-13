@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
-# Hamnix Micro -- ChaCha20 and Poly1305 (RFC 8439), and the AEAD that SSH
-# calls chacha20-poly1305@openssh.com (OpenSSH's PROTOCOL.chacha20poly1305).
+# Hamnix Micro -- ChaCha20 and Poly1305 (RFC 8439), the AEAD that SSH calls
+# chacha20-poly1305@openssh.com (OpenSSH's PROTOCOL.chacha20poly1305), and
+# RFC 8439's own AEAD (2.8), which TLS 1.3 uses (ccp_ietf_seal/open).
 #
 # Written from the RFC.  Poly1305 is the 32-bit form with five 26-bit limbs
 # (as in Andrew Moon's public-domain poly1305-donna); its final reduction
@@ -100,19 +101,36 @@ def chacha20_xor(key: Ptr[uint8], iv: Ptr[uint8], data: Ptr[uint8], n: uint64):
 
 # ---------------------------------------------------------------- Poly1305
 
-def poly1305(tag: Ptr[uint8], m: Ptr[uint8], n: uint64, key: Ptr[uint8]):
+# The state of one Poly1305 computation: r (five 26-bit limbs) in st[0..5),
+# the accumulator h in st[5..10).
+def _poly_init(st: Ptr[uint32], key: Ptr[uint8]):
+    st[0] = _ld32(&key[0]) & 0x3ffffff
+    st[1] = (_ld32(&key[3]) >> 2) & 0x3ffff03
+    st[2] = (_ld32(&key[6]) >> 4) & 0x3ffc0ff
+    st[3] = (_ld32(&key[9]) >> 6) & 0x3f03fff
+    st[4] = (_ld32(&key[12]) >> 8) & 0x00fffff
+    i: uint32 = 5
+    while i < 10:
+        st[i] = 0
+        i = i + 1
+
+
+# m[0..n) into the accumulator.  A last block shorter than 16 bytes is
+# padded Poly1305's way (a 1 byte, then zeros), or with aead set as RFC
+# 8439's AEAD pads its parts (zeros, a whole block).
+def _poly_blocks(st: Ptr[uint32], m: Ptr[uint8], n: uint64, aead: uint32):
     # limbs below 2^26 (r*5 below 2^29) in uint32: each product is one
     # 32x32->64 multiply, five of them summed stay below 2^64
-    r0: uint32 = _ld32(&key[0]) & 0x3ffffff
-    r1: uint32 = (_ld32(&key[3]) >> 2) & 0x3ffff03
-    r2: uint32 = (_ld32(&key[6]) >> 4) & 0x3ffc0ff
-    r3: uint32 = (_ld32(&key[9]) >> 6) & 0x3f03fff
-    r4: uint32 = (_ld32(&key[12]) >> 8) & 0x00fffff
+    r0: uint32 = st[0]
+    r1: uint32 = st[1]
+    r2: uint32 = st[2]
+    r3: uint32 = st[3]
+    r4: uint32 = st[4]
     s1: uint32 = r1 * 5
     s2: uint32 = r2 * 5
     s3: uint32 = r3 * 5
     s4: uint32 = r4 * 5
-    h: Array[5, uint32] = [0, 0, 0, 0, 0]
+    h: Ptr[uint32] = &st[5]
     blk: Array[16, uint8]
     o: uint64 = 0
     while o < n:
@@ -125,8 +143,9 @@ def poly1305(tag: Ptr[uint8], m: Ptr[uint8], n: uint64, key: Ptr[uint8]):
                 if i < n - o:
                     blk[i] = m[o + i]
                 i = i + 1
-            blk[n - o] = 1
-            hibit = 0
+            if aead == 0:
+                blk[n - o] = 1
+                hibit = 0
             p = &blk[0]
         h0: uint32 = h[0] + (_ld32(&p[0]) & 0x3ffffff)
         h1: uint32 = h[1] + ((_ld32(&p[3]) >> 2) & 0x3ffffff)
@@ -150,6 +169,10 @@ def poly1305(tag: Ptr[uint8], m: Ptr[uint8], n: uint64, key: Ptr[uint8]):
         h[3] = cast[uint32](d3 & 0x3ffffff)
         h[4] = cast[uint32](d4 & 0x3ffffff)
         o = o + 16
+
+
+def _poly_finish(st: Ptr[uint32], tag: Ptr[uint8], key: Ptr[uint8]):
+    h: Ptr[uint32] = &st[5]
     # full carry, then h - p, chosen by mask
     i2: uint32 = 1
     while i2 < 5:
@@ -186,6 +209,13 @@ def poly1305(tag: Ptr[uint8], m: Ptr[uint8], n: uint64, key: Ptr[uint8]):
     _st32(&tag[8], cast[uint32](f & 0xffffffff))
     f = cast[uint64](w3) + cast[uint64](_ld32(&key[28])) + (f >> 32)
     _st32(&tag[12], cast[uint32](f & 0xffffffff))
+
+
+def poly1305(tag: Ptr[uint8], m: Ptr[uint8], n: uint64, key: Ptr[uint8]):
+    st: Array[10, uint32]
+    _poly_init(&st[0], key)
+    _poly_blocks(&st[0], m, n, 0)
+    _poly_finish(&st[0], tag, key)
 
 
 def _mul(a: uint32, b: uint32) -> uint64:
@@ -266,4 +296,69 @@ def ccp_open(key: Ptr[uint8], seq: uint32, pkt: Ptr[uint8], n: uint64) -> int32:
         return -1
     _nonce(&iv[0], 1, seq)
     chacha20_xor(key, &iv[0], &pkt[4], n)
+    return 0
+
+
+# ------------------------------------- ChaCha20-Poly1305 (RFC 8439, 2.8)
+# The AEAD of TLS 1.3 (lib/tls): a 32-byte key, a 12-byte nonce, the
+# additional data aad[0..na), the text p[0..n) in place, the 16-byte tag.
+
+def _aead_tag(tag: Ptr[uint8], key: Ptr[uint8], nonce: Ptr[uint8], aad: Ptr[uint8], na: uint64, c: Ptr[uint8], n: uint64):
+    iv: Array[16, uint8]
+    b: Array[64, uint8]
+    st: Array[10, uint32]
+    ln: Array[16, uint8]
+    iv[0] = 0
+    iv[1] = 0
+    iv[2] = 0
+    iv[3] = 0
+    i: uint32 = 0
+    while i < 12:
+        iv[4 + i] = nonce[i]
+        i = i + 1
+    chacha20_block(&b[0], key, &iv[0])
+    _poly_init(&st[0], &b[0])
+    _poly_blocks(&st[0], aad, na, 1)
+    _poly_blocks(&st[0], c, n, 1)
+    _st32(&ln[0], cast[uint32](na & 0xFFFFFFFF))
+    _st32(&ln[4], cast[uint32](na >> 32))
+    _st32(&ln[8], cast[uint32](n & 0xFFFFFFFF))
+    _st32(&ln[12], cast[uint32](n >> 32))
+    _poly_blocks(&st[0], &ln[0], 16, 1)
+    _poly_finish(&st[0], tag, &b[0])
+    i = 0
+    while i < 64:
+        b[i] = 0
+        i = i + 1
+
+
+def _aead_iv(iv: Ptr[uint8], nonce: Ptr[uint8]):
+    iv[0] = 1
+    iv[1] = 0
+    iv[2] = 0
+    iv[3] = 0
+    i: uint32 = 0
+    while i < 12:
+        iv[4 + i] = nonce[i]
+        i = i + 1
+
+
+# Encrypt p[0..n) in place; the tag goes to tag[0..16).
+def ccp_ietf_seal(key: Ptr[uint8], nonce: Ptr[uint8], aad: Ptr[uint8], na: uint64, p: Ptr[uint8], n: uint64, tag: Ptr[uint8]):
+    iv: Array[16, uint8]
+    _aead_iv(&iv[0], nonce)
+    chacha20_xor(key, &iv[0], p, n)
+    _aead_tag(tag, key, nonce, aad, na, p, n)
+
+
+# Check the tag and decrypt c[0..n) in place.  0, or -1 (not authentic;
+# nothing was decrypted).
+def ccp_ietf_open(key: Ptr[uint8], nonce: Ptr[uint8], aad: Ptr[uint8], na: uint64, c: Ptr[uint8], n: uint64, tag: Ptr[uint8]) -> int32:
+    iv: Array[16, uint8]
+    t: Array[16, uint8]
+    _aead_tag(&t[0], key, nonce, aad, na, c, n)
+    if tag_eq16(&t[0], tag) == 0:
+        return -1
+    _aead_iv(&iv[0], nonce)
+    chacha20_xor(key, &iv[0], c, n)
     return 0

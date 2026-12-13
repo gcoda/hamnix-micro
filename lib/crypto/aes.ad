@@ -1,0 +1,612 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- AES (FIPS 197, encryption only) and AES-GCM (NIST SP
+# 800-38D), constant-time.
+#
+# A port of BearSSL's "aes_ct" and "ghash_ctmul32" (Thomas Pornin, MIT
+# licence; docs/PROVENANCE.md): aes_ct.c (the bitsliced S-box, the
+# orthogonalisation, the key schedule), aes_ct_enc.c, aes_ct_ctr.c's
+# counter loop and ghash_ctmul32.c, function for function.  No table is
+# indexed by a secret and no branch depends on one: the S-box is Boyar and
+# Peralta's circuit computed on bitsliced words (two blocks at a time), and
+# GHASH's carry-less products are integer multiplications of masked words
+# (the Cortex-M7's and M4's MUL take the same time whatever the operands).
+# The price is speed: about 5x a table AES.
+#
+# Use: aes_gcm_init(&g, key, 16 or 32); then for each record
+# aes_gcm_seal(&g, nonce12, aad, na, p, n, tag16) (p encrypted in place)
+# or aes_gcm_open(...) -> 0 / -1 (the tag does not match; nothing was
+# decrypted).  The context is 500 bytes: the expanded round keys and H.
+
+class AesGcm:
+    sk: Array[120, uint32]              # round keys, expanded (BearSSL's skey_expand)
+    nr: uint32
+    h: Array[16, uint8]                 # GHASH's key: E(0^128)
+
+
+def _le32(p: Ptr[uint8]) -> uint32:
+    return cast[uint32](p[0]) | (cast[uint32](p[1]) << 8) | (cast[uint32](p[2]) << 16) | (cast[uint32](p[3]) << 24)
+
+
+def _sle32(p: Ptr[uint8], v: uint32):
+    p[0] = cast[uint8](v & 0xFF)
+    p[1] = cast[uint8]((v >> 8) & 0xFF)
+    p[2] = cast[uint8]((v >> 16) & 0xFF)
+    p[3] = cast[uint8]((v >> 24) & 0xFF)
+
+
+def _be32a(p: Ptr[uint8]) -> uint32:
+    return (cast[uint32](p[0]) << 24) | (cast[uint32](p[1]) << 16) | (cast[uint32](p[2]) << 8) | cast[uint32](p[3])
+
+
+def _sbe32a(p: Ptr[uint8], v: uint32):
+    p[0] = cast[uint8]((v >> 24) & 0xFF)
+    p[1] = cast[uint8]((v >> 16) & 0xFF)
+    p[2] = cast[uint8]((v >> 8) & 0xFF)
+    p[3] = cast[uint8](v & 0xFF)
+
+
+def _swap32(x: uint32) -> uint32:
+    return ((x & 0xFF) << 24) | ((x & 0xFF00) << 8) | ((x >> 8) & 0xFF00) | (x >> 24)
+
+
+# Boyar and Peralta's S-box circuit on eight bitsliced words (BearSSL's
+# br_aes_ct_bitslice_Sbox).  x0 is the high bit, x7 the low one.
+@noinline
+def _sbox(q: Ptr[uint32]):
+    x0: uint32 = q[7]
+    x1: uint32 = q[6]
+    x2: uint32 = q[5]
+    x3: uint32 = q[4]
+    x4: uint32 = q[3]
+    x5: uint32 = q[2]
+    x6: uint32 = q[1]
+    x7: uint32 = q[0]
+    # top linear transformation
+    y14: uint32 = x3 ^ x5
+    y13: uint32 = x0 ^ x6
+    y9: uint32 = x0 ^ x3
+    y8: uint32 = x0 ^ x5
+    t0: uint32 = x1 ^ x2
+    y1: uint32 = t0 ^ x7
+    y4: uint32 = y1 ^ x3
+    y12: uint32 = y13 ^ y14
+    y2: uint32 = y1 ^ x0
+    y5: uint32 = y1 ^ x6
+    y3: uint32 = y5 ^ y8
+    t1: uint32 = x4 ^ y12
+    y15: uint32 = t1 ^ x5
+    y20: uint32 = t1 ^ x1
+    y6: uint32 = y15 ^ x7
+    y10: uint32 = y15 ^ t0
+    y11: uint32 = y20 ^ y9
+    y7: uint32 = x7 ^ y11
+    y17: uint32 = y10 ^ y11
+    y19: uint32 = y10 ^ y8
+    y16: uint32 = t0 ^ y11
+    y21: uint32 = y13 ^ y16
+    y18: uint32 = x0 ^ y16
+    # non-linear section
+    t2: uint32 = y12 & y15
+    t3: uint32 = y3 & y6
+    t4: uint32 = t3 ^ t2
+    t5: uint32 = y4 & x7
+    t6: uint32 = t5 ^ t2
+    t7: uint32 = y13 & y16
+    t8: uint32 = y5 & y1
+    t9: uint32 = t8 ^ t7
+    t10: uint32 = y2 & y7
+    t11: uint32 = t10 ^ t7
+    t12: uint32 = y9 & y11
+    t13: uint32 = y14 & y17
+    t14: uint32 = t13 ^ t12
+    t15: uint32 = y8 & y10
+    t16: uint32 = t15 ^ t12
+    t17: uint32 = t4 ^ t14
+    t18: uint32 = t6 ^ t16
+    t19: uint32 = t9 ^ t14
+    t20: uint32 = t11 ^ t16
+    t21: uint32 = t17 ^ y20
+    t22: uint32 = t18 ^ y19
+    t23: uint32 = t19 ^ y21
+    t24: uint32 = t20 ^ y18
+    t25: uint32 = t21 ^ t22
+    t26: uint32 = t21 & t23
+    t27: uint32 = t24 ^ t26
+    t28: uint32 = t25 & t27
+    t29: uint32 = t28 ^ t22
+    t30: uint32 = t23 ^ t24
+    t31: uint32 = t22 ^ t26
+    t32: uint32 = t31 & t30
+    t33: uint32 = t32 ^ t24
+    t34: uint32 = t23 ^ t33
+    t35: uint32 = t27 ^ t33
+    t36: uint32 = t24 & t35
+    t37: uint32 = t36 ^ t34
+    t38: uint32 = t27 ^ t36
+    t39: uint32 = t29 & t38
+    t40: uint32 = t25 ^ t39
+    t41: uint32 = t40 ^ t37
+    t42: uint32 = t29 ^ t33
+    t43: uint32 = t29 ^ t40
+    t44: uint32 = t33 ^ t37
+    t45: uint32 = t42 ^ t41
+    z0: uint32 = t44 & y15
+    z1: uint32 = t37 & y6
+    z2: uint32 = t33 & x7
+    z3: uint32 = t43 & y16
+    z4: uint32 = t40 & y1
+    z5: uint32 = t29 & y7
+    z6: uint32 = t42 & y11
+    z7: uint32 = t45 & y17
+    z8: uint32 = t41 & y10
+    z9: uint32 = t44 & y12
+    z10: uint32 = t37 & y3
+    z11: uint32 = t33 & y4
+    z12: uint32 = t43 & y13
+    z13: uint32 = t40 & y5
+    z14: uint32 = t29 & y2
+    z15: uint32 = t42 & y9
+    z16: uint32 = t45 & y14
+    z17: uint32 = t41 & y8
+    # bottom linear transformation
+    t46: uint32 = z15 ^ z16
+    t47: uint32 = z10 ^ z11
+    t48: uint32 = z5 ^ z13
+    t49: uint32 = z9 ^ z10
+    t50: uint32 = z2 ^ z12
+    t51: uint32 = z2 ^ z5
+    t52: uint32 = z7 ^ z8
+    t53: uint32 = z0 ^ z3
+    t54: uint32 = z6 ^ z7
+    t55: uint32 = z16 ^ z17
+    t56: uint32 = z12 ^ t48
+    t57: uint32 = t50 ^ t53
+    t58: uint32 = z4 ^ t46
+    t59: uint32 = z3 ^ t54
+    t60: uint32 = t46 ^ t57
+    t61: uint32 = z14 ^ t57
+    t62: uint32 = t52 ^ t58
+    t63: uint32 = t49 ^ t58
+    t64: uint32 = z4 ^ t59
+    t65: uint32 = t61 ^ t62
+    t66: uint32 = z1 ^ t63
+    s0: uint32 = t59 ^ t63
+    s6: uint32 = t56 ^ ~t62
+    s7: uint32 = t48 ^ ~t60
+    t67: uint32 = t64 ^ t65
+    s3: uint32 = t53 ^ t66
+    s4: uint32 = t51 ^ t66
+    s5: uint32 = t47 ^ t65
+    s1: uint32 = t64 ^ ~s3
+    s2: uint32 = t55 ^ ~t67
+    q[7] = s0
+    q[6] = s1
+    q[5] = s2
+    q[4] = s3
+    q[3] = s4
+    q[2] = s5
+    q[1] = s6
+    q[0] = s7
+
+
+def _swapn(q: Ptr[uint32], i: uint32, j: uint32, cl: uint32, ch: uint32, s: uint32):
+    a: uint32 = q[i]
+    b: uint32 = q[j]
+    q[i] = (a & cl) | ((b & cl) << s)
+    q[j] = ((a & ch) >> s) | (b & ch)
+
+
+# BearSSL's br_aes_ct_ortho: to the bitsliced form and back (it is its own
+# inverse).
+def _ortho(q: Ptr[uint32]):
+    _swapn(q, 0, 1, 0x55555555, 0xAAAAAAAA, 1)
+    _swapn(q, 2, 3, 0x55555555, 0xAAAAAAAA, 1)
+    _swapn(q, 4, 5, 0x55555555, 0xAAAAAAAA, 1)
+    _swapn(q, 6, 7, 0x55555555, 0xAAAAAAAA, 1)
+    _swapn(q, 0, 2, 0x33333333, 0xCCCCCCCC, 2)
+    _swapn(q, 1, 3, 0x33333333, 0xCCCCCCCC, 2)
+    _swapn(q, 4, 6, 0x33333333, 0xCCCCCCCC, 2)
+    _swapn(q, 5, 7, 0x33333333, 0xCCCCCCCC, 2)
+    _swapn(q, 0, 4, 0x0F0F0F0F, 0xF0F0F0F0, 4)
+    _swapn(q, 1, 5, 0x0F0F0F0F, 0xF0F0F0F0, 4)
+    _swapn(q, 2, 6, 0x0F0F0F0F, 0xF0F0F0F0, 4)
+    _swapn(q, 3, 7, 0x0F0F0F0F, 0xF0F0F0F0, 4)
+
+
+def _sub_word(x: uint32) -> uint32:
+    q: Array[8, uint32]
+    i: uint32 = 0
+    while i < 8:
+        q[i] = x
+        i = i + 1
+    _ortho(&q[0])
+    _sbox(&q[0])
+    _ortho(&q[0])
+    return q[0]
+
+
+# The key schedule (br_aes_ct_keysched, then br_aes_ct_skey_expand): the
+# expanded round keys into sk[0..8*(nr+1)).  The number of rounds, or 0
+# for a key length that is not 16, 24 or 32.
+def _keysched(sk: Ptr[uint32], key: Ptr[uint8], klen: uint32) -> uint32:
+    nr: uint32 = 0
+    if klen == 16:
+        nr = 10
+    elif klen == 24:
+        nr = 12
+    elif klen == 32:
+        nr = 14
+    else:
+        return 0
+    rcon: Ptr[uint8] = "\x01\x02\x04\x08\x10\x20\x40\x80\x1b\x36"
+    skey: Array[120, uint32]
+    nk: uint32 = klen >> 2
+    nkf: uint32 = (nr + 1) << 2
+    tmp: uint32 = 0
+    i: uint32 = 0
+    while i < nk:
+        tmp = _le32(&key[i << 2])
+        skey[(i << 1) + 0] = tmp
+        skey[(i << 1) + 1] = tmp
+        i = i + 1
+    j: uint32 = 0
+    k: uint32 = 0
+    i = nk
+    while i < nkf:
+        if j == 0:
+            tmp = (tmp << 24) | (tmp >> 8)
+            tmp = _sub_word(tmp) ^ cast[uint32](rcon[k])
+        elif nk > 6 and j == 4:
+            tmp = _sub_word(tmp)
+        tmp = tmp ^ skey[(i - nk) << 1]
+        skey[(i << 1) + 0] = tmp
+        skey[(i << 1) + 1] = tmp
+        j = j + 1
+        if j == nk:
+            j = 0
+            k = k + 1
+        i = i + 1
+    i = 0
+    while i < nkf:
+        _ortho(&skey[i << 1])
+        i = i + 4
+    # compress (br_aes_ct_keysched's last loop) and expand again at once
+    i = 0
+    while i < nkf:
+        c: uint32 = (skey[2 * i] & 0x55555555) | (skey[2 * i + 1] & 0xAAAAAAAA)
+        x: uint32 = c & 0x55555555
+        y: uint32 = c & 0xAAAAAAAA
+        sk[2 * i] = x | (x << 1)
+        sk[2 * i + 1] = y | (y >> 1)
+        i = i + 1
+    i = 0
+    while i < 120:
+        skey[i] = 0
+        i = i + 1
+    return nr
+
+
+def _ark(q: Ptr[uint32], sk: Ptr[uint32]):
+    i: uint32 = 0
+    while i < 8:
+        q[i] = q[i] ^ sk[i]
+        i = i + 1
+
+
+def _shift_rows(q: Ptr[uint32]):
+    i: uint32 = 0
+    while i < 8:
+        x: uint32 = q[i]
+        q[i] = (x & 0x000000FF) | ((x & 0x0000FC00) >> 2) | ((x & 0x00000300) << 6) | ((x & 0x00F00000) >> 4) | ((x & 0x000F0000) << 4) | ((x & 0xC0000000) >> 6) | ((x & 0x3F000000) << 2)
+        i = i + 1
+
+
+def _rotr16(x: uint32) -> uint32:
+    return (x << 16) | (x >> 16)
+
+
+def _mix_columns(q: Ptr[uint32]):
+    q0: uint32 = q[0]
+    q1: uint32 = q[1]
+    q2: uint32 = q[2]
+    q3: uint32 = q[3]
+    q4: uint32 = q[4]
+    q5: uint32 = q[5]
+    q6: uint32 = q[6]
+    q7: uint32 = q[7]
+    r0: uint32 = (q0 >> 8) | (q0 << 24)
+    r1: uint32 = (q1 >> 8) | (q1 << 24)
+    r2: uint32 = (q2 >> 8) | (q2 << 24)
+    r3: uint32 = (q3 >> 8) | (q3 << 24)
+    r4: uint32 = (q4 >> 8) | (q4 << 24)
+    r5: uint32 = (q5 >> 8) | (q5 << 24)
+    r6: uint32 = (q6 >> 8) | (q6 << 24)
+    r7: uint32 = (q7 >> 8) | (q7 << 24)
+    q[0] = q7 ^ r7 ^ r0 ^ _rotr16(q0 ^ r0)
+    q[1] = q0 ^ r0 ^ q7 ^ r7 ^ r1 ^ _rotr16(q1 ^ r1)
+    q[2] = q1 ^ r1 ^ r2 ^ _rotr16(q2 ^ r2)
+    q[3] = q2 ^ r2 ^ q7 ^ r7 ^ r3 ^ _rotr16(q3 ^ r3)
+    q[4] = q3 ^ r3 ^ q7 ^ r7 ^ r4 ^ _rotr16(q4 ^ r4)
+    q[5] = q4 ^ r4 ^ r5 ^ _rotr16(q5 ^ r5)
+    q[6] = q5 ^ r5 ^ r6 ^ _rotr16(q6 ^ r6)
+    q[7] = q6 ^ r6 ^ r7 ^ _rotr16(q7 ^ r7)
+
+
+def _encrypt(nr: uint32, sk: Ptr[uint32], q: Ptr[uint32]):
+    _ark(q, sk)
+    u: uint32 = 1
+    while u < nr:
+        _sbox(q)
+        _shift_rows(q)
+        _mix_columns(q)
+        _ark(q, &sk[u << 3])
+        u = u + 1
+    _sbox(q)
+    _shift_rows(q)
+    _ark(q, &sk[nr << 3])
+
+
+# Two blocks of the key stream: iv[0..12) with the big-endian counters cc
+# and cc + 1 (aes_ct_ctr.c's loop body), into out[0..32).
+@noinline
+def _ctr2(g: Ptr[AesGcm], iv: Ptr[uint8], cc: uint32, out: Ptr[uint8]):
+    q: Array[8, uint32]
+    q[0] = _le32(&iv[0])
+    q[1] = q[0]
+    q[2] = _le32(&iv[4])
+    q[3] = q[2]
+    q[4] = _le32(&iv[8])
+    q[5] = q[4]
+    q[6] = _swap32(cc)
+    q[7] = _swap32(cc + 1)
+    _ortho(&q[0])
+    _encrypt(g[0].nr, &g[0].sk[0], &q[0])
+    _ortho(&q[0])
+    _sle32(&out[0], q[0])
+    _sle32(&out[4], q[2])
+    _sle32(&out[8], q[4])
+    _sle32(&out[12], q[6])
+    _sle32(&out[16], q[1])
+    _sle32(&out[20], q[3])
+    _sle32(&out[24], q[5])
+    _sle32(&out[28], q[7])
+
+
+# data[0..n) ^= the key stream from counter cc on.
+def _ctr(g: Ptr[AesGcm], iv: Ptr[uint8], cc: uint32, data: Ptr[uint8], n: uint64):
+    t: Array[32, uint8]
+    o: uint64 = 0
+    while o < n:
+        _ctr2(g, iv, cc, &t[0])
+        k: uint64 = 0
+        while k < 32 and o + k < n:
+            data[o + k] = data[o + k] ^ t[k]
+            k = k + 1
+        o = o + 32
+        cc = cc + 2
+
+
+# --------------------------------------------------------------- GHASH
+
+def _bmul32(x: uint32, y: uint32) -> uint32:
+    x0: uint32 = x & 0x11111111
+    x1: uint32 = x & 0x22222222
+    x2: uint32 = x & 0x44444444
+    x3: uint32 = x & 0x88888888
+    y0: uint32 = y & 0x11111111
+    y1: uint32 = y & 0x22222222
+    y2: uint32 = y & 0x44444444
+    y3: uint32 = y & 0x88888888
+    z0: uint32 = (x0 * y0) ^ (x1 * y3) ^ (x2 * y2) ^ (x3 * y1)
+    z1: uint32 = (x0 * y1) ^ (x1 * y0) ^ (x2 * y3) ^ (x3 * y2)
+    z2: uint32 = (x0 * y2) ^ (x1 * y1) ^ (x2 * y0) ^ (x3 * y3)
+    z3: uint32 = (x0 * y3) ^ (x1 * y2) ^ (x2 * y1) ^ (x3 * y0)
+    z0 = z0 & 0x11111111
+    z1 = z1 & 0x22222222
+    z2 = z2 & 0x44444444
+    z3 = z3 & 0x88888888
+    return z0 | z1 | z2 | z3
+
+
+def _rev32(x: uint32) -> uint32:
+    x = ((x & 0x55555555) << 1) | ((x >> 1) & 0x55555555)
+    x = ((x & 0x33333333) << 2) | ((x >> 2) & 0x33333333)
+    x = ((x & 0x0F0F0F0F) << 4) | ((x >> 4) & 0x0F0F0F0F)
+    x = ((x & 0x00FF00FF) << 8) | ((x >> 8) & 0x00FF00FF)
+    return (x << 16) | (x >> 16)
+
+
+# y = GHASH_h(y, data[0..n)), a last partial block padded with zeros
+# (br_ghash_ctmul32).
+@noinline
+def _ghash(y: Ptr[uint8], hb: Ptr[uint8], data: Ptr[uint8], n: uint64):
+    yw: Array[4, uint32]
+    hw: Array[4, uint32]
+    hwr: Array[4, uint32]
+    a: Array[18, uint32]
+    b: Array[18, uint32]
+    c: Array[18, uint32]
+    zw: Array[8, uint32]
+    tmp: Array[16, uint8]
+    yw[3] = _be32a(&y[0])
+    yw[2] = _be32a(&y[4])
+    yw[1] = _be32a(&y[8])
+    yw[0] = _be32a(&y[12])
+    hw[3] = _be32a(&hb[0])
+    hw[2] = _be32a(&hb[4])
+    hw[1] = _be32a(&hb[8])
+    hw[0] = _be32a(&hb[12])
+    i: uint32 = 0
+    while i < 4:
+        hwr[i] = _rev32(hw[i])
+        i = i + 1
+    o: uint64 = 0
+    while o < n:
+        src: Ptr[uint8] = &data[o]
+        if n - o < 16:
+            k: uint64 = 0
+            while k < 16:
+                tmp[k] = 0
+                if o + k < n:
+                    tmp[k] = data[o + k]
+                k = k + 1
+            src = &tmp[0]
+        o = o + 16
+        yw[3] = yw[3] ^ _be32a(&src[0])
+        yw[2] = yw[2] ^ _be32a(&src[4])
+        yw[1] = yw[1] ^ _be32a(&src[8])
+        yw[0] = yw[0] ^ _be32a(&src[12])
+        a[0] = yw[0]
+        a[1] = yw[1]
+        a[2] = yw[2]
+        a[3] = yw[3]
+        a[4] = a[0] ^ a[1]
+        a[5] = a[2] ^ a[3]
+        a[6] = a[0] ^ a[2]
+        a[7] = a[1] ^ a[3]
+        a[8] = a[6] ^ a[7]
+        a[9] = _rev32(yw[0])
+        a[10] = _rev32(yw[1])
+        a[11] = _rev32(yw[2])
+        a[12] = _rev32(yw[3])
+        a[13] = a[9] ^ a[10]
+        a[14] = a[11] ^ a[12]
+        a[15] = a[9] ^ a[11]
+        a[16] = a[10] ^ a[12]
+        a[17] = a[15] ^ a[16]
+        b[0] = hw[0]
+        b[1] = hw[1]
+        b[2] = hw[2]
+        b[3] = hw[3]
+        b[4] = b[0] ^ b[1]
+        b[5] = b[2] ^ b[3]
+        b[6] = b[0] ^ b[2]
+        b[7] = b[1] ^ b[3]
+        b[8] = b[6] ^ b[7]
+        b[9] = hwr[0]
+        b[10] = hwr[1]
+        b[11] = hwr[2]
+        b[12] = hwr[3]
+        b[13] = b[9] ^ b[10]
+        b[14] = b[11] ^ b[12]
+        b[15] = b[9] ^ b[11]
+        b[16] = b[10] ^ b[12]
+        b[17] = b[15] ^ b[16]
+        i = 0
+        while i < 18:
+            c[i] = _bmul32(a[i], b[i])
+            i = i + 1
+        c[4] = c[4] ^ c[0] ^ c[1]
+        c[5] = c[5] ^ c[2] ^ c[3]
+        c[8] = c[8] ^ c[6] ^ c[7]
+        c[13] = c[13] ^ c[9] ^ c[10]
+        c[14] = c[14] ^ c[11] ^ c[12]
+        c[17] = c[17] ^ c[15] ^ c[16]
+        d0: uint32 = c[0]
+        d1: uint32 = c[4] ^ (_rev32(c[9]) >> 1)
+        d2: uint32 = c[1] ^ c[0] ^ c[2] ^ c[6] ^ (_rev32(c[13]) >> 1)
+        d3: uint32 = c[4] ^ c[5] ^ c[8] ^ (_rev32(c[10] ^ c[9] ^ c[11] ^ c[15]) >> 1)
+        d4: uint32 = c[2] ^ c[1] ^ c[3] ^ c[7] ^ (_rev32(c[13] ^ c[14] ^ c[17]) >> 1)
+        d5: uint32 = c[5] ^ (_rev32(c[11] ^ c[10] ^ c[12] ^ c[16]) >> 1)
+        d6: uint32 = c[3] ^ (_rev32(c[14]) >> 1)
+        d7: uint32 = _rev32(c[12]) >> 1
+        zw[0] = d0 << 1
+        zw[1] = (d1 << 1) | (d0 >> 31)
+        zw[2] = (d2 << 1) | (d1 >> 31)
+        zw[3] = (d3 << 1) | (d2 >> 31)
+        zw[4] = (d4 << 1) | (d3 >> 31)
+        zw[5] = (d5 << 1) | (d4 >> 31)
+        zw[6] = (d6 << 1) | (d5 >> 31)
+        zw[7] = (d7 << 1) | (d6 >> 31)
+        i = 0
+        while i < 4:
+            lw: uint32 = zw[i]
+            zw[i + 4] = zw[i + 4] ^ lw ^ (lw >> 1) ^ (lw >> 2) ^ (lw >> 7)
+            zw[i + 3] = zw[i + 3] ^ (lw << 31) ^ (lw << 30) ^ (lw << 25)
+            i = i + 1
+        yw[0] = zw[4]
+        yw[1] = zw[5]
+        yw[2] = zw[6]
+        yw[3] = zw[7]
+    _sbe32a(&y[0], yw[3])
+    _sbe32a(&y[4], yw[2])
+    _sbe32a(&y[8], yw[1])
+    _sbe32a(&y[12], yw[0])
+
+
+# ---------------------------------------------------------------- GCM
+
+# 0, or -1 for a key length other than 16, 24, 32.
+def aes_gcm_init(g: Ptr[AesGcm], key: Ptr[uint8], klen: uint32) -> int32:
+    g[0].nr = _keysched(&g[0].sk[0], key, klen)
+    if g[0].nr == 0:
+        return -1
+    z: Array[32, uint8]
+    i: uint32 = 0
+    while i < 32:
+        z[i] = 0
+        i = i + 1
+    # E(0^128): the counter words are zero as well
+    _ctr2(g, &z[0], 0, &z[0])
+    i = 0
+    while i < 16:
+        g[0].h[i] = z[i]
+        i = i + 1
+    return 0
+
+
+# AES block encryption of one 16-byte block in place (the tests).
+def aes_encrypt_block(g: Ptr[AesGcm], b: Ptr[uint8]):
+    t: Array[32, uint8]
+    cc: uint32 = _be32a(&b[12])
+    _ctr2(g, b, cc, &t[0])
+    i: uint32 = 0
+    while i < 16:
+        b[i] = t[i]
+        i = i + 1
+
+
+def _gtag(g: Ptr[AesGcm], nonce: Ptr[uint8], aad: Ptr[uint8], na: uint64, c: Ptr[uint8], n: uint64, tag: Ptr[uint8]):
+    y: Array[16, uint8]
+    ln: Array[16, uint8]
+    ek: Array[16, uint8]
+    i: uint32 = 0
+    while i < 16:
+        y[i] = 0
+        ek[i] = 0
+        i = i + 1
+    _ghash(&y[0], &g[0].h[0], aad, na)
+    _ghash(&y[0], &g[0].h[0], c, n)
+    _sbe32a(&ln[0], cast[uint32]((na >> 29) & 0xFFFFFFFF))
+    _sbe32a(&ln[4], cast[uint32]((na << 3) & 0xFFFFFFFF))
+    _sbe32a(&ln[8], cast[uint32]((n >> 29) & 0xFFFFFFFF))
+    _sbe32a(&ln[12], cast[uint32]((n << 3) & 0xFFFFFFFF))
+    _ghash(&y[0], &g[0].h[0], &ln[0], 16)
+    _ctr(g, nonce, 1, &ek[0], 16)        # E(J0), J0 = nonce || 1
+    i = 0
+    while i < 16:
+        tag[i] = y[i] ^ ek[i]
+        i = i + 1
+
+
+# Encrypt p[0..n) in place with the 12-byte nonce; the tag to tag[0..16).
+def aes_gcm_seal(g: Ptr[AesGcm], nonce: Ptr[uint8], aad: Ptr[uint8], na: uint64, p: Ptr[uint8], n: uint64, tag: Ptr[uint8]):
+    _ctr(g, nonce, 2, p, n)
+    _gtag(g, nonce, aad, na, p, n, tag)
+
+
+# Check the tag and decrypt c[0..n) in place.  0, or -1 (not authentic;
+# nothing was decrypted).
+def aes_gcm_open(g: Ptr[AesGcm], nonce: Ptr[uint8], aad: Ptr[uint8], na: uint64, c: Ptr[uint8], n: uint64, tag: Ptr[uint8]) -> int32:
+    t: Array[16, uint8]
+    _gtag(g, nonce, aad, na, c, n, &t[0])
+    d: uint32 = 0
+    i: uint32 = 0
+    while i < 16:
+        d = d | (cast[uint32](t[i]) ^ cast[uint32](tag[i]))
+        i = i + 1
+    if d != 0:
+        return -1
+    _ctr(g, nonce, 2, c, n)
+    return 0

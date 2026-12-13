@@ -215,6 +215,28 @@ place.
   chacha20-poly1305 cipher, strict key exchange); OpenSSH's sources were
   read as documentation of what its client sends.  No code copied.
 
+## TLS 1.3 (2026-12-13)
+
+* lib/crypto/aes.ad (AES encryption and GCM) is a port to Adder of BearSSL's
+  constant-time code (bearssl.org, Thomas Pornin, MIT licence: "Copyright
+  (c) 2016 Thomas Pornin", the licence's text as in BearSSL's LICENSE.txt,
+  which allows use, copying, modification and distribution with that notice
+  kept): src/symcipher/aes_ct.c (the bitsliced S-box after Boyar and
+  Peralta, br_aes_ct_ortho, the key schedule), aes_ct_enc.c, the counter
+  loop of aes_ct_ctr.c and src/hash/ghash_ctmul32.c, function for function,
+  read from BearSSL's git (gitweb, HEAD of 2026-12-13). The MIT licence is
+  compatible with this tree's AGPL-3.0-or-later.
+* lib/crypto/bn.ad, rsa.ad, ecdsa.ad, hkdf.ad, and ChaCha20-Poly1305's
+  AEAD and SHA-384 added to chacha.ad and sha2.ad: written from RFC 8017
+  (RSA), 5869 (HKDF), 2104 (HMAC), 8439 (the AEAD), FIPS 186-4 and SEC 1
+  (ECDSA; the curve formulas from the Explicit-Formulas Database,
+  "dbl-2001-b" and "add-2007-bl"), FIPS 180-4 (SHA-384) and Koc, Acar and
+  Kaliski's paper on Montgomery multiplication. No code copied.
+* The known answers (lib/tls/tlskat.ad, made by tests/crypto/gentlskat.py):
+  FIPS 197, McGrew and Viega's GCM test case 4, RFC 8439 2.8.2, RFC 4231
+  and RFC 5869 A.1, checked against OpenSSL through Python's `cryptography`;
+  the signatures made from fixed seeds and checked with it.
+
 ## The Teensy 4.1's USB device controller (2026-12-04)
 
 * soc/imxrt1062/usbdc.ad (the RT1062's USB1, ChipIdea, in device mode) and
