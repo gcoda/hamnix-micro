@@ -572,8 +572,9 @@ def users_checks(con, kd, out, share, echo_where, cpu_where, ssh_port, slow):
     t = con.sh("echo 'user=none %s' >> /etc/ssh/authorized_keys ; grep -c ssh-ed25519 /etc/ssh/authorized_keys ; chmod 600 /etc/ssh/id_ed25519 ; ls -l /etc/ssh ; "
                "echo 'listen tcp 7007 raw /bin/exportfs -a -r /' > /net/ipifc" % pub(kd, "guest"), 60 * slow) or ""
     hk = re.search(r"^(\S+) hmicro \d+.*\thost_ed25519$", t, re.M)
-    check(re.search(r"^2$", t, re.M) is not None and hk is not None and hk.group(1) == "-rw-------",
-          "users: a second key in authorized_keys, its line starting with user=none; the device's host key is the owner's alone (%s)" % (hk and hk.group(1)))
+    sd = re.search(r"^(\S+) hmicro \d+.*\tseed$", t, re.M)
+    check(re.search(r"^2$", t, re.M) is not None and hk is not None and hk.group(1) == "-rw-------" and sd is not None and sd.group(1) == "-rw-------",
+          "users: a second key in authorized_keys, its line starting with user=none; the device's host key and its random seed are the owner's alone (%s, %s)" % (hk and hk.group(1), sd and sd.group(1)))
     open(os.path.join(share, "guest.txt"), "w").write("the guest's own file\n")
     open(os.path.join(out, "put.txt"), "w").write("put by the guest\n")
 

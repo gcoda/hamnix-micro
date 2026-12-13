@@ -31,6 +31,7 @@ from lib.crypto.chacha import chacha20_block
 extern def sys_open(path: Ptr[uint8]) -> int32
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
 extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_chmod(path: Ptr[uint8], mode: uint32) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_close(fd: int32) -> int32
@@ -133,6 +134,9 @@ def rand_init(seedfile: Ptr[uint8]):
     rand_bytes(&b[0], 32)
     w: int32 = sys_open_write(seedfile)
     if w >= 0:
+        # the owner's alone, before the seed is in it (docs/users.md): who
+        # reads it knows the next run's key stream until other entropy is mixed in
+        sys_chmod(seedfile, 0x180)
         sys_write(w, &b[0], 32)
         sys_close(w)
 
