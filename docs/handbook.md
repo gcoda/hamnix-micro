@@ -1345,7 +1345,10 @@ while it runs: [`shell-memory.md`](shell-memory.md), section 6).
 * **Programs:** `cat cp cut date df echo free grep head kill ls mkdir mv od
   ps rm seq sort tail tee touch tr uniq vi wc` (from Hamnix; `rm -r` and
   `rm -f` since 2026-12-12: one listing buffer of 1 KB for a whole tree, no
-  recursion), `rmdir` (2026-12-12), `sleep
+  recursion), `rmdir` (2026-12-12), `chmod` (2026-12-12, section 8.9), `hget` and
+  `httpd` (where there is a network: a web page or file fetched over http,
+  a directory served read-only; with them the ssh server takes `scp` and
+  `sftp` from a PC: [`net.md`](net.md) 2b), `sleep
   setdate halt suspend idlestat mkflashfs exportfs help` (`date` shows and
   sets the clock in the zone, `sntp` sets it from a server, `ls -l` shows
   dates: section 8.8), and since

@@ -258,6 +258,121 @@ does not fit 1400 bytes is cut), the DHCP server handing the PC a DNS
 server, the device's own name (`sysname`), ndb's other files and its
 `database=` line, `cs`'s `!attr=value` queries.
 
+## 2b. Moving files and talking to the web: hget, scp and sftp, httpd
+
+Since 2026-12-12. Emulator-tested only (`tests/net/web_test.py`).
+
+### hget
+
+```
+hamsh$ hget http://192.168.7.1:8000/notes.txt
+hamsh$ hget http://pc/music/song.mp3 -o /sd/music/song.mp3
+hamsh$ hget -v http://example.org/          # the answer's status line and headers on standard error
+```
+
+Plan 9's `hget`: one HTTP/1.1 `GET` through `/net` (`user/progs/hget.ad`).
+The host's name goes through `/net/cs` (`/etc/ndb`, then DNS); the body
+goes to standard output or to `-o FILE`. It takes a body with a
+`Content-Length`, a chunked body (chunk extensions and trailers passed
+over) and a body that ends when the server closes; it follows redirects
+(301, 302, 303, 307, 308: a full URL, `//host/path`, a path, or a name
+beside the page; five at most). Any answer that is not 2xx prints its status line on
+standard error, writes no body and ends with status 1; so does a body
+that ends before its announced length (what came is written).
+
+**https is refused, in words**: `hget: https://...: https is not possible
+here: this system has no TLS, so it can neither check a server's
+certificate nor encrypt the call (http:// URLs only)`, also when a
+redirect leads there; no call is made. There is no TLS anywhere in the
+tree, and none was written for this. Most of today's web is https only:
+hget reaches what a PC on the link serves (`python3 -m http.server`),
+devices on a local network, and the few sites that still answer http.
+Not done either: cookies, authentication, compression, proxies, `POST`.
+
+### scp and sftp: the device's ssh server takes files
+
+```
+pc$ scp notes.txt hamnix@192.168.7.2:/tmp/
+pc$ scp -r hamnix@192.168.7.2:/sd/music .
+pc$ sftp hamnix@192.168.7.2
+```
+
+A PC's stock OpenSSH copies files both ways. **What was built is the SFTP
+subsystem, not the old scp protocol**, because that is what current
+OpenSSH uses for both commands: since OpenSSH 9.0 `scp` speaks SFTP by
+default (the old protocol needs `scp -O`, and runs a program called `scp`
+on the server through the shell, with the quoting problems that made
+OpenSSH leave it). One server, `sftpd` (`user/progs/sftpd.ad`: SFTP
+version 3 on its standard input and output), gives both `scp` and `sftp`,
+and `sshfs` as far as its requests are covered. `scp -O` is not
+supported and says so (`hamsh: command not found: scp`).
+
+ssh's server starts `/bin/sftpd` for the subsystem request `sftp`, **as the
+user the caller's key logs in as** ([`users.md`](users.md)): a key whose
+line says `user=none` copies into and out of `/tmp` and reads what
+everybody may read; everything else is "Permission denied". Names that do
+not start with `/` are below the user's home (`/home`; `/tmp` for `none`).
+
+Requests: open, close, read, write, stat, lstat, fstat, setstat and
+fsetstat (the permission bits, through `chmod`, where the file has a mode
+of its own; times and owners are not set, so `scp -p` keeps modes and
+not times), opendir, readdir, remove, mkdir, rmdir, realpath, rename
+(files in memory and on the flash; the card has no rename), and
+`limits@openssh.com`, by which the client learns to ask for at most 4096
+bytes per read or write. A client that asks for more is answered with
+less (a short read) or has its data taken in pieces: no buffer is larger
+than 4.6 KB whatever the client sends. No links (`readlink`, `symlink`
+are "unsupported"), no other extension (`posix-rename`, `statvfs`,
+`fsync`, `hardlink`). Eight files or directories open at once in a
+session. Files past 4 GB: no.
+
+Speed is the ssh server's (chacha20-poly1305 and the TCP window in a
+program): 70 KB go either way in under a second in the emulator; not
+measured on a board.
+
+### httpd: a directory of the namespace, read-only
+
+```
+hamsh$ echo 'listen tcp 80 raw /bin/httpd /tmp/www' > /net/ipifc      # on, until the next start
+hamsh$ echo 'unlisten 80' > /net/ipifc                               # off
+hamsh$ echo 'listen tcp 80 raw /bin/httpd -o /sd/www' > /net/ipifc   # the card: as the owner (below)
+```
+
+or the `listen` line in `/etc/net.conf` to have it at every start. **It is
+off unless a line says so**; like ssh it is a listener's command: netd
+starts one `httpd` for each call (`user/progs/httpd.ad`), one request per
+call (`Connection: close`).
+
+* `GET` and `HEAD` only; anything else is `405` with `Allow: GET, HEAD`.
+  Nothing is ever written, created or run.
+* A file is sent with its length, a type by its suffix (html, txt, css,
+  js, json, png, jpg, gif, svg, wav, mp3, pdf; else
+  `application/octet-stream`) and `Last-Modified` when it has a time; a
+  device file, a file of `/proc` (and an empty file) is sent until it
+  ends, without a length.
+* A directory: its `index.html` if it has one, else a listing of its
+  names (escaped in the text and in the links); asked for without its
+  last slash it is redirected to the name with it.
+* **Nothing above the directory.** The request's path (also of the
+  absolute form `GET http://host/path`) is decoded (`%XX`) first, then taken apart at the slashes: empty parts and `.` are
+  dropped, `..` goes back one part and never above the root; the file's
+  name is the directory and those parts. There are no links to follow.
+  (What the namespace binds below the directory is served: it is the
+  directory.)
+* Names that start with a dot are neither served nor listed (`404`).
+* A request must be whole within 10 s and 2 KB: `408`, `431`.
+* **Whom it runs as: `none`.** It becomes the user `none` before it
+  reads the request, as Plan 9's httpd does, and so serves only what
+  everybody may read below the directory (`403` otherwise); a mistake in
+  it cannot hand out the host key. That leaves out the whole card (the
+  owner's alone, [`users.md`](users.md)) and flash files written before
+  modes existed (`chmod 644` them). `httpd -o DIR` stays the host owner,
+  as other listeners do, and serves what the owner can read below DIR:
+  `listen tcp 80 raw /bin/httpd -o /sd/www` for a site on the card.
+* **Not there**: TLS (what it serves is readable on the network path),
+  authentication, ranges, compression, a log, virtual hosts, keep-alive.
+  netd has four listeners in all.
+
 ## 3. /etc/net.conf
 
 Read by netd when it starts (`/n/flash/etc/net.conf` to keep it; lines
@@ -368,7 +483,8 @@ USER] [USER@]ADDRESS [COMMAND]`.
   own), `signal` and Ctrl-C in the data (both interrupt what the session's
   shell runs: a note to each of its children), `exit-status` sent when the
   shell ends. Global requests (`hostkeys-00@openssh.com`, ...) refused
-  politely; no forwarding, no X11, no agent, no subsystems (no sftp), no
+  politely; no forwarding, no X11, no agent, one subsystem (`sftp`: section
+  2b; it needs no pty), no
   rekeying (OpenSSH asks for it after gigabytes: the session would end).
 * **Client**: the device's key is `/etc/ssh/id_ed25519` (`ssh -k` makes it
   and prints the public line for the server's `authorized_keys`); a

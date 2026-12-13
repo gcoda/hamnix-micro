@@ -1,0 +1,785 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- sftpd: the server of the SSH File Transfer Protocol,
+# version 3 (draft-ietf-secsh-filexfer-02, what OpenSSH speaks), on
+# standard input and output.  ssh's server starts it for the subsystem
+# request "sftp" (user/progs/ssh.ad; docs/net.md, "Copying files: scp and
+# sftp"), as the user the caller's key logs in as: it opens files with
+# that user's permissions and nothing more (docs/users.md).
+#
+# With it a PC's stock OpenSSH copies files to and from the device:
+#
+#     scp notes.txt hamnix@192.168.7.2:/tmp/         (scp speaks sftp since OpenSSH 9.0)
+#     scp -r hamnix@192.168.7.2:/sd/music .
+#     sftp hamnix@192.168.7.2
+#
+# Requests: INIT, OPEN, CLOSE, READ, WRITE, STAT, LSTAT, FSTAT, SETSTAT and
+# FSETSTAT (the permission bits, through chmod; times and owners are not
+# set), OPENDIR, READDIR, REMOVE, MKDIR, RMDIR, REALPATH, RENAME, and the
+# extension limits@openssh.com (so that a client asks for no more than
+# SF_IO bytes per read or write).  READLINK and SYMLINK (there are no
+# links) and every other extension are answered "unsupported".
+#
+# A request is read and answered before the next is looked at; a client
+# may send many ahead (OpenSSH does), they wait in the pipe.  A WRITE's
+# data goes from the input to the file in pieces, and a READ answers with
+# at most SF_IO bytes (a short read: the client asks for the rest), so no
+# buffer here is larger than SF_BUF, whatever the client sends.
+
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_close(fd: int32) -> int32
+extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
+extern def sys_unlink(path: Ptr[uint8]) -> int32
+extern def sys_mkdir(path: Ptr[uint8]) -> int32
+extern def sys_rename(oldpath: Ptr[uint8], newpath: Ptr[uint8]) -> int32
+extern def sys_chmod(path: Ptr[uint8], mode: uint32) -> int32
+extern def sys_chdir(path: Ptr[uint8]) -> int32
+extern def sys_getuid() -> uint32
+extern def sys_stat_p9(path: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64) -> int64
+extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
+
+SF_IO: uint32 = 4096                # the most bytes of file data in one answer, and asked for per WRITE
+SF_BUF: uint32 = 4608               # the packet buffers: SF_IO and room for a header
+SF_PATH: uint32 = 256               # a path's bytes with its NUL
+SF_HANDLES: uint32 = 8
+SF_MAXPKT: uint32 = 262144          # a request longer than this is not SFTP: the session ends
+
+FX_OK: uint32 = 0
+FX_EOF: uint32 = 1
+FX_NO_SUCH_FILE: uint32 = 2
+FX_PERMISSION_DENIED: uint32 = 3
+FX_FAILURE: uint32 = 4
+FX_BAD_MESSAGE: uint32 = 5
+FX_OP_UNSUPPORTED: uint32 = 8
+
+inb: Array[4608, uint8]             # the request (what of it is kept: all but a WRITE's data)
+outb: Array[4608, uint8]            # the answer
+on: uint32 = 0
+cwd: Array[256, uint8]              # where relative names start: the user's home
+p1: Array[256, uint8]
+p2: Array[256, uint8]
+st: Array[512, uint8]
+ebuf: Array[128, uint8]
+
+h_used: Array[8, uint8]             # 1 a file, 2 a directory
+h_fd: Array[8, int32]
+h_path: Array[2048, uint8]          # 8 x SF_PATH
+h_carry: Array[2048, uint8]         # a directory: the start of a name the last read cut
+h_cn: Array[8, uint32]
+h_done: Array[8, uint8]             # a directory: its listing has been read to the end
+h_piece: Array[2048, uint8]         # a directory: what the last read gave and no answer has taken yet
+h_pn: Array[8, uint32]              # its length
+h_pp: Array[8, uint32]              # how much of it is taken
+
+
+def slen(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def g32(b: Ptr[uint8], o: uint32) -> uint32:
+    return (cast[uint32](b[o]) << 24) | (cast[uint32](b[o + 1]) << 16) | (cast[uint32](b[o + 2]) << 8) | cast[uint32](b[o + 3])
+
+
+def le32(b: Ptr[uint8], o: uint32) -> uint32:
+    return cast[uint32](b[o]) | (cast[uint32](b[o + 1]) << 8) | (cast[uint32](b[o + 2]) << 16) | (cast[uint32](b[o + 3]) << 24)
+
+
+# ---- the answer being built in outb (its length goes in front at the end)
+def o8(v: uint32):
+    if on < SF_BUF:
+        outb[on] = cast[uint8](v)
+        on = on + 1
+
+
+def o32(v: uint32):
+    o8(v >> 24)
+    o8(v >> 16)
+    o8(v >> 8)
+    o8(v)
+
+
+def ostr(s: Ptr[uint8], n: uint32):
+    o32(n)
+    i: uint32 = 0
+    while i < n:
+        o8(cast[uint32](s[i]))
+        i = i + 1
+
+
+def obegin(t: uint32, id: uint32):
+    on = 4
+    o8(t)
+    o32(id)
+
+
+def wall(p: Ptr[uint8], n: uint32) -> int32:
+    done: uint32 = 0
+    while done < n:
+        w: int64 = sys_write(1, &p[done], cast[uint64](n - done))
+        if w <= 0:
+            return -1
+        done = done + cast[uint32](w)
+    return 0
+
+
+def osend() -> int32:
+    n: uint32 = on - 4
+    outb[0] = cast[uint8](n >> 24)
+    outb[1] = cast[uint8](n >> 16)
+    outb[2] = cast[uint8](n >> 8)
+    outb[3] = cast[uint8](n)
+    return wall(&outb[0], on)
+
+
+def status(id: uint32, code: uint32, msg: Ptr[uint8]) -> int32:
+    obegin(101, id)
+    o32(code)
+    ostr(msg, slen(msg))
+    ostr("", 0)
+    return osend()
+
+
+# The kernel's reason for the call that just failed, as an SFTP status.
+def fail(id: uint32) -> int32:
+    ebuf[0] = 0
+    sys_errstr(&ebuf[0], 128)
+    code: uint32 = FX_FAILURE
+    if has(&ebuf[0], "permission denied") != 0 or has(&ebuf[0], "not the file's owner") != 0:
+        code = FX_PERMISSION_DENIED
+    elif has(&ebuf[0], "does not exist") != 0 or has(&ebuf[0], "no such") != 0:
+        code = FX_NO_SUCH_FILE
+    if ebuf[0] == 0:
+        return status(id, code, "failed")
+    return status(id, code, &ebuf[0])
+
+
+def has(s: Ptr[uint8], w: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while s[i] != 0:
+        k: uint32 = 0
+        while w[k] != 0 and s[i + k] == w[k]:
+            k = k + 1
+        if w[k] == 0:
+            return 1
+        i = i + 1
+    return 0
+
+
+# ---- the input
+def rall(p: Ptr[uint8], n: uint32) -> int32:
+    done: uint32 = 0
+    while done < n:
+        r: int64 = sys_read(0, &p[done], cast[uint64](n - done))
+        if r <= 0:
+            return -1
+        done = done + cast[uint32](r)
+    return 0
+
+
+def skip(n: uint32) -> int32:
+    while n > 0:
+        k: uint32 = n
+        if k > SF_BUF:
+            k = SF_BUF
+        if rall(&inb[0], k) < 0:
+            return -1
+        n = n - k
+    return 0
+
+
+# ---- paths
+# The string at inb[o[0]..) (within n bytes) as an absolute, tidy path in
+# out: a name that does not start with / is below the home directory; "."
+# and ".." are worked out here.  o[0] moves past the string.  0, or -1.
+def gpath(n: uint32, o: Ptr[uint32], out: Ptr[uint8]) -> int32:
+    if o[0] + 4 > n:
+        return -1
+    l: uint32 = g32(&inb[0], o[0])
+    s: uint32 = o[0] + 4
+    if s + l > n or l >= SF_PATH:
+        return -1
+    o[0] = s + l
+    q: uint32 = 0
+    if l == 0 or inb[s] != 47:
+        while cwd[q] != 0:
+            out[q] = cwd[q]
+            q = q + 1
+    i: uint32 = 0
+    while i < l:
+        # one component: inb[s+i .. s+e)
+        while i < l and inb[s + i] == 47:
+            i = i + 1
+        e: uint32 = i
+        while e < l and inb[s + e] != 47:
+            e = e + 1
+        cl: uint32 = e - i
+        if cl == 0 or (cl == 1 and inb[s + i] == 46):
+            i = e
+            continue
+        if cl == 2 and inb[s + i] == 46 and inb[s + i + 1] == 46:
+            while q > 0 and out[q - 1] != 47:
+                q = q - 1
+            if q > 0:
+                q = q - 1
+            i = e
+            continue
+        if q + 1 + cl + 1 > SF_PATH:
+            return -1
+        out[q] = 47
+        q = q + 1
+        while i < e:
+            if inb[s + i] == 0:
+                return -1
+            out[q] = inb[s + i]
+            q = q + 1
+            i = i + 1
+    if q == 0:
+        out[0] = 47
+        q = 1
+    out[q] = 0
+    return 0
+
+
+# ---- attributes
+a_dir: uint32 = 0
+a_mode: uint32 = 0
+a_size: uint32 = 0
+a_mtime: uint32 = 0
+a_uid: uint32 = 0
+a_uoff: uint32 = 0
+a_ulen: uint32 = 0
+
+
+# stat of path into the a_ values (a 9P stat record: the qid's type at 8,
+# the mode at 21, mtime at 29, the length at 33, then name and uid).  0 or -1.
+def do_stat(path: Ptr[uint8]) -> int32:
+    n: int64 = sys_stat_p9(path, &st[0], 512)
+    if n < 43:
+        return -1
+    a_mode = le32(&st[0], 21)
+    a_dir = cast[uint32]((st[8] & 0x80) != 0 or (a_mode & 0x80000000) != 0)
+    a_mtime = le32(&st[0], 29)
+    a_size = le32(&st[0], 33)
+    if le32(&st[0], 37) != 0:
+        a_size = 0xFFFFFFFF
+    nl: uint32 = cast[uint32](st[41]) | (cast[uint32](st[42]) << 8)
+    a_uoff = 43 + nl + 2
+    a_ulen = 0
+    if cast[int64](a_uoff) <= n:
+        a_ulen = cast[uint32](st[43 + nl]) | (cast[uint32](st[44 + nl]) << 8)
+        if cast[int64](a_uoff + a_ulen) > n or a_ulen > 32:
+            a_ulen = 0
+    # the two users' numbers (kernel/user.ad): the host owner 1, none 2
+    a_uid = 1
+    if a_ulen == 4 and st[a_uoff] == 110 and st[a_uoff + 1] == 111:
+        a_uid = 2
+    return 0
+
+
+def oattrs():
+    o32(0x0000000F)                     # size, uid and gid, permissions, times
+    o32(0)
+    o32(a_size)
+    o32(a_uid)
+    o32(a_uid)
+    perm: uint32 = a_mode & 0x1FF
+    if a_dir != 0:
+        o32(0x4000 | perm)              # S_IFDIR
+    else:
+        o32(0x8000 | perm)              # S_IFREG
+    o32(a_mtime)
+    o32(a_mtime)
+
+
+def odec(v: uint32):
+    d: Array[12, uint8]
+    k: uint32 = 0
+    while True:
+        d[k] = cast[uint8](48 + v % 10)
+        k = k + 1
+        v = v / 10
+        if v == 0:
+            break
+    while k > 0:
+        k = k - 1
+        o8(cast[uint32](d[k]))
+
+
+# One entry of a NAME answer: the name, a line as ls -l prints one, the
+# attributes.
+def oname(name: Ptr[uint8], nl: uint32):
+    ostr(name, nl)
+    at: uint32 = on                     # the long name's length goes here
+    o32(0)
+    if a_dir != 0:
+        o8(100)
+    else:
+        o8(45)
+    bits: Ptr[uint8] = "rwxrwxrwx"
+    k: uint32 = 0
+    while k < 9:
+        if (a_mode & (cast[uint32](0x100) >> k)) != 0:
+            o8(cast[uint32](bits[k]))
+        else:
+            o8(45)
+        k = k + 1
+    o8(32)
+    o8(49)
+    o8(32)
+    k = 0
+    while k < a_ulen:
+        o8(cast[uint32](st[a_uoff + k]))
+        k = k + 1
+    o8(32)
+    k = 0
+    while k < a_ulen:
+        o8(cast[uint32](st[a_uoff + k]))
+        k = k + 1
+    o8(32)
+    odec(a_size)
+    o8(32)
+    k = 0
+    while k < nl:
+        o8(cast[uint32](name[k]))
+        k = k + 1
+    ln: uint32 = on - at - 4
+    outb[at] = cast[uint8](ln >> 24)
+    outb[at + 1] = cast[uint8](ln >> 16)
+    outb[at + 2] = cast[uint8](ln >> 8)
+    outb[at + 3] = cast[uint8](ln)
+    oattrs()
+
+
+# The permission bits of the ATTRS at inb[o..n), or 0xFFFFFFFF when it
+# gives none (or is cut short).
+def attr_perm(n: uint32, o: uint32) -> uint32:
+    if o + 4 > n:
+        return 0xFFFFFFFF
+    fl: uint32 = g32(&inb[0], o)
+    o = o + 4
+    if (fl & 1) != 0:
+        o = o + 8
+    if (fl & 2) != 0:
+        o = o + 8
+    if (fl & 4) == 0 or o + 4 > n:
+        return 0xFFFFFFFF
+    return g32(&inb[0], o) & 0x1FF
+
+
+# ---- handles: the string is four bytes, the slot's number
+def hget_slot(n: uint32, o: Ptr[uint32]) -> int32:
+    if o[0] + 8 > n or g32(&inb[0], o[0]) != 4:
+        return -1
+    h: uint32 = g32(&inb[0], o[0] + 4)
+    o[0] = o[0] + 8
+    if h >= SF_HANDLES or h_used[h] == 0:
+        return -1
+    return cast[int32](h)
+
+
+def hnew(kind: uint32, fd: int32, path: Ptr[uint8]) -> int32:
+    h: uint32 = 0
+    while h < SF_HANDLES and h_used[h] != 0:
+        h = h + 1
+    if h == SF_HANDLES:
+        return -1
+    h_used[h] = cast[uint8](kind)
+    h_fd[h] = fd
+    h_cn[h] = 0
+    h_done[h] = 0
+    h_pn[h] = 0
+    h_pp[h] = 0
+    k: uint32 = 0
+    while path[k] != 0:
+        h_path[h * SF_PATH + k] = path[k]
+        k = k + 1
+    h_path[h * SF_PATH + k] = 0
+    return cast[int32](h)
+
+
+def ohandle(id: uint32, h: int32) -> int32:
+    obegin(102, id)
+    o32(4)
+    o32(cast[uint32](h))
+    return osend()
+
+
+# ---- the requests
+def do_open(id: uint32, n: uint32) -> int32:
+    o: Array[1, uint32]
+    o[0] = 9
+    if gpath(n, &o[0], &p1[0]) < 0 or o[0] + 4 > n:
+        return status(id, FX_BAD_MESSAGE, "open: bad request")
+    fl: uint32 = g32(&inb[0], o[0])
+    perm: uint32 = attr_perm(n, o[0] + 4)
+    there: int32 = do_stat(&p1[0])
+    if there == 0 and a_dir != 0:
+        return status(id, FX_FAILURE, "is a directory")
+    fd: int32 = -1
+    made: uint32 = 0
+    if (fl & 2) == 0:
+        fd = sys_open(&p1[0])                       # READ
+    elif there < 0:
+        if (fl & 8) == 0:
+            return status(id, FX_NO_SUCH_FILE, "file does not exist")
+        fd = sys_open_write(&p1[0])                 # CREAT
+        made = 1
+    elif (fl & 0x28) == 0x28:
+        return status(id, FX_FAILURE, "file exists")        # CREAT | EXCL
+    else:
+        m: int32 = 1
+        if (fl & 1) != 0:
+            m = 2
+        if (fl & 0x10) != 0:
+            m = m | 16                              # TRUNC
+        if (fl & 4) != 0:
+            m = m | 128                             # APPEND
+        fd = sys_open_mode(&p1[0], m)
+    if fd < 0:
+        return fail(id)
+    if made != 0 and perm != 0xFFFFFFFF:
+        sys_chmod(&p1[0], perm)                     # (a file system without modes says no: the file is there)
+    h: int32 = hnew(1, fd, &p1[0])
+    if h < 0:
+        sys_close(fd)
+        return status(id, FX_FAILURE, "too many open files in this session")
+    return ohandle(id, h)
+
+
+def do_read(id: uint32, n: uint32) -> int32:
+    o: Array[1, uint32]
+    o[0] = 9
+    h: int32 = hget_slot(n, &o[0])
+    if h < 0 or h_used[h] != 1 or o[0] + 12 > n:
+        return status(id, FX_FAILURE, "read: no such open file")
+    if g32(&inb[0], o[0]) != 0:
+        return status(id, FX_EOF, "end of file")    # (past 4 GB: no file here is that long)
+    off: uint32 = g32(&inb[0], o[0] + 4)
+    want: uint32 = g32(&inb[0], o[0] + 8)
+    if want > SF_IO:
+        want = SF_IO
+    if sys_lseek(h_fd[h], cast[int64](off), 0) < 0:
+        return fail(id)
+    obegin(103, id)
+    r: int64 = sys_read(h_fd[h], &outb[13], cast[uint64](want))
+    if r < 0:
+        return fail(id)
+    if r == 0:
+        return status(id, FX_EOF, "end of file")
+    o32(cast[uint32](r))
+    on = on + cast[uint32](r)
+    return osend()
+
+
+# A WRITE: its fixed part is in inb (21 bytes); the data, dlen bytes, is
+# still on the input and goes to the file from there.
+def do_write(id: uint32, h: int32, off: uint32, dlen: uint32) -> int32:
+    bad: uint32 = 0
+    if h < 0 or h_used[h] != 1:
+        bad = 1
+    elif sys_lseek(h_fd[h], cast[int64](off), 0) < 0:
+        bad = 2
+    left: uint32 = dlen
+    while left > 0:
+        k: uint32 = left
+        if k > SF_BUF:
+            k = SF_BUF
+        if rall(&inb[0], k) < 0:
+            return -1
+        if bad == 0:
+            done: uint32 = 0
+            while done < k:
+                w: int64 = sys_write(h_fd[h], &inb[done], cast[uint64](k - done))
+                if w <= 0:
+                    bad = 2
+                    break
+                done = done + cast[uint32](w)
+        left = left - k
+    if bad == 1:
+        return status(id, FX_FAILURE, "write: no such open file")
+    if bad == 2:
+        return fail(id)
+    return status(id, FX_OK, "")
+
+
+def do_readdir(id: uint32, h: int32) -> int32:
+    if h_done[h] != 0:
+        return status(id, FX_EOF, "end of directory")
+    base: uint32 = cast[uint32](h) * SF_PATH
+    obegin(104, id)
+    cat: uint32 = on
+    o32(0)
+    count: uint32 = 0
+    nm: Array[256, uint8]
+    # names from the listing ("NAME\n" lines), a piece at a time; what of
+    # a piece an answer has no room for waits for the next READDIR, and
+    # the part of a name a piece ends with is kept for the next piece
+    while on + 700 < SF_BUF:
+        if h_pp[h] == h_pn[h]:
+            r: int64 = sys_read(h_fd[h], &h_piece[base], cast[uint64](SF_PATH))
+            if r <= 0:
+                h_done[h] = 1
+                break
+            h_pn[h] = cast[uint32](r)
+            h_pp[h] = 0
+        ch: uint8 = h_piece[base + h_pp[h]]
+        h_pp[h] = h_pp[h] + 1
+        if ch != 10:
+            if h_cn[h] < SF_PATH - 1:
+                h_carry[base + h_cn[h]] = ch
+                h_cn[h] = h_cn[h] + 1
+            continue
+        nl: uint32 = h_cn[h]
+        h_cn[h] = 0
+        if nl == 0:
+            continue
+        # dir + "/" + name, for its attributes
+        q: uint32 = 0
+        while h_path[base + q] != 0:
+            p2[q] = h_path[base + q]
+            q = q + 1
+        if q > 1:
+            p2[q] = 47
+            q = q + 1
+        elif q == 0:
+            p2[0] = 47
+            q = 1
+        k: uint32 = 0
+        while k < nl and q + 1 < SF_PATH:
+            p2[q] = h_carry[base + k]
+            nm[k] = h_carry[base + k]
+            q = q + 1
+            k = k + 1
+        p2[q] = 0
+        if k < nl or do_stat(&p2[0]) < 0:
+            continue                    # (gone meanwhile, or too long a path to name)
+        oname(&nm[0], nl)
+        count = count + 1
+    if count == 0:
+        h_done[h] = 1
+        return status(id, FX_EOF, "end of directory")
+    outb[cat] = cast[uint8](count >> 24)
+    outb[cat + 1] = cast[uint8](count >> 16)
+    outb[cat + 2] = cast[uint8](count >> 8)
+    outb[cat + 3] = cast[uint8](count)
+    return osend()
+
+
+def do_setperm(id: uint32, path: Ptr[uint8], n: uint32, o: uint32) -> int32:
+    perm: uint32 = attr_perm(n, o)
+    if perm != 0xFFFFFFFF:
+        if sys_chmod(path, perm) < 0:
+            ebuf[0] = 0
+            sys_errstr(&ebuf[0], 128)
+            # a file without a mode of its own (the card, a device) keeps
+            # what it has: not an error of the copy
+            if has(&ebuf[0], "no mode of its own") == 0:
+                return status(id, FX_PERMISSION_DENIED, &ebuf[0])
+    return status(id, FX_OK, "")
+
+
+def request(t: uint32, id: uint32, n: uint32) -> int32:
+    o: Array[1, uint32]
+    o[0] = 9
+    if t == 3:
+        return do_open(id, n)
+    if t == 4:
+        hc: int32 = hget_slot(n, &o[0])
+        if hc < 0:
+            return status(id, FX_FAILURE, "close: no such handle")
+        sys_close(h_fd[hc])
+        h_used[hc] = 0
+        return status(id, FX_OK, "")
+    if t == 5:
+        return do_read(id, n)
+    if t == 7 or t == 17:                           # LSTAT, STAT
+        if gpath(n, &o[0], &p1[0]) < 0:
+            return status(id, FX_BAD_MESSAGE, "stat: bad path")
+        if do_stat(&p1[0]) < 0:
+            return status(id, FX_NO_SUCH_FILE, "file does not exist")
+        obegin(105, id)
+        oattrs()
+        return osend()
+    if t == 8:                                      # FSTAT
+        hs: int32 = hget_slot(n, &o[0])
+        if hs < 0 or do_stat(&h_path[cast[uint32](hs) * SF_PATH]) < 0:
+            return status(id, FX_FAILURE, "fstat: no such handle")
+        obegin(105, id)
+        oattrs()
+        return osend()
+    if t == 9:                                      # SETSTAT
+        if gpath(n, &o[0], &p1[0]) < 0:
+            return status(id, FX_BAD_MESSAGE, "setstat: bad path")
+        return do_setperm(id, &p1[0], n, o[0])
+    if t == 10:                                     # FSETSTAT
+        hf: int32 = hget_slot(n, &o[0])
+        if hf < 0:
+            return status(id, FX_FAILURE, "fsetstat: no such handle")
+        return do_setperm(id, &h_path[cast[uint32](hf) * SF_PATH], n, o[0])
+    if t == 11:                                     # OPENDIR
+        if gpath(n, &o[0], &p1[0]) < 0:
+            return status(id, FX_BAD_MESSAGE, "opendir: bad path")
+        if do_stat(&p1[0]) < 0:
+            return status(id, FX_NO_SUCH_FILE, "directory does not exist")
+        if a_dir == 0:
+            return status(id, FX_FAILURE, "not a directory")
+        dfd: int32 = sys_open(&p1[0])
+        if dfd < 0:
+            return fail(id)
+        hd: int32 = hnew(2, dfd, &p1[0])
+        if hd < 0:
+            sys_close(dfd)
+            return status(id, FX_FAILURE, "too many open files in this session")
+        return ohandle(id, hd)
+    if t == 12:                                     # READDIR
+        hr: int32 = hget_slot(n, &o[0])
+        if hr < 0 or h_used[hr] != 2:
+            return status(id, FX_FAILURE, "readdir: no such open directory")
+        return do_readdir(id, hr)
+    if t == 13 or t == 15:                          # REMOVE, RMDIR
+        if gpath(n, &o[0], &p1[0]) < 0:
+            return status(id, FX_BAD_MESSAGE, "remove: bad path")
+        if do_stat(&p1[0]) < 0:
+            return status(id, FX_NO_SUCH_FILE, "file does not exist")
+        if t == 13 and a_dir != 0:
+            return status(id, FX_FAILURE, "is a directory")
+        if t == 15 and a_dir == 0:
+            return status(id, FX_FAILURE, "not a directory")
+        if sys_unlink(&p1[0]) < 0:
+            return fail(id)
+        return status(id, FX_OK, "")
+    if t == 14:                                     # MKDIR
+        if gpath(n, &o[0], &p1[0]) < 0:
+            return status(id, FX_BAD_MESSAGE, "mkdir: bad path")
+        if sys_mkdir(&p1[0]) < 0:
+            return fail(id)
+        pm: uint32 = attr_perm(n, o[0])
+        if pm != 0xFFFFFFFF:
+            sys_chmod(&p1[0], pm)
+        return status(id, FX_OK, "")
+    if t == 16:                                     # REALPATH
+        if gpath(n, &o[0], &p1[0]) < 0:
+            return status(id, FX_BAD_MESSAGE, "realpath: bad path")
+        a_dir = 1
+        a_mode = 0x1ED
+        a_size = 0
+        a_mtime = 0
+        a_uid = 1
+        a_ulen = 0
+        do_stat(&p1[0])
+        obegin(104, id)
+        o32(1)
+        oname(&p1[0], slen(&p1[0]))
+        return osend()
+    if t == 18:                                     # RENAME
+        if gpath(n, &o[0], &p1[0]) < 0 or gpath(n, &o[0], &p2[0]) < 0:
+            return status(id, FX_BAD_MESSAGE, "rename: bad path")
+        if do_stat(&p2[0]) == 0:
+            return status(id, FX_FAILURE, "the new name exists")
+        if sys_rename(&p1[0], &p2[0]) < 0:
+            return fail(id)
+        return status(id, FX_OK, "")
+    if t == 200:                                    # EXTENDED
+        el: uint32 = 0
+        if n >= 13:
+            el = g32(&inb[0], 9)
+        lim: Ptr[uint8] = "limits@openssh.com"
+        if 13 + el <= n and el == 18:
+            k: uint32 = 0
+            while k < 18 and inb[13 + k] == lim[k]:
+                k = k + 1
+            if k == 18:
+                obegin(201, id)
+                o32(0)
+                o32(SF_BUF)             # the longest packet
+                o32(0)
+                o32(SF_IO)              # the longest read
+                o32(0)
+                o32(SF_IO)              # the longest write
+                o32(0)
+                o32(SF_HANDLES)
+                return osend()
+        return status(id, FX_OP_UNSUPPORTED, "this extension is not supported")
+    return status(id, FX_OP_UNSUPPORTED, "not supported")
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    # relative names start in the user's home: /home, or /tmp for the
+    # user none (the homes of /etc/passwd, init/main.ad)
+    home: Ptr[uint8] = "/home"
+    if sys_getuid() == 2:
+        home = "/tmp"
+    k: uint32 = 0
+    while home[k] != 0:
+        cwd[k] = home[k]
+        k = k + 1
+    cwd[k] = 0
+    sys_chdir(home)
+    hd: Array[8, uint8]
+    while True:
+        if rall(&hd[0], 5) < 0:
+            break                       # the client closed the channel
+        plen: uint32 = g32(&hd[0], 0)
+        t: uint32 = cast[uint32](hd[4])
+        if plen < 1 or plen > SF_MAXPKT:
+            return 1
+        body: uint32 = plen - 1
+        inb[4] = hd[4]
+        if t == 1:                      # INIT: version[4], then extensions we do not read
+            if skip(body) < 0:
+                break
+            on = 4
+            o8(2)
+            o32(3)
+            ostr("limits@openssh.com", 18)
+            ostr("1", 1)
+            if osend() < 0:
+                break
+            continue
+        if body < 4:
+            return 1
+        if t == 6:
+            # WRITE: id[4] handle(4 + 4) offset[8] length[4], then the data
+            if body < 24 or rall(&inb[5], 24) < 0:
+                break
+            id6: uint32 = g32(&inb[0], 5)
+            o: Array[1, uint32]
+            o[0] = 9
+            h: int32 = -1
+            if g32(&inb[0], 9) == 4:
+                h = hget_slot(29, &o[0])
+            else:
+                return 1                # not a handle of ours: the framing cannot be trusted
+            hi: uint32 = g32(&inb[0], 17)
+            off: uint32 = g32(&inb[0], 21)
+            dlen: uint32 = g32(&inb[0], 25)
+            if dlen != body - 24:
+                return 1
+            if hi != 0:
+                if skip(dlen) < 0:
+                    break
+                if status(id6, FX_FAILURE, "write: past 4 GB") < 0:
+                    break
+                continue
+            if do_write(id6, h, off, dlen) < 0:
+                break
+            continue
+        if body > SF_BUF - 8:
+            # a request too long to be one of ours with sensible names
+            if rall(&inb[5], 4) < 0 or skip(body - 4) < 0:
+                break
+            if status(g32(&inb[0], 5), FX_BAD_MESSAGE, "request too long") < 0:
+                break
+            continue
+        if rall(&inb[5], body) < 0:
+            break
+        if request(t, g32(&inb[0], 5), 5 + body) < 0:
+            break
+    return 0

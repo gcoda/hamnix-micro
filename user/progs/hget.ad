@@ -1,0 +1,491 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- hget URL [-o FILE]: fetch a web page or a file (Plan 9's
+# hget; docs/net.md, "hget").  HTTP/1.1 GET through /net: the host's name
+# goes through /net/cs (/etc/ndb, then DNS), the body to standard output
+# or to FILE.
+#
+#   hget http://192.168.7.1:8000/notes.txt
+#   hget http://example.org/ -o /tmp/index.html
+#   hget -v URL                    the request's answer line and headers on
+#                                  standard error
+#
+# What it does: one request per connection ("Connection: close"); a body
+# with a Content-Length, a chunked body (with chunk extensions and
+# trailers), and a body that ends when the server closes; redirects (301,
+# 302, 303, 307, 308; a Location that is a full URL, a path, or a name
+# beside the page's; five at most).  An answer that is not 2xx prints its
+# status line on standard error, no body, status 1.
+#
+# What it refuses, in so many words: https:// (there is no TLS in this
+# system: nothing can check a server's certificate or encrypt the call),
+# also when a redirect leads there; any other scheme; a body that ends
+# before its announced length (status 1; what came is written).
+# No cookies, no authentication, no compression (none is asked for), no
+# proxy, no HTTP/2.
+
+from lib.net.dial import NetConn, net_dial, net_read, net_write, net_close, net_err
+
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_close(fd: int32) -> int32
+
+HG_REDIRECTS: uint32 = 5
+HG_URL: uint32 = 512                # the longest URL (and Location) taken
+HG_LINE: uint32 = 1024              # the longest header line looked at (longer ones are skipped whole)
+
+c: NetConn
+rb: Array[2048, uint8]              # what came from the server and was not used yet
+rn: uint32 = 0
+rp: uint32 = 0
+reof: uint32 = 0
+url: Array[512, uint8]
+host: Array[256, uint8]             # "name" or "name:port", as the Host header has it
+hname: Array[256, uint8]
+port: Array[8, uint8]
+path: Array[512, uint8]
+line: Array[1024, uint8]
+loc: Array[512, uint8]
+ab: Array[300, uint8]
+verbose: uint32 = 0
+outfd: int32 = 1
+
+
+def slen(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def say(s: Ptr[uint8]):
+    sys_write(2, s, cast[uint64](slen(s)))
+
+
+def fail(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
+    say("hget: ")
+    say(a)
+    say(b)
+    say("\n")
+    return 1
+
+
+def fail3(a: Ptr[uint8], b: Ptr[uint8], d: Ptr[uint8]) -> int32:
+    say("hget: ")
+    say(a)
+    say(b)
+    say(d)
+    say("\n")
+    return 1
+
+
+def lower(ch: uint8) -> uint8:
+    if ch >= 65 and ch <= 90:
+        return ch + 32
+    return ch
+
+
+# Does s start with w, letters compared without case?  The length of w, or 0.
+def starts(s: Ptr[uint8], w: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while w[i] != 0:
+        if lower(s[i]) != lower(w[i]):
+            return 0
+        i = i + 1
+    return i
+
+
+# The next byte from the server, or -1 at the end (or an error: reof 2).
+def getb() -> int32:
+    if rp == rn:
+        if reof != 0:
+            return -1
+        r: int64 = net_read(&c, &rb[0], 2048, 0)
+        if r <= 0:
+            reof = 1
+            if r < 0:
+                reof = 2
+            return -1
+        rn = cast[uint32](r)
+        rp = 0
+    b: int32 = cast[int32](rb[rp])
+    rp = rp + 1
+    return b
+
+
+# One line of the answer into `line` without its CR LF; its length, or -1
+# at the end of the stream before any byte.  A line longer than the buffer
+# is cut (its rest is read and dropped).
+def getline() -> int32:
+    n: uint32 = 0
+    got: uint32 = 0
+    while True:
+        b: int32 = getb()
+        if b < 0:
+            if got == 0:
+                return -1
+            break
+        got = 1
+        if b == 10:
+            break
+        if n + 1 < HG_LINE:
+            line[n] = cast[uint8](b)
+            n = n + 1
+    if n > 0 and line[n - 1] == 13:
+        n = n - 1
+    line[n] = 0
+    return cast[int32](n)
+
+
+def put_out(p: Ptr[uint8], n: uint32) -> int32:
+    done: uint32 = 0
+    while done < n:
+        w: int64 = sys_write(outfd, &p[done], cast[uint64](n - done))
+        if w <= 0:
+            return -1
+        done = done + cast[uint32](w)
+    return 0
+
+
+# `want` bytes of the body to the output (want 0xFFFFFFFF: until the server
+# closes).  0, -1 the output failed, -2 the body ended early.
+def copy_body(want: uint32) -> int32:
+    left: uint32 = want
+    while left != 0:
+        if rp == rn:
+            if getb() < 0:
+                if want == 0xFFFFFFFF and reof == 1:
+                    return 0
+                return -2
+            rp = rp - 1
+        k: uint32 = rn - rp
+        if k > left:
+            k = left
+        if put_out(&rb[rp], k) < 0:
+            return -1
+        rp = rp + k
+        if want != 0xFFFFFFFF:
+            left = left - k
+    return 0
+
+
+# A chunked body: "HEX[;ext]\r\n" data "\r\n" ... "0\r\n" trailers "\r\n".
+def copy_chunked() -> int32:
+    while True:
+        if getline() < 0:
+            return -2
+        size: uint32 = 0
+        i: uint32 = 0
+        digits: uint32 = 0
+        while True:
+            ch: uint8 = lower(line[i])
+            v: uint32 = 16
+            if ch >= 48 and ch <= 57:
+                v = cast[uint32](ch) - 48
+            elif ch >= 97 and ch <= 102:
+                v = cast[uint32](ch) - 87
+            if v == 16:
+                break
+            if size > 0x07FFFFFF:
+                return -3
+            size = size * 16 + v
+            digits = digits + 1
+            i = i + 1
+        if digits == 0 or (line[i] != 0 and line[i] != 59 and line[i] != 32 and line[i] != 9):
+            return -3                   # not a chunk's size line
+        if size == 0:
+            # the trailers, up to the empty line (or the end of the call)
+            while True:
+                n: int32 = getline()
+                if n <= 0:
+                    return 0
+        r: int32 = copy_body(size)
+        if r < 0:
+            return r
+        if getline() != 0:
+            return -3                   # a chunk's data is followed by CR LF
+    return 0
+
+
+# Split `url` into host (as the Host header has it), hname, port, path.
+# 0; 1 not http; 2 https; 3 no host or too long.
+def split_url() -> int32:
+    if starts(&url[0], "https://") != 0:
+        return 2
+    i: uint32 = starts(&url[0], "http://")
+    if i == 0:
+        return 1
+    h: uint32 = 0
+    while url[i] != 0 and url[i] != 47 and url[i] != 63 and url[i] != 35:
+        if h + 1 >= 256:
+            return 3
+        host[h] = url[i]
+        h = h + 1
+        i = i + 1
+    host[h] = 0
+    if h == 0:
+        return 3
+    # name and port ("[v6]" is not taken: there is no IPv6 here)
+    k: uint32 = 0
+    while k < h and host[k] != 58:
+        hname[k] = host[k]
+        k = k + 1
+    hname[k] = 0
+    port[0] = 56                        # "80"
+    port[1] = 48
+    port[2] = 0
+    if k < h:
+        pn: uint32 = 0
+        k = k + 1
+        while k < h and pn < 5:
+            if host[k] < 48 or host[k] > 57:
+                return 3
+            port[pn] = host[k]
+            pn = pn + 1
+            k = k + 1
+        port[pn] = 0
+        if pn == 0 or k < h:
+            return 3
+    if hname[0] == 0 or hname[0] == 64 or hname[0] == 33:
+        return 3
+    # the path with its query; a fragment (#...) is not sent
+    p: uint32 = 0
+    if url[i] != 47:
+        path[0] = 47
+        p = 1
+    while url[i] != 0 and url[i] != 35 and p + 1 < 512:
+        path[p] = url[i]
+        p = p + 1
+        i = i + 1
+    path[p] = 0
+    return 0
+
+
+def cat(o: uint32, s: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while s[i] != 0 and o + 1 < 300:
+        ab[o] = s[i]
+        o = o + 1
+        i = i + 1
+    ab[o] = 0
+    return o
+
+
+# The Location of a redirect (in loc) becomes the new url.  0, or -1 when
+# it does not fit.
+def follow() -> int32:
+    t: Array[512, uint8]
+    o: uint32 = 0
+    if starts(&loc[0], "http://") != 0 or starts(&loc[0], "https://") != 0:
+        o = 0                           # a full URL: taken as it is
+    elif loc[0] == 47 and loc[1] == 47:
+        t[0] = 104                      # "//host/path": the same scheme, http
+        t[1] = 116
+        t[2] = 116
+        t[3] = 112
+        t[4] = 58
+        o = 5
+    else:
+        # "http://" host, then the Location's path, or the page's
+        # directory and the Location's name
+        pre: Ptr[uint8] = "http://"
+        while pre[o] != 0:
+            t[o] = pre[o]
+            o = o + 1
+        k: uint32 = 0
+        while host[k] != 0:
+            t[o] = host[k]
+            o = o + 1
+            k = k + 1
+        if loc[0] != 47:
+            last: uint32 = 0
+            k = 0
+            while path[k] != 0 and path[k] != 63:
+                if path[k] == 47:
+                    last = k
+                k = k + 1
+            k = 0
+            while k <= last:
+                if o + 1 >= 512:
+                    return -1
+                t[o] = path[k]
+                o = o + 1
+                k = k + 1
+    k2: uint32 = 0
+    while loc[k2] != 0:
+        if o + 1 >= 512:
+            return -1
+        t[o] = loc[k2]
+        o = o + 1
+        k2 = k2 + 1
+    t[o] = 0
+    k2 = 0
+    while k2 <= o:
+        url[k2] = t[k2]
+        k2 = k2 + 1
+    return 0
+
+
+def usage() -> int32:
+    say("usage: hget [-v] URL [-o FILE]   (http:// only: this system has no TLS)\n")
+    return 1
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    ofile: Ptr[uint8] = cast[Ptr[uint8]](0)
+    have: uint32 = 0
+    i: int32 = 1
+    while i < argc:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[i])
+        if a[0] == 45 and a[1] == 111 and a[2] == 0:
+            if i + 1 >= argc:
+                return usage()
+            i = i + 1
+            ofile = cast[Ptr[uint8]](argv[i])
+        elif a[0] == 45 and a[1] == 118 and a[2] == 0:
+            verbose = 1
+        elif a[0] == 45 or have != 0:
+            return usage()
+        else:
+            if slen(a) + 1 > HG_URL:
+                return fail("the URL is too long: ", a)
+            k: uint32 = 0
+            while a[k] != 0:
+                url[k] = a[k]
+                k = k + 1
+            url[k] = 0
+            have = 1
+        i = i + 1
+    if have == 0:
+        return usage()
+    hops: uint32 = 0
+    while True:
+        su: int32 = split_url()
+        if su == 2:
+            return fail(&url[0], ": https is not possible here: this system has no TLS, so it can neither check a server's certificate nor encrypt the call (http:// URLs only)")
+        if su == 1:
+            return fail(&url[0], ": not an http:// URL")
+        if su != 0:
+            return fail(&url[0], ": no host name in the URL (http://HOST[:PORT]/PATH), or it is too long")
+        o: uint32 = cat(0, "tcp!")
+        o = cat(o, &hname[0])
+        o = cat(o, "!")
+        o = cat(o, &port[0])
+        if net_dial(&c, &ab[0]) < 0:
+            return fail3(&hname[0], ": ", &net_err[0])
+        # the request
+        o = cat(0, "GET ")
+        net_write(&c, &ab[0], o)
+        net_write(&c, &path[0], slen(&path[0]))
+        o = cat(0, " HTTP/1.1\r\nHost: ")
+        net_write(&c, &ab[0], o)
+        net_write(&c, &host[0], slen(&host[0]))
+        o = cat(0, "\r\nUser-Agent: hget (Hamnix Micro)\r\nAccept: */*\r\nConnection: close\r\n\r\n")
+        if net_write(&c, &ab[0], o) < 0:
+            net_close(&c)
+            return fail("the request could not be sent: ", &net_err[0])
+        rn = 0
+        rp = 0
+        reof = 0
+        # the status line: "HTTP/1.x NNN reason"; 1xx answers are passed over
+        code: uint32 = 0
+        while True:
+            n: int32 = getline()
+            if n < 0:
+                net_close(&c)
+                return fail(&url[0], ": the server closed the call without an answer")
+            if starts(&line[0], "HTTP/1.") == 0 or line[8] != 32 or line[9] < 48 or line[9] > 57 or line[10] < 48 or line[10] > 57 or line[11] < 48 or line[11] > 57:
+                net_close(&c)
+                return fail(&url[0], ": the answer is not HTTP/1.x")
+            code = (cast[uint32](line[9]) - 48) * 100 + (cast[uint32](line[10]) - 48) * 10 + cast[uint32](line[11]) - 48
+            if verbose != 0:
+                say(&line[0])
+                say("\n")
+            status: Array[64, uint8]
+            sk: uint32 = 0
+            while line[9 + sk] != 0 and sk < 63:
+                status[sk] = line[9 + sk]
+                sk = sk + 1
+            status[sk] = 0
+            # the headers
+            clen: uint32 = 0xFFFFFFFF
+            chunked: uint32 = 0
+            loc[0] = 0
+            while True:
+                n = getline()
+                if n <= 0:
+                    break
+                if verbose != 0:
+                    say(&line[0])
+                    say("\n")
+                h: uint32 = starts(&line[0], "content-length:")
+                if h != 0:
+                    while line[h] == 32 or line[h] == 9:
+                        h = h + 1
+                    v: uint32 = 0
+                    ok: uint32 = 0
+                    while line[h] >= 48 and line[h] <= 57 and v < 400000000:
+                        v = v * 10 + cast[uint32](line[h]) - 48
+                        h = h + 1
+                        ok = 1
+                    if ok != 0 and line[h] == 0:
+                        clen = v
+                h = starts(&line[0], "transfer-encoding:")
+                if h != 0:
+                    while line[h] != 0:
+                        if starts(&line[h], "chunked") != 0:
+                            chunked = 1
+                        h = h + 1
+                h = starts(&line[0], "location:")
+                if h != 0:
+                    while line[h] == 32 or line[h] == 9:
+                        h = h + 1
+                    lk: uint32 = 0
+                    while line[h + lk] != 0 and lk + 1 < HG_URL:
+                        loc[lk] = line[h + lk]
+                        lk = lk + 1
+                    loc[lk] = 0
+                    if line[h + lk] != 0:
+                        loc[0] = 0      # too long to follow
+            if code >= 200:
+                break
+        if code == 301 or code == 302 or code == 303 or code == 307 or code == 308:
+            net_close(&c)
+            if loc[0] == 0:
+                return fail(&url[0], ": a redirect without a Location that can be followed")
+            hops = hops + 1
+            if hops > HG_REDIRECTS:
+                return fail(&url[0], ": more than five redirects")
+            if follow() < 0:
+                return fail(&url[0], ": the redirect's Location is too long")
+            if verbose != 0:
+                say("hget: redirected to ")
+                say(&url[0])
+                say("\n")
+            continue
+        if code < 200 or code > 299:
+            net_close(&c)
+            return fail3(&url[0], ": ", &status[0])
+        if cast[uint64](ofile) != 0:
+            outfd = sys_open_write(ofile)
+            if outfd < 0:
+                net_close(&c)
+                return fail(ofile, ": cannot be written")
+        r: int32 = 0
+        if code == 204:
+            r = 0
+        elif chunked != 0:
+            r = copy_chunked()
+        else:
+            r = copy_body(clen)
+        net_close(&c)
+        if cast[uint64](ofile) != 0:
+            sys_close(outfd)
+        if r == -1:
+            return fail("the output could not be written", "")
+        if r == -2:
+            return fail(&url[0], ": the body ended before its announced length (what came is written)")
+        if r == -3:
+            return fail(&url[0], ": the chunked body is not well-formed (what came is written)")
+        return 0
+    return 0

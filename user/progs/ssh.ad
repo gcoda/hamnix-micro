@@ -131,6 +131,7 @@ lused: uint32 = 0               # bytes of ours taken since the last adjust
 chopen: uint32 = 0
 pty: uint32 = 0
 login_as: uint32 = 0                # AK_OWNER or AK_NONE once a key was accepted (lib/user.ad)
+sub_prog: Ptr[uint8] = cast[Ptr[uint8]](0)      # the program of a subsystem request, instead of the shell
 shpid: int32 = -1
 shin: int32 = -1
 shout: int32 = -1
@@ -838,6 +839,13 @@ def shell(cmd: Ptr[uint8]) -> int32:
         argv2[0] = cast[uint64]("hamsh")
         envp2[0] = cast[uint64]("HAMSH_TTY=none")
         envp2[1] = 0
+    prog: Ptr[uint8] = "/bin/hamsh"
+    if sub_prog != cast[Ptr[uint8]](0):
+        # a subsystem (sftp): its program alone on the two pipes, no shell
+        prog = sub_prog
+        argv2[0] = cast[uint64](sub_prog)
+        argv2[1] = 0
+        envp2[0] = 0
     pid: int32 = sys_rfork(0x009)           # RFPROC | RFNAMEG
     if pid < 0:
         return -1
@@ -859,7 +867,7 @@ def shell(cmd: Ptr[uint8]) -> int32:
         while k < 16:
             sys_close(k)
             k = k + 1
-        sys_execve_env("/bin/hamsh", &argv2[0], &envp2[0])
+        sys_execve_env(prog, &argv2[0], &envp2[0])
         sys_exit(127)
     shpid = pid
     return 0
@@ -1132,6 +1140,16 @@ def conn_msg() -> uint32:
             cmdbuf[cl] = 0
             if shell(&cmdbuf[0]) == 0:
                 ok = 1
+        elif streq(rq, l3, "subsystem") != 0 and shpid < 0:
+            # "sftp": the file transfer server on the channel (scp and
+            # sftp of a PC's OpenSSH; user/progs/sftpd.ad), as the user
+            # the key logged in as.  No other subsystem.
+            sl: uint32 = 0
+            sp: Ptr[uint8] = g_str(&sl)
+            if streq(sp, sl, "sftp") != 0 and pty == 0:
+                sub_prog = "/bin/sftpd"
+                if shell(cast[Ptr[uint8]](0)) == 0:
+                    ok = 1
         elif streq(rq, l3, "signal") != 0 and shpid > 0:
             interrupt_children()
             ok = 1

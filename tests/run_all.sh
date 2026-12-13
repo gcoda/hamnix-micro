@@ -1667,6 +1667,17 @@ python3 -I tests/users/users_test.py $B $MACHINE > $B/users-test.txt 2>&1; usrc=
 cat $B/users-test.txt
 nus="$(grep -c '^\[users\] ok: ' $B/users-test.txt)"
 [ $usrc -eq 0 ] && [ "$nus" = 62 ] && ok "users and permissions: $nus checks" || bad "users and permissions: status $usrc, $nus of 62 checks ok"
+# Moving files and talking to the web (tests/net/web_test.py; docs/net.md
+# 2b): hget against a server of the test's own, httpd read from this PC
+# through a forwarded port (no escape from its directory), and, where the
+# image has /bin/ssh and this PC OpenSSH, scp and sftp both ways, also as
+# the user none.  Everything on 127.0.0.1.
+echo "[test] --- 11j. hget, httpd, scp and sftp (tests/net/web_test.py)"
+python3 -I tests/net/web_test.py $B $MACHINE > $B/web-test.txt 2>&1; wbrc=$?
+cat $B/web-test.txt
+nwb="$(grep -c '^\[web\] ok: ' $B/web-test.txt)"
+wwb=25; [ -e $B/user/ssh ] && command -v scp >/dev/null && command -v sftp >/dev/null && command -v ssh-keygen >/dev/null && wwb=34
+[ $wbrc -eq 0 ] && [ "$nwb" = $wwb ] && ok "hget, httpd, scp and sftp: $nwb checks" || bad "hget, httpd, scp and sftp: status $wbrc, $nwb of $wwb checks ok"
 fi
 if want 12; then
 echo "[test] === 12. the shell and the programs answer as version 0.8 did; no limit is lower; memory refused (tests/shell/diff, tests/shell/oom_inject.sh)"

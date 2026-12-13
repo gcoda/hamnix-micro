@@ -1,0 +1,624 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- httpd [-o] DIR: a small web server that serves a
+# directory of the namespace, read-only (docs/net.md, "httpd").  It is a
+# listener's command: netd starts one for each call and gives it the
+# call's bytes on descriptors 0 and 1.  Off unless a line says so:
+#
+#     listen tcp 80 raw /bin/httpd /sd/www          in /etc/net.conf, or
+#     echo 'listen tcp 80 raw /bin/httpd /sd/www' > /net/ipifc     now
+#     echo 'unlisten 80' > /net/ipifc               off again
+#
+# One request for each call (HTTP/1.1 with "Connection: close"), GET and
+# HEAD only.  A file is sent as it is, with its length, a type by its
+# suffix and the time it was last written; a directory with an index.html
+# sends that, without one a listing of its names; a directory asked for
+# without its last slash is redirected to the name with it.
+#
+# What it will not do:
+#   - leave DIR: the path of the request is taken apart (after its %XX are
+#     decoded), "." dropped and ".." gone back over, never above DIR, and
+#     the file's name is DIR and those parts; there are no links to follow;
+#   - serve or list a name that starts with a dot (.hamsh_history);
+#   - write, create or run anything: no PUT, no POST, no CGI;
+#   - keep a call open: a request must be complete within 10 s (2 KB at
+#     most), then the call is answered 408 or 431 and closed.
+# No TLS (there is none in this system: what it serves is readable by
+# anyone on the network path), no authentication, no ranges, no
+# compression, no log.
+#
+# It becomes the user none (docs/users.md) before it reads the request,
+# as Plan 9's httpd does: it serves only what everybody may read below
+# DIR, which leaves out the whole card and a file made private (403).
+# With -o it stays the host owner, as listeners are, and serves what the
+# owner can read below DIR (the card's /sd/www, say).
+
+from lib.tz import tz_civil
+from lib.user import user_become_none
+
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_close(fd: int32) -> int32
+extern def sys_sleep_ms(ms: uint64) -> int32
+extern def sys_get_jiffies() -> uint64
+extern def sys_stat_p9(path: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64) -> int64
+extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
+
+HT_REQ: uint32 = 2048               # the request's head: longer is 431
+HT_PATH: uint32 = 512
+HT_WAIT_S: uint64 = 10              # a request must be whole within this
+
+req: Array[2048, uint8]
+rn: uint32 = 0
+root: Array[256, uint8]
+upath: Array[512, uint8]            # the request's path, decoded and tidied ("/a/b", "/" for DIR itself)
+fpath: Array[800, uint8]            # DIR and that
+ob: Array[1024, uint8]
+on: uint32 = 0
+st: Array[512, uint8]
+ebuf: Array[128, uint8]
+head_only: uint32 = 0
+s_dir: uint32 = 0
+s_size: uint32 = 0
+s_mtime: uint32 = 0
+s_plain: uint32 = 0                 # a file with a length (not a device, not a file of /proc)
+
+
+def slen(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def wall(p: Ptr[uint8], n: uint32) -> int32:
+    done: uint32 = 0
+    while done < n:
+        w: int64 = sys_write(1, &p[done], cast[uint64](n - done))
+        if w <= 0:
+            return -1
+        done = done + cast[uint32](w)
+    return 0
+
+
+def flush() -> int32:
+    r: int32 = wall(&ob[0], on)
+    on = 0
+    return r
+
+
+def oc(ch: uint32):
+    if on == 1024:
+        flush()
+    ob[on] = cast[uint8](ch)
+    on = on + 1
+
+
+def os(s: Ptr[uint8]):
+    i: uint32 = 0
+    while s[i] != 0:
+        oc(cast[uint32](s[i]))
+        i = i + 1
+
+
+def ou(v: uint32, width: uint32):
+    d: Array[12, uint8]
+    k: uint32 = 0
+    while True:
+        d[k] = cast[uint8](48 + v % 10)
+        k = k + 1
+        v = v / 10
+        if v == 0:
+            break
+    while k < width:
+        d[k] = 48
+        k = k + 1
+    while k > 0:
+        k = k - 1
+        oc(cast[uint32](d[k]))
+
+
+# "Sun, 06 Nov 1994 08:49:37 GMT"
+def odate(t: uint32):
+    c: Array[8, int32]
+    tz_civil(cast[int64](t), &c[0])
+    wd: Ptr[uint8] = "SunMonTueWedThuFriSat"
+    mo: Ptr[uint8] = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    k: uint32 = 0
+    while k < 3:
+        oc(cast[uint32](wd[cast[uint32](c[6]) * 3 + k]))
+        k = k + 1
+    os(", ")
+    ou(cast[uint32](c[2]), 2)
+    oc(32)
+    k = 0
+    while k < 3:
+        oc(cast[uint32](mo[cast[uint32](c[1] - 1) * 3 + k]))
+        k = k + 1
+    oc(32)
+    ou(cast[uint32](c[0]), 4)
+    oc(32)
+    ou(cast[uint32](c[3]), 2)
+    oc(58)
+    ou(cast[uint32](c[4]), 2)
+    oc(58)
+    ou(cast[uint32](c[5]), 2)
+    os(" GMT")
+
+
+# The status line and the headers every answer has; the clock's Date when
+# the clock is set.
+def head(code: uint32, reason: Ptr[uint8]):
+    os("HTTP/1.1 ")
+    ou(code, 3)
+    oc(32)
+    os(reason)
+    os("\r\nServer: httpd (Hamnix Micro)\r\nConnection: close\r\n")
+    t: Array[32, uint8]
+    fd: int32 = sys_open("/dev/time")
+    if fd >= 0:
+        n: int64 = sys_read(fd, &t[0], 31)
+        sys_close(fd)
+        v: uint32 = 0
+        i: uint32 = 0
+        while n > 0 and i < cast[uint32](n) and t[i] >= 48 and t[i] <= 57:
+            v = v * 10 + cast[uint32](t[i]) - 48
+            i = i + 1
+        if v != 0:
+            os("Date: ")
+            odate(v)
+            os("\r\n")
+
+
+# An answer that is only a line of text.
+def plain(code: uint32, reason: Ptr[uint8], more: Ptr[uint8]) -> int32:
+    head(code, reason)
+    os(more)
+    os("Content-Type: text/plain; charset=utf-8\r\nContent-Length: ")
+    ou(slen(reason) + 5, 0)
+    os("\r\n\r\n")
+    if head_only == 0:
+        ou(code, 3)
+        oc(32)
+        os(reason)
+        oc(10)
+    flush()
+    return 0
+
+
+def hexv(ch: uint8) -> int32:
+    if ch >= 48 and ch <= 57:
+        return cast[int32](ch) - 48
+    if ch >= 65 and ch <= 70:
+        return cast[int32](ch) - 55
+    if ch >= 97 and ch <= 102:
+        return cast[int32](ch) - 87
+    return -1
+
+
+# The request's target req[a..b) into upath: its path only (a query is
+# cut off), %XX decoded, then taken apart at the slashes: "" and "." are
+# dropped, ".." goes back one part and never above the root.  0; -1 not a
+# path this server takes (400); -2 a part that starts with a dot (404);
+# -3 too long (414).  dirslash[0]: the target ended with a slash.
+def tidy(a: uint32, b: uint32, dirslash: Ptr[uint32]) -> int32:
+    t: Array[512, uint8]
+    n: uint32 = 0
+    i: uint32 = a
+    # absolute form (GET http://host/path): the path starts at the third slash
+    if b - a > 7 and req[a] != 47:
+        k: uint32 = a
+        sl: uint32 = 0
+        while k < b and sl < 3:
+            if req[k] == 47:
+                sl = sl + 1
+            k = k + 1
+        if sl < 3:
+            return -1
+        i = k - 1
+    if i >= b or req[i] != 47:
+        return -1
+    while i < b and req[i] != 63 and req[i] != 35:
+        ch: uint8 = req[i]
+        if ch == 37:
+            if i + 2 >= b:
+                return -1
+            h1: int32 = hexv(req[i + 1])
+            h2: int32 = hexv(req[i + 2])
+            if h1 < 0 or h2 < 0:
+                return -1
+            ch = cast[uint8](h1 * 16 + h2)
+            i = i + 2
+        if ch == 0:
+            return -1
+        if n + 1 >= HT_PATH:
+            return -3
+        t[n] = ch
+        n = n + 1
+        i = i + 1
+    dirslash[0] = cast[uint32](n > 0 and t[n - 1] == 47)
+    q: uint32 = 0
+    i = 0
+    while i < n:
+        while i < n and t[i] == 47:
+            i = i + 1
+        e: uint32 = i
+        while e < n and t[e] != 47:
+            e = e + 1
+        cl: uint32 = e - i
+        if cl == 0 or (cl == 1 and t[i] == 46):
+            i = e
+            continue
+        if cl == 2 and t[i] == 46 and t[i + 1] == 46:
+            while q > 0 and upath[q - 1] != 47:
+                q = q - 1
+            if q > 0:
+                q = q - 1
+            i = e
+            continue
+        if t[i] == 46:
+            return -2
+        upath[q] = 47
+        q = q + 1
+        while i < e:
+            upath[q] = t[i]
+            q = q + 1
+            i = i + 1
+    if q == 0:
+        upath[0] = 47
+        q = 1
+    upath[q] = 0
+    return 0
+
+
+# fpath = DIR + upath (+ more).
+def mkpath(more: Ptr[uint8]):
+    q: uint32 = 0
+    while root[q] != 0:
+        fpath[q] = root[q]
+        q = q + 1
+    if not (upath[0] == 47 and upath[1] == 0):
+        k: uint32 = 0
+        while upath[k] != 0:
+            fpath[q] = upath[k]
+            q = q + 1
+            k = k + 1
+    k2: uint32 = 0
+    while more[k2] != 0:
+        fpath[q] = more[k2]
+        q = q + 1
+        k2 = k2 + 1
+    if q == 0:
+        fpath[0] = 47                   # DIR is / and the path is /
+        q = 1
+    fpath[q] = 0
+
+
+def le32(o: uint32) -> uint32:
+    return cast[uint32](st[o]) | (cast[uint32](st[o + 1]) << 8) | (cast[uint32](st[o + 2]) << 16) | (cast[uint32](st[o + 3]) << 24)
+
+
+def do_stat(path: Ptr[uint8]) -> int32:
+    n: int64 = sys_stat_p9(path, &st[0], 512)
+    if n < 43:
+        return -1
+    mode: uint32 = le32(21)
+    s_dir = cast[uint32]((st[8] & 0x80) != 0 or (mode & 0x80000000) != 0)
+    s_mtime = le32(29)
+    s_size = le32(33)
+    # a device file, a file of /proc (whose stat says 0) has no length to
+    # announce: it is sent until it ends (so is a file that is empty)
+    s_plain = cast[uint32]((mode & 0x00800000) == 0 and s_size != 0 and le32(37) == 0)
+    return 0
+
+
+def ends(s: Ptr[uint8], suf: Ptr[uint8]) -> uint32:
+    a: uint32 = slen(s)
+    b: uint32 = slen(suf)
+    if b > a:
+        return 0
+    k: uint32 = 0
+    while k < b:
+        ch: uint8 = s[a - b + k]
+        if ch >= 65 and ch <= 90:
+            ch = ch + 32
+        if ch != suf[k]:
+            return 0
+        k = k + 1
+    return 1
+
+
+def ctype(name: Ptr[uint8]) -> Ptr[uint8]:
+    if ends(name, ".html") != 0 or ends(name, ".htm") != 0:
+        return "text/html; charset=utf-8"
+    if ends(name, ".txt") != 0 or ends(name, ".md") != 0 or ends(name, ".py") != 0 or ends(name, ".ad") != 0 or ends(name, ".c") != 0 or ends(name, ".h") != 0 or ends(name, ".conf") != 0 or ends(name, ".log") != 0 or ends(name, ".rc") != 0:
+        return "text/plain; charset=utf-8"
+    if ends(name, ".css") != 0:
+        return "text/css; charset=utf-8"
+    if ends(name, ".js") != 0:
+        return "text/javascript; charset=utf-8"
+    if ends(name, ".json") != 0:
+        return "application/json"
+    if ends(name, ".png") != 0:
+        return "image/png"
+    if ends(name, ".jpg") != 0 or ends(name, ".jpeg") != 0:
+        return "image/jpeg"
+    if ends(name, ".gif") != 0:
+        return "image/gif"
+    if ends(name, ".svg") != 0:
+        return "image/svg+xml"
+    if ends(name, ".wav") != 0:
+        return "audio/wav"
+    if ends(name, ".mp3") != 0:
+        return "audio/mpeg"
+    if ends(name, ".pdf") != 0:
+        return "application/pdf"
+    return "application/octet-stream"
+
+
+# A name in HTML text, and in a link (what is not a letter, a digit or one
+# of -._~ becomes %XX).
+def ohtml(s: Ptr[uint8], n: uint32):
+    i: uint32 = 0
+    while i < n:
+        ch: uint8 = s[i]
+        if ch == 38:
+            os("&amp;")
+        elif ch == 60:
+            os("&lt;")
+        elif ch == 62:
+            os("&gt;")
+        elif ch == 34:
+            os("&quot;")
+        else:
+            oc(cast[uint32](ch))
+        i = i + 1
+
+
+def ourl(s: Ptr[uint8], n: uint32):
+    hx: Ptr[uint8] = "0123456789ABCDEF"
+    i: uint32 = 0
+    while i < n:
+        ch: uint8 = s[i]
+        if (ch >= 48 and ch <= 57) or (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 45 or ch == 46 or ch == 95 or ch == 126:
+            oc(cast[uint32](ch))
+        else:
+            oc(37)
+            oc(cast[uint32](hx[ch >> 4]))
+            oc(cast[uint32](hx[ch & 15]))
+        i = i + 1
+
+
+def send_file(path: Ptr[uint8], name: Ptr[uint8]) -> int32:
+    fd: int32 = sys_open(path)
+    if fd < 0:
+        return refused()
+    head(200, "OK")
+    os("Content-Type: ")
+    os(ctype(name))
+    os("\r\n")
+    if s_plain != 0:
+        os("Content-Length: ")
+        ou(s_size, 0)
+        os("\r\n")
+    if s_mtime != 0:
+        os("Last-Modified: ")
+        odate(s_mtime)
+        os("\r\n")
+    os("\r\n")
+    if flush() < 0 or head_only != 0:
+        sys_close(fd)
+        return 0
+    left: uint32 = s_size
+    while s_plain == 0 or left > 0:
+        k: uint32 = 1024
+        if s_plain != 0 and left < k:
+            k = left
+        r: int64 = sys_read(fd, &ob[0], cast[uint64](k))
+        if r <= 0:
+            break
+        if wall(&ob[0], cast[uint32](r)) < 0:
+            break
+        left = left - cast[uint32](r)
+    sys_close(fd)
+    return 0
+
+
+# The open or the listing was refused, or the file went away: 403 for
+# "permission denied", else 404.
+def refused() -> int32:
+    ebuf[0] = 0
+    sys_errstr(&ebuf[0], 128)
+    w: Ptr[uint8] = "permission denied"
+    k: uint32 = 0
+    while w[k] != 0 and ebuf[k] == w[k]:
+        k = k + 1
+    if w[k] == 0:
+        return plain(403, "Forbidden", "")
+    return plain(404, "Not Found", "")
+
+
+# A listing: one line for each name that does not start with a dot, a
+# directory with a slash behind it.  Sent without a length (the call's end
+# is the page's end).
+def send_listing() -> int32:
+    mkpath("")
+    fd: int32 = sys_open(&fpath[0])
+    if fd < 0:
+        return refused()
+    head(200, "OK")
+    os("Content-Type: text/html; charset=utf-8\r\n\r\n")
+    if head_only != 0:
+        sys_close(fd)
+        flush()
+        return 0
+    os("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>")
+    ohtml(&upath[0], slen(&upath[0]))
+    os("</title></head><body>\n<h1>")
+    ohtml(&upath[0], slen(&upath[0]))
+    os("</h1>\n<ul>\n")
+    if not (upath[0] == 47 and upath[1] == 0):
+        os("<li><a href=\"../\">../</a></li>\n")
+    nm: Array[256, uint8]
+    nl: uint32 = 0
+    piece: Array[256, uint8]
+    while True:
+        r: int64 = sys_read(fd, &piece[0], 256)
+        if r <= 0:
+            break
+        i: uint32 = 0
+        while i < cast[uint32](r):
+            ch: uint8 = piece[i]
+            i = i + 1
+            if ch != 10:
+                if nl < 255:
+                    nm[nl] = ch
+                    nl = nl + 1
+                continue
+            if nl > 0 and nm[0] != 46:
+                nm[nl] = 0
+                # is it a directory?  (fpath: DIR + the path + "/" + name)
+                isdir: uint32 = 0
+                if slen(&root[0]) + slen(&upath[0]) + nl + 2 < 768:
+                    mkpath("/")
+                    q: uint32 = slen(&fpath[0])
+                    if upath[0] == 47 and upath[1] == 0:
+                        q = slen(&root[0])
+                        fpath[q] = 47
+                        q = q + 1
+                    k: uint32 = 0
+                    while k <= nl:
+                        fpath[q + k] = nm[k]
+                        k = k + 1
+                    if do_stat(&fpath[0]) == 0 and s_dir != 0:
+                        isdir = 1
+                os("<li><a href=\"")
+                ourl(&nm[0], nl)
+                if isdir != 0:
+                    oc(47)
+                os("\">")
+                ohtml(&nm[0], nl)
+                if isdir != 0:
+                    oc(47)
+                os("</a></li>\n")
+            nl = 0
+    sys_close(fd)
+    os("</ul>\n</body></html>\n")
+    flush()
+    return 0
+
+
+def serve() -> int32:
+    # the request's head, within the time
+    t0: uint64 = sys_get_jiffies()
+    done: uint32 = 0
+    while done == 0:
+        if rn >= HT_REQ:
+            return plain(431, "Request Header Fields Too Large", "")
+        r: int64 = sys_read_nb(0, &req[rn], cast[uint64](HT_REQ - rn))
+        if r > 0:
+            rn = rn + cast[uint32](r)
+            k: uint32 = 0
+            while k + 3 < rn:
+                if req[k] == 13 and req[k + 1] == 10 and req[k + 2] == 13 and req[k + 3] == 10:
+                    done = 1
+                k = k + 1
+            k = 0
+            while k + 1 < rn:
+                if req[k] == 10 and req[k + 1] == 10:
+                    done = 1            # (bare line feeds: taken)
+                k = k + 1
+            continue
+        if r < 0:
+            return 0                    # the caller hung up before asking anything
+        # (0: nothing has come yet)
+        if (sys_get_jiffies() - t0) / 100 >= HT_WAIT_S:
+            return plain(408, "Request Timeout", "")
+        sys_sleep_ms(10)
+    # "METHOD target HTTP/1.x"
+    e: uint32 = 0
+    while e < rn and req[e] != 13 and req[e] != 10:
+        e = e + 1
+    a: uint32 = 0
+    while a < e and req[a] != 32:
+        a = a + 1
+    b: uint32 = e
+    while b > a and req[b - 1] != 32:
+        b = b - 1
+    if a == 0 or a >= e or b <= a + 1 or e - b != 8 or req[b] != 72 or req[b + 1] != 84 or req[b + 2] != 84 or req[b + 3] != 80 or req[b + 4] != 47 or req[b + 5] != 49 or req[b + 6] != 46:
+        return plain(400, "Bad Request", "")
+    if a == 4 and req[0] == 72 and req[1] == 69 and req[2] == 65 and req[3] == 68:
+        head_only = 1
+    elif not (a == 3 and req[0] == 71 and req[1] == 69 and req[2] == 84):
+        return plain(405, "Method Not Allowed", "Allow: GET, HEAD\r\n")
+    dirslash: Array[1, uint32]
+    dirslash[0] = 0
+    tr: int32 = tidy(a + 1, b - 1, &dirslash[0])
+    if tr == -3:
+        return plain(414, "URI Too Long", "")
+    if tr == -2:
+        return plain(404, "Not Found", "")
+    if tr < 0:
+        return plain(400, "Bad Request", "")
+    mkpath("")
+    if do_stat(&fpath[0]) < 0:
+        return plain(404, "Not Found", "")
+    if s_dir == 0:
+        if dirslash[0] != 0:
+            return plain(404, "Not Found", "")     # a file is not a directory
+        return send_file(&fpath[0], &upath[0])
+    if dirslash[0] == 0 and not (upath[0] == 47 and upath[1] == 0):
+        # the directory's name without its slash: its links would be read
+        # beside it, not inside it
+        head(301, "Moved Permanently")
+        os("Location: ")
+        k2: uint32 = 0
+        while upath[k2] != 0:
+            if upath[k2] == 47:
+                oc(47)
+            else:
+                ourl(&upath[k2], 1)
+            k2 = k2 + 1
+        os("/\r\nContent-Length: 0\r\n\r\n")
+        flush()
+        return 0
+    mkpath("/index.html")
+    if do_stat(&fpath[0]) == 0 and s_dir == 0:
+        return send_file(&fpath[0], "index.html")
+    return send_listing()
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    as_none: uint32 = 1
+    dir: Ptr[uint8] = cast[Ptr[uint8]](0)
+    i: int32 = 1
+    while i < argc:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[i])
+        if a[0] == 45 and a[1] == 111 and a[2] == 0:
+            as_none = 0
+        elif a[0] == 45 or cast[uint64](dir) != 0:
+            dir = cast[Ptr[uint8]](0)
+            break
+        else:
+            dir = a
+        i = i + 1
+    if cast[uint64](dir) == 0 or dir[0] != 47 or slen(dir) >= 255:
+        u: Ptr[uint8] = "usage: httpd [-o] /DIR   (a listener's command: listen tcp 80 raw /bin/httpd /DIR in /etc/net.conf)\n"
+        sys_write(2, u, cast[uint64](slen(u)))
+        return 1
+    k: uint32 = 0
+    while dir[k] != 0:
+        root[k] = dir[k]
+        k = k + 1
+    while k > 1 and root[k - 1] == 47:
+        k = k - 1
+    root[k] = 0
+    if k == 1:
+        root[0] = 0                     # DIR is /: names are "/" + the path
+    if as_none != 0 and user_become_none() < 0:
+        plain(500, "Internal Server Error", "")
+        return 1
+    serve()
+    return 0

@@ -137,11 +137,15 @@ The first line that holds the key decides. The user name the caller gives
   second key of another user on the same connection is refused.
 * 9P through ssh (`hm9p.py --ssh`) is an ssh command: `none`'s if the key
   is.
+* **scp and sftp** (the ssh server's `sftp` subsystem, `sftpd`,
+  [`net.md`](net.md) 2b): the same; `none` copies into and out of `/tmp`
+  and reads what everybody may read.
 
 The private keys in `/etc/ssh` (`host_ed25519`, `id_ed25519`) are made
 `rw-------` before the key is written into them, when ssh or the 9P
-programs make them. **A key file you put there yourself** (`cp`, `echo`,
-`scp`) is `rw-r--r--` like every new file: `chmod 600` it. `authorized_keys`
+programs make them. **A key file you put there yourself** (`cp`, `echo`)
+is `rw-r--r--` like every new file: `chmod 600` it (`scp` gives a new file
+the mode of the PC's file, after a moment of `rw-r--r--`). `authorized_keys`
 and `/etc/ssh` itself are the owner's to write.
 
 ## What `none` can and cannot do
@@ -213,8 +217,9 @@ Every path known not to be covered:
    the kernel; the server sees every request as the kernel's one
    connection.
 7. **Listeners without authentication** (`exportfs` without `-a`, a
-   program of your own behind `listen` in `/etc/net.conf`) run as the
-   host owner for whoever calls.
+   program of your own behind `listen` in `/etc/net.conf`, `httpd -o`)
+   run as the host owner for whoever calls. `httpd` without `-o` becomes
+   `none` first ([`net.md`](net.md) 2b).
 8. **A new file is `rw-r--r--` for a moment** before a `chmod` narrows it
    (there is no mode argument to create, no umask). The key files are
    made empty, narrowed, then written.
