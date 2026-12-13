@@ -78,15 +78,18 @@ SMALL = None                # the 4 x 6 font of the cards' previews
 SW_SP = 90
 
 
-def card_box(i, pos):
+def card_box(i, pos, up=0):
     """Card i of the switcher with the row scrolled to pos (user/progs/flick.ad card_box,
     card_h): (x, y, w, h, scale of 1024).  A card is its title strip over the app's whole
-    screen, 320 x 460 scaled to the card's width less the frame: 256 x 385 in the middle."""
+    screen, 320 x 460 scaled to the card's width less the frame: 256 x 385 in the middle.
+    up: the card lifted that far by the finger (smaller, down to 0.6 at 300 pixels)."""
     d = i * SW_SP - pos
     sc = max(768, 1024 - abs(d) * 1024 // SW_SP // 10)
+    if up:
+        sc = sc * (1024 - min(up, 300) * 410 // 300) // 1024
     w = 256 * sc // 1024
     h = 24 * sc // 1024 + ((w - 8) * 460 + 319) // 320 + 4
-    return 160 + d - w // 2, 238 - h // 2, w, h, sc
+    return 160 + d - w // 2, 238 - h // 2 - up, w, h, sc
 
 
 class Preview:
@@ -468,6 +471,76 @@ def main(fdir, font, shell):
         texts = [read_cells(f, 62, 32 + i * 62 + 12, 40, SURF) for i in range(6)]
         check('Terminal closed' in texts and 'Terminal: hamsh started' in texts, f'F2: notifications: {texts[:4]}')
 
+    # every app open, and two terminals (kitsys_session.sh, after the screen's power)
+    f = need('all-term2')
+    if f:
+        L = term_lines(f, 20)
+        check(title(f, 'Terminal 2') and any(l == 'hamsh$ echo two-ok' for l in L) and 'two-ok' in L,
+              'the Terminal\'s tile with a terminal open: a second one, "Terminal 2" in the bar, its own shell runs "echo two-ok"')
+    order = ['Terminal 2', 'Editor', 'Files', 'Audiobooks', 'Music', 'Calculator', 'Clock', 'System', 'Terminal']
+    for k, name in enumerate(order):
+        f = need(f'all-{k}')
+        if not f:
+            continue
+        pos = k * SW_SP
+        ink = preview_ink(f, k, pos)
+        left = k > 0
+        right = k + 1 < len(order)
+        check(title(f, 'Open apps') and dots(f, 2) and text_at(f, 64, 26, 'tap to switch, flick up to close', DIM),
+              f'all nine open, card {k + 1}: the open apps are drawn (until 2026-12-12 the list of eight cards was refused: the screen stayed as it was)')
+        check(card_title(f, k, pos, name) and ink > 40 and (f.at(10, 68) == CARD) == left and (f.at(300, 68) == CARD) == right,
+              f'all nine open, card {k + 1}: "{name}" in the middle with its preview ({ink} pixels of it sampled), '
+              f'{"a card peeking on the left" if left else "nothing on the left"}, {"and on the right" if right else "nothing on the right"}')
+    f = F('all-0')
+    if f:
+        pv = Preview(card_box(0, 0))
+        got = card_term_lines(f, pv, ['hamsh - Hamnix shell. Type \'help\'.'])
+        check(got == ['hamsh - Hamnix shell. Type \'help\'.'],
+              f'all nine open: Terminal 2\'s card shows its own shell\'s lines ({got})')
+    f = F('all-8')
+    if f:
+        pv = Preview(card_box(8, 8 * SW_SP))
+        got = card_term_lines(f, pv, ['hamsh - Hamnix shell. Type \'help\'.'])
+        check(got == ['hamsh - Hamnix shell. Type \'help\'.'], f'all nine open: the first terminal\'s card, its lines read from the small font ({got})')
+    f = need('all-lift40')
+    if f:
+        x, y, w, h, sc = card_box(8, 8 * SW_SP, 40)
+        th = 24 * sc // 1024
+        check(text_at(f, x + 10, y + (th - 13) // 2, 'Terminal', blend(BG, TXT, 60)) and f.at(x - 2, y + h // 2) != ACC
+              and text_at(f, textc_x(0, 320, 'further up to close'), 432, 'further up to close', DIM),
+              f'a card lifted 40 pixels: it follows the finger, smaller ({w} x {h} at ({x}, {y})) and darker (its title through a veil of 60/255), '
+              f'"further up to close" below it')
+    f = need('all-lift140')
+    if f:
+        x, y, w, h, sc = card_box(8, 8 * SW_SP, 140)
+        check(f.at(x - 2, y + h // 2) == ACC and f.at(x + w + 1, y + h // 2) == ACC and text_at(f, textc_x(0, 320, 'let go to close'), 432, 'let go to close', ACC)
+              and title(f, 'Open apps'),
+              f'lifted 140 pixels (past 80): smaller still ({w} x {h}), a red frame, "let go to close" in red; the status bar over it')
+    f = need('all-closed')
+    if f:
+        check(card_title(f, 7, 7 * SW_SP, 'System') and f.at(300, 68) == BG and f.at(10, 68) == CARD and preview_ink(f, 7, 7 * SW_SP) > 40,
+              'let go: the card flew off and is closed; the row moved over: System in the middle, nothing on its right')
+    f = need('all-short')
+    if f:
+        check(text_at(f, textc_x(0, 320, 'further up to close'), 432, 'further up to close', DIM), 'System lifted 30 pixels: short of closing')
+    f = need('all-sprung')
+    if f:
+        check(card_title(f, 7, 7 * SW_SP, 'System') and text_at(f, 64, 26, 'tap to switch, flick up to close', DIM) and f.at(160, 434) == BG,
+              'let go short of 80 pixels: the card sprang back to its place, nothing closed')
+    f = need('all-none')
+    if f:
+        check(text_at(f, textc_x(0, 320, 'No open apps'), 224, 'No open apps', DIM), 'the eight others flicked up one after another: no open apps')
+    f = need('all-notes')
+    if f:
+        texts = [read_cells(f, 62, 32 + i * 62 + 12, 40, SURF) for i in range(6)]
+        check('Terminal 2 closed' in texts and 'Terminal closed' in texts and 'Terminal 2: hamsh ended, status 137' in texts,
+              f'notifications: each terminal closed by its name, its shell\'s end too: {texts[:4]}')
+    f = need('all-cap')
+    if f:
+        texts = [read_cells(f, 62, 32 + i * 62 + 12, 40, SURF) for i in range(6)]
+        check(texts[:4] == ['3 terminals are open: close one first', 'Terminal 3: hamsh started', 'Terminal 2: hamsh started', 'Terminal: hamsh started'],
+              f'three terminals, and a fourth refused in words: {texts[:4]}')
+
     f = need('zone-home')
     if f:
         clock = read_cells(f, 6, 4, 7, BAR)
@@ -792,6 +865,17 @@ def main(fdir, font, shell):
     step('osk-down', 'osk-up', 'the key lifted (the key, the balloon gone) and its character echoed', 8000)
     step('osk-preshift', 'osk-shift', 'shift tapped (the letter labels change, the keys do not)', 24000)
     step('step-a', 'step-b', 'one scroll step of the switcher (the card band, 320 x 389)', 320 * 400)
+    step('lift-a', 'lift-b', 'one step of a card lifted by the finger (the card\'s band)', 320 * 440)
+    step('close-a', 'close-b', 'a card let go past the threshold: it flies off (2 frames), the row closes up (2 frames), at rest', 320 * 440)
+    k = next((i for i, l in enumerate(sl) if l.strip() == 'after-terms'), None)
+    procs = []
+    if k is not None:
+        for l in sl[k + 1:]:
+            if l.startswith('mark-'):
+                break
+            if re.match(r'^\s*\d+\s+\d+\s+\w+\s+\d+\s+proc\s.*\bhamsh$', l):
+                procs.append(l.split()[0])
+    check(k is not None and len(procs) == 1, f'flick killed with three terminals open: their shells ended with it, the console\'s alone is left (hamsh pids {procs})')
     print(f'{checks - fails} of {checks} checks passed')
     return fails
 

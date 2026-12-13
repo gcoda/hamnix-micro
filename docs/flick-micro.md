@@ -24,7 +24,7 @@ The panel is used in **portrait**, 320 x 480. An edge swipe starts within
 
 | Gesture | Where | Does | Key (CardKB Fn + digit = F1..F4) |
 |--|--|--|--|
-| tap | home | open the app (or bring it to the front if it runs) | arrows move the selection, Enter opens |
+| tap | home | open the app (or bring it to the front if it runs); the Terminal's tile starts **another terminal** while fewer than three are open ("Terminal 2", "Terminal 3", each its own hamsh: section 5; David, 2026-12-12); an open one is reached through the open apps | arrows move the selection, Enter opens |
 | swipe right, from the left edge | home or an app | **notifications** slide in from the left | F2 |
 | swipe left, from the right edge | home or an app | **open apps** slide in from the right | F3 |
 | swipe down, from the top edge | an app | **close** the app (its process ends) | F4 |
@@ -34,7 +34,7 @@ The panel is used in **portrait**, 320 x 480. An edge swipe starts within
 | swipe right, from the left edge, far (160 px or more: half the screen) | open apps | **home**, the grid of apps, wherever the open apps were entered from (David, 2026-12-11); a shorter one (60 to 159 px) is the opposite swipe above: back to the app it came from. The pill turns blue at 60 px and green at 160 px | F1 |
 | drag sideways | open apps | scroll the row of cards; on lifting they come to rest with the nearest in the middle | left, right |
 | tap a card | open apps | switch to that app (its ✕: close it) | Enter |
-| flick a card up | open apps | close that app | Del |
+| drag a card up | open apps | the card follows the finger, smaller and darker the further it goes; past 80 px its frame turns red and "let go to close" shows below it. Let go there: it flies off the top (two frames), the app closes and the cards beside it move into the gap (two frames); let go short of 80 px: it springs back (David, 2026-12-12: "there should be some amount of animation so you can tell that it's going to be closed"). Its ✕ and Del close it with the same flight | Del |
 | tap a notification | notifications | dismiss it; "Clear all" dismisses all | Del, Enter |
 | tap the keyboard key in the status bar | the terminal | show or hide the on-screen keyboard (section 6) | (typing on the CardKB hides it) |
 | (none) | anywhere | F10 gives the screen back to the console and ends flick | F10 |
@@ -106,6 +106,21 @@ Larger text (the clock, the calculator's display, titles) keeps a whole
 scale; icons use their 16-pixel versions. The previews are live (the clock ticks in its card). Coming from
 an app, its window's four corners close in on the middle card in three
 steps (only the corners are sent).
+
+`/dev/draw` takes a list of at most **256 ops** (and 8 KB); a longer one is
+refused whole and the screen stays as it was. Until 2026-12-12 that is what
+the open apps did with every app open (David on the board: "it never loaded
+properly"; eight previews, drawn furthest first, are far more than 256 ops,
+and the entry animation's last step stayed on the screen). Now a card's
+title and preview are drawn only where the card is **seen**: the screen,
+less what its neighbours nearer the middle cover (a neighbour beside the
+middle card shows a strip 32 pixels wide; the cards beyond are wholly
+behind it and are left out), and the scene builder (`lib/flick/sb.ad`)
+leaves out an op of a preview that falls wholly outside the clip. The
+scene builder counts ops as well as bytes, so a list it writes is always
+one `/dev/draw` takes; when the open apps still do not fit, flick builds
+the list again with a preview in the middle card only, and then with none
+(the app's icon in its place), rather than lose the middle card's.
 
 ## 3. Frame buffer or bands
 
@@ -197,6 +212,23 @@ itself, in rows of 52 characters, and repaints all its rows in place
 again on a new row for every key). The second shell costs its data and stack only: programs run in
 place from flash on the Teensy (the serial shell's block is 160 KB at the
 prompt, `tests/imxrt/t41mem.sh`).
+
+**Several terminals** (David, 2026-12-12): the Terminal's tile starts a new
+one each time, up to three, each with its own hamsh, grid, card and title
+("Terminal", "Terminal 2", "Terminal 3": the number stays while it is open;
+a closed one's number is taken again by the next). A fourth is refused with
+the notification "3 terminals are open: close one first". A program sent to
+the terminal (Files, `plumb -p run`) goes to the one in front, or starts
+one. The cap is the kernel heap: each terminal costs about 15 KB of it (its
+shell's 6 KB kernel stack, the pipes, the process), and on the Teensy that
+heap is what is left of DTCM, 95 KB free on the board with one terminal.
+In the kit emulator's session three terminals leave 55 KB free (its rule
+is 40 KB at the fullest point); four would leave 40. Each shell's own 192
+KB block goes to the on-chip program memory and, when that is full, to the
+PSRAM. Each terminal keeps one descriptor of flick's sixteen (its output's
+pipe); its keys' pipe is opened for each write, through an `/fd` name of
+its own (`/fd/10 - 2s` and `/fd/11 - 2s`; a descriptor opened through an
+`/fd` name goes through the name, so two terminals cannot share one).
 
 ## 6. The on-screen keyboard
 
@@ -684,14 +716,21 @@ What a step sends to the panel (`/dev/draw/ctl`'s pixel counter; SPI time at
 | open apps: one scroll step (only the band of the cards, rows 44..432) | 122,880 | 131 ms |
 | open apps: the entry animation, one step of the four corners (a separate run) | about 13,600 | 15 ms |
 | an app to open apps: the animation and the switcher | about 163,000 | 174 ms |
+| open apps: one step of a card dragged up (the card's band: its old and new place) | 99,176 | 106 ms |
+| open apps: a card let go past 80 px: two frames of flight, two of the row closing up, at rest (7 commits with the bar's clock) | 442,505 | 472 ms |
 
 So the shell is idle-cheap and every gesture's feedback is a few
 milliseconds; switching screens costs most of a full frame, about 0.13 s at
 the panel's rated clock. Scrolling the switcher runs at about 7 steps a
 second at 15 MHz (15 at 30 MHz): each step redraws the whole card band,
 because every card moves (the band is 384 rows since the cards have the
-shape of an app's screen, 2026-12-11; it was 268 rows, 98 ms). Scrolling the terminal is the case hardware
-scrolling would fix (section 3).
+shape of an app's screen, 2026-12-11; it was 268 rows, 98 ms). A card
+dragged up costs about the same per step, its band (about 9 steps a second
+at 15 MHz: the card follows the finger in visible steps); letting it go is
+five frames, about half a second: two frames of flight show which way the
+card went and two of the row show where the gap closed; each frame more
+would add about 0.1 s to every close (not yet seen on the board).
+Scrolling the terminal is the case hardware scrolling would fix (section 3).
 
 ## 8a. The screen's power
 

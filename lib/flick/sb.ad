@@ -8,14 +8,17 @@
 # Shared by user/progs/flick.ad and its apps (lib/flick/*.ad).
 
 SB_CAP: uint32 = 8000               # /dev/draw takes 8192
+SB_OPS: uint32 = 256                # ... and 256 ops (DRAW_OPS): a longer list is refused whole
 sb_buf: Array[8000, uint8]
 sb_n: uint32 = 0
+sb_ops: uint32 = 0                  # ops in the list
 sb_full: uint32 = 0                 # an op did not fit (it was left out)
 sb_mark: uint32 = 0                 # where the op being written began
 
 
 def sb_reset():
     sb_n = 0
+    sb_ops = 0
     sb_full = 0
     sb_sc = 0
     sb_cx0 = -32768
@@ -123,13 +126,27 @@ def _begin(name: Ptr[uint8]):
     sb_s(name)
 
 
-# The op ends here; one that did not fit whole is taken back.
+# The op ends here; one that did not fit whole, or one op too many, is
+# taken back (the list stays one /dev/draw takes: until 2026-12-12 a list of
+# more than 256 ops was refused whole, and the screen stayed as it was: the
+# open apps with all eight apps open never appeared).
 def _end():
-    if sb_n + 1 >= SB_CAP:
+    if sb_n + 1 >= SB_CAP or sb_ops >= SB_OPS:
         sb_n = sb_mark
         sb_full = 1
         return
     sb_c(10)
+    sb_ops = sb_ops + 1
+
+
+# Under a transform: the box (screen pixels, transformed) is wholly outside
+# the clip rectangle, so the op would draw nothing and is left out (a card's
+# preview is clipped to the part of it that is seen: every op it saves is
+# one more the list has room for).
+def _out(x: int32, y: int32, w: int32, h: int32) -> uint32:
+    if sb_sc == 0:
+        return 0
+    return cast[uint32](x >= sb_cx1 or y >= sb_cy1 or x + w <= sb_cx0 or y + h <= sb_cy0)
 
 
 def _sp(v: int32):
@@ -147,6 +164,8 @@ def op_filla(x: int32, y: int32, w: int32, h: int32, rgb: uint32, a: uint32):
         h = _L(h)
         x = _X(x)
         y = _Y(y)
+        if _out(x, y, w, h) != 0:
+            return
     _begin("fill")
     _sp(x)
     _sp(y)
@@ -168,6 +187,8 @@ def op_rfilla(x: int32, y: int32, w: int32, h: int32, r: int32, rgb: uint32, a: 
         r = _L(r)
         x = _X(x)
         y = _Y(y)
+        if _out(x, y, w, h) != 0:
+            return
     _begin("rfill")
     _sp(x)
     _sp(y)
@@ -186,6 +207,8 @@ def op_stroke(x: int32, y: int32, w: int32, h: int32, t: int32, rgb: uint32):
         t = _L(t)
         x = _X(x)
         y = _Y(y)
+        if _out(x, y, w, h) != 0:
+            return
     _begin("stroke")
     _sp(x)
     _sp(y)
@@ -204,6 +227,16 @@ def op_line(x1: int32, y1: int32, x2: int32, y2: int32, t: int32, rgb: uint32):
         y1 = _Y(y1)
         x2 = _X(x2)
         y2 = _Y(y2)
+        lx: int32 = x1
+        if x2 < lx:
+            lx = x2
+        ly: int32 = y1
+        if y2 < ly:
+            ly = y2
+        lw: int32 = x1 + x2 - 2 * lx
+        lh: int32 = y1 + y2 - 2 * ly
+        if _out(lx - t, ly - t, lw + 2 * t + 1, lh + 2 * t + 1) != 0:
+            return
     _begin("line")
     _sp(x1)
     _sp(y1)
@@ -324,6 +357,8 @@ def op_big(x: int32, y: int32, sc: int32, s: Ptr[uint8], rgb: uint32):
             op_fill_scaled_text(x, y, cast[int32](n) * 6 * sc * sb_sc / 1024, 13 * sc * sb_sc / 1024, rgb)
             return
         sc = k
+        if _out(x, y, cast[int32](n) * 6 * k, 13 * k) != 0:
+            return
     _begin("big")
     _sp(x)
     _sp(y)
@@ -396,6 +431,8 @@ def op_icon(x: int32, y: int32, name: Ptr[uint8], rgb: uint32):
                 n = n - 2
             x = x + (size * sb_sc / 1024 - 16) / 2
             y = y + (size * sb_sc / 1024 - 16) / 2
+        if _out(x, y, 32, 32) != 0:
+            return
     _begin("icon")
     _sp(x)
     _sp(y)

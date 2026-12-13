@@ -45,12 +45,61 @@ TERM_ROWS: uint32 = 35
 TERM_CELLS: uint32 = 1855           # 53 x 35: the grid's room
 TM_DEF: uint32 = 7                  # attribute: fg 7, bg 0 (the window's)
 
+# Several terminals (2026-12-12, David: "you should be able to open up
+# multiples of the terminal"): TM_MAX of them, each its own hamsh, grid and
+# parser.  The code below works on the one in use (term_use): its grid
+# through tm_ch/tm_at/tm_par/tm_osc (pointers into its slot's part of the
+# arrays), its other state in the tm_ variables, which term_use keeps in
+# tm_sv while another terminal is in use.  The cap: each terminal takes
+# about 15 KB of the kernel's heap (its shell's kernel stack, two pipes),
+# which on the Teensy is what is left of DTCM (95 KB free on the board with
+# one terminal); three leave 55 KB of it in the kit emulator's session (at
+# least 40 is the rule there), four would leave 40.  Each shell's own 192
+# KB go to the on-chip program memory or, when that is full, the PSRAM.
+TM_MAX: uint32 = 3
+
+
+class TermSave:
+    rows: uint32
+    cells: uint32
+    x: uint32
+    y: uint32
+    attr: uint32
+    bold: uint32
+    inv: uint32
+    curs: uint32
+    sx: uint32
+    sy: uint32
+    state: uint32
+    np: uint32
+    priv: uint32
+    un: uint32
+    cp: uint32
+    on: uint32
+    dirty: uint32
+    used: uint32
+    pid: int32
+    kfd: int32
+    ofd: int32
+    bytes: uint64
+    status: int64
+
+
+tm_sv: Array[3, TermSave]
+tm_chs: Array[5565, uint8]          # TM_MAX x TERM_CELLS
+tm_ats: Array[5565, uint8]
+tm_pars: Array[24, uint32]          # TM_MAX x 8
+tm_oscs: Array[408, uint8]          # TM_MAX x TM_OSC
+tm_cur: uint32 = 0                  # the terminal in use
+tm_used: uint32 = 0                 # it has been started (term_start) and not closed (term_stop)
+tm_want: uint32 = 35                # the rows flick's window has now (term_rows)
+
 # The rows in use: 35, or 20 while flick's on-screen keyboard covers the
 # bottom of the window (term_rows).
 tm_rows: uint32 = 35
 tm_cells: uint32 = 1855
-tm_ch: Array[1855, uint8]
-tm_at: Array[1855, uint8]           # fg in bits 3:0, bg in bits 7:4
+tm_ch: Ptr[uint8]
+tm_at: Ptr[uint8]                   # fg in bits 3:0, bg in bits 7:4
 tm_x: uint32 = 0
 tm_y: uint32 = 0
 tm_attr: uint32 = 7
@@ -60,11 +109,11 @@ tm_curs: uint32 = 1                 # cursor shown
 tm_sx: uint32 = 0                   # saved cursor
 tm_sy: uint32 = 0
 tm_state: uint32 = 0                # 0 text, 1 after ESC, 2 in CSI, 3 ESC + one more byte
-tm_par: Array[8, uint32]
+tm_par: Ptr[uint32]
 tm_np: uint32 = 0
 tm_priv: uint32 = 0                 # CSI began with '?'
 tm_pid: int32 = -1
-tm_kfd: int32 = -1                  # keys: A's write end
+tm_kfd: int32 = -1                  # keys: the /fd name of A's write end (opened for each write)
 tm_ofd: int32 = -1                  # output: B's read end
 tm_dirty: uint32 = 0
 tm_bytes: uint64 = 0                # bytes read from the shell
@@ -92,6 +141,112 @@ def _pal():
     tm_pal[13] = 0xd8b4fe
     tm_pal[14] = 0x67e8f9
     tm_pal[15] = 0xffffff
+
+
+def _save(s: uint32):
+    v: Ptr[TermSave] = &tm_sv[s]
+    v[0].rows = tm_rows
+    v[0].cells = tm_cells
+    v[0].x = tm_x
+    v[0].y = tm_y
+    v[0].attr = tm_attr
+    v[0].bold = tm_bold
+    v[0].inv = tm_inv
+    v[0].curs = tm_curs
+    v[0].sx = tm_sx
+    v[0].sy = tm_sy
+    v[0].state = tm_state
+    v[0].np = tm_np
+    v[0].priv = tm_priv
+    v[0].un = tm_un
+    v[0].cp = tm_cp
+    v[0].on = tm_on
+    v[0].dirty = tm_dirty
+    v[0].used = tm_used
+    v[0].pid = tm_pid
+    v[0].kfd = tm_kfd
+    v[0].ofd = tm_ofd
+    v[0].bytes = tm_bytes
+    v[0].status = tm_status
+
+
+def _load(s: uint32):
+    v: Ptr[TermSave] = &tm_sv[s]
+    tm_cur = s
+    tm_ch = &tm_chs[s * TERM_CELLS]
+    tm_at = &tm_ats[s * TERM_CELLS]
+    tm_par = &tm_pars[s * 8]
+    tm_osc = &tm_oscs[s * TM_OSC]
+    tm_rows = v[0].rows
+    tm_cells = v[0].cells
+    tm_x = v[0].x
+    tm_y = v[0].y
+    tm_attr = v[0].attr
+    tm_bold = v[0].bold
+    tm_inv = v[0].inv
+    tm_curs = v[0].curs
+    tm_sx = v[0].sx
+    tm_sy = v[0].sy
+    tm_state = v[0].state
+    tm_np = v[0].np
+    tm_priv = v[0].priv
+    tm_un = v[0].un
+    tm_cp = v[0].cp
+    tm_on = v[0].on
+    tm_dirty = v[0].dirty
+    tm_used = v[0].used
+    tm_pid = v[0].pid
+    tm_kfd = v[0].kfd
+    tm_ofd = v[0].ofd
+    tm_bytes = v[0].bytes
+    tm_status = v[0].status
+    _rows(tm_want)                      # the keyboard came or went meanwhile
+
+
+# Before anything else: every terminal unused, the first in use.
+def term_init():
+    _pal()
+    s: uint32 = 0
+    while s < TM_MAX:
+        v: Ptr[TermSave] = &tm_sv[s]
+        v[0].rows = TERM_ROWS
+        v[0].cells = TERM_CELLS
+        v[0].attr = TM_DEF
+        v[0].curs = 1
+        v[0].used = 0
+        v[0].pid = -1
+        v[0].kfd = -1
+        v[0].ofd = -1
+        v[0].status = -1
+        s = s + 1
+    _load(0)
+    term_clear()
+
+
+# Terminal s (0 .. TM_MAX - 1) is the one the other functions work on.
+def term_use(s: uint32):
+    if s == tm_cur or s >= TM_MAX:
+        return
+    _save(tm_cur)
+    _load(s)
+
+
+# A terminal not started (or closed): its number, or -1 when all TM_MAX are.
+def term_free() -> int32:
+    _save(tm_cur)
+    s: uint32 = 0
+    while s < TM_MAX:
+        if tm_sv[s].used == 0 and tm_sv[s].pid <= 0:
+            return cast[int32](s)
+        s = s + 1
+    return -1
+
+
+# Whether terminal s has a shell running, without changing the one in use.
+def term_running_at(s: uint32) -> uint32:
+    if s == tm_cur:
+        return cast[uint32](tm_pid > 0)
+    return cast[uint32](tm_sv[s].pid > 0)
 
 
 def term_clear():
@@ -148,6 +303,12 @@ def _scroll():
 # cursor scroll up out of the grid as far as needed to keep the cursor's row
 # on it (no scrollback: they are gone).  More: blank rows below.
 def term_rows(n: uint32):
+    if n >= 1 and n <= TERM_ROWS:
+        tm_want = n
+    _rows(n)
+
+
+def _rows(n: uint32):
     if n < 1 or n > TERM_ROWS or n == tm_rows:
         return
     if n < tm_rows:
@@ -450,7 +611,7 @@ def term_feed(c: uint32):
 # flick's editor (tm_req holds the path, tm_req_new says it came); the rest
 # is read and dropped.
 TM_OSC: uint32 = 136
-tm_osc: Array[136, uint8]
+tm_osc: Ptr[uint8]
 tm_on: uint32 = 0
 tm_req: Array[128, uint8]
 tm_req_new: uint32 = 0
@@ -578,20 +739,51 @@ def _route(fdnum: int32, name: Ptr[uint8]):
         sys_close(fd)
 
 
+# The first of the two /fd names of terminal s.
+def _fdname(s: uint32) -> int32:
+    return 10 - 2 * cast[int32](s)
+
+
+def _fdpath(out: Ptr[uint8], n: int32):
+    out[0] = 47
+    out[1] = 102
+    out[2] = 100
+    out[3] = 47
+    out[4] = cast[uint8](48 + n / 10)
+    out[5] = cast[uint8](48 + n % 10)
+    out[6] = 0
+    if n < 10:
+        out[4] = cast[uint8](48 + n)
+        out[5] = 0
+
+
 # Start hamsh.  0, or -1.
 def term_start() -> int32:
-    _pal()
     term_clear()
     tm_status = -1
+    tm_used = 1
+    tm_bytes = 0
     a: int32 = sys_pipechan()
     b: int32 = sys_pipechan()
     if a < 0 or b < 0:
+        tm_used = 0
         return -1
-    sys_fdbind(0, 10, DEVFD_PIPE_W, a)
-    sys_fdbind(0, 11, DEVFD_PIPE_R, b)
-    tm_kfd = sys_open_mode("/fd/10", 1)
-    tm_ofd = sys_open(cast[Ptr[char]]("/fd/11"))
-    if tm_kfd < 0 or tm_ofd < 0:
+    # terminal s keeps its pipes' ends at /fd/(10 - 2s) and /fd/(11 - 2s):
+    # a descriptor opened through an /fd name goes through the name, so
+    # each terminal needs names of its own (with one pair the second
+    # terminal took the first one's pipes, and its shell ended)
+    kn: int32 = _fdname(tm_cur)
+    sys_fdbind(0, kn, DEVFD_PIPE_W, a)
+    sys_fdbind(0, kn + 1, DEVFD_PIPE_R, b)
+    fp: Array[8, uint8]
+    # the keys' end is opened for each write (the name holds the pipe end
+    # meanwhile): flick has 16 descriptors, ten of them taken for good
+    # (0..2, /dev/draw's three, the plumber's four), and each terminal
+    # keeps one, its output's
+    tm_kfd = kn
+    _fdpath(&fp[0], kn + 1)
+    tm_ofd = sys_open(cast[Ptr[char]](&fp[0]))
+    if tm_ofd < 0:
         term_stop()
         return -1
     tm_argv[0] = cast[uint64]("hamsh")
@@ -614,8 +806,12 @@ def term_start() -> int32:
         sys_fdbind(0, 0, DEVFD_PIPE_R, a)
         sys_fdbind(0, 1, DEVFD_PIPE_W, b)
         sys_fdbind(0, 2, DEVFD_PIPE_W, b)
-        sys_fdbind(0, 10, DEVFD_CONS, 0)
-        sys_fdbind(0, 11, DEVFD_CONS, 0)
+        # none of the terminals' pipe ends in the shell (they would keep
+        # another terminal's shell's input open)
+        fk: int32 = _fdname(TM_MAX - 1)
+        while fk <= 11:
+            sys_fdbind(0, fk, DEVFD_CONS, 0)
+            fk = fk + 1
         _route(0, "/fd/0")
         _route(1, "/fd/1")
         _route(2, "/fd/2")
@@ -672,22 +868,40 @@ def term_poll() -> uint32:
 
 
 def term_key(c: uint32):
-    if tm_kfd < 0:
-        return
     b: Array[1, uint8]
     b[0] = cast[uint8](c)
-    sys_write(tm_kfd, &b[0], 1)
+    _keys(&b[0], 1)
+
+
+# n bytes to the shell's input.
+def _keys(s: Ptr[uint8], n: uint32):
+    if tm_kfd < 0 or n == 0:
+        return
+    fp: Array[8, uint8]
+    _fdpath(&fp[0], tm_kfd)
+    fd: int32 = sys_open_mode(&fp[0], 1)
+    if fd < 0:
+        return
+    sys_write(fd, s, cast[uint64](n))
+    sys_close(fd)
 
 
 # Type the n bytes of s at the shell (a pasted text: newlines as Enter).
 def term_type(s: Ptr[uint8], n: uint32):
+    b: Array[64, uint8]
     i: uint32 = 0
+    k: uint32 = 0
     while i < n:
         c: uint32 = cast[uint32](s[i])
         if c == 10:
             c = 13
-        term_key(c)
+        b[k] = cast[uint8](c)
+        k = k + 1
+        if k == 64:
+            _keys(&b[0], k)
+            k = 0
         i = i + 1
+    _keys(&b[0], k)
 
 
 def term_running() -> uint32:
@@ -738,11 +952,10 @@ def term_stop():
         if fd >= 0:
             sys_write(fd, "kill", 4)
             sys_close(fd)
-    if tm_kfd >= 0:
-        sys_close(tm_kfd)
-        tm_kfd = -1
+    tm_kfd = -1
     if tm_ofd >= 0:
         sys_close(tm_ofd)
         tm_ofd = -1
-    sys_fdbind(0, 10, DEVFD_CONS, 0)
-    sys_fdbind(0, 11, DEVFD_CONS, 0)
+    sys_fdbind(0, _fdname(tm_cur), DEVFD_CONS, 0)
+    sys_fdbind(0, _fdname(tm_cur) + 1, DEVFD_CONS, 0)
+    tm_used = 0                         # (its pid stays until term_reap has it)

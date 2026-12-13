@@ -144,7 +144,8 @@ touch_ tap 54 276
 sh 'sleep 1'
 frame files-with-term
 touch_ swipe 160 476 160 200            # home
-touch_ tap 54 68                        # the terminal
+key f3                                  # the open apps: Files in the middle, the terminal (which ran free) on its right
+touch_ tap 305 240                      # its card: back to that terminal (the Terminal's tile would start another, 2026-12-12)
 olayer=0
 otype 'edit /sd/music/note.md'          # the editor from the terminal
 okey enter
@@ -175,14 +176,16 @@ frame editor-ask
 touch_ tap 160 177                      # Discard: closed
 frame editor-discarded
 sh 'cat /sd/music/note.md; echo; echo disc-end'
-touch_ tap 54 68                        # the terminal
+key f3                                  # the open apps: the terminal in the middle (the editor closed)
+touch_ tap 160 240                      # back to it
 olayer=0
 otype 'edit /sd/music/part1.raw'        # 43 KB: more than the editor holds
 okey enter
 sh 'sleep 2'
 frame editor-big
 touch_ swipe 160 2 160 200
-touch_ tap 54 68                        # the terminal
+key f3                                  # the terminal again, through the open apps
+touch_ tap 160 240
 fpress 160 150                          # a long press types the clipboard ("hello")
 sh 'sleep 1'
 frame terminal-paste

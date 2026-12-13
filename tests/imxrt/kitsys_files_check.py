@@ -266,8 +266,10 @@ def main(fdir, font, shell):
         return None
     kf, ke, kz = flick_kb('fx-ps'), flick_kb('ed-ps'), flick_kb('files-end')
     print(f'flick\'s block: {kf} KB with Files open, {ke} KB with the editor too, {kz} KB after (the clipboard kept)')
-    check(kf is not None and ke is not None and kz is not None and kf <= 48 and ke <= 64 and kz <= 48,
-          f'memory: flick\'s block (40 KB at home) grows for Files ({kf} KB) and the editor ({ke} KB), within its 64 KB, and shrinks when they close ({kz} KB, the clipboard kept)')
+    # (48 KB at home since 2026-12-12: the grids of the second and third
+    # terminal, lib/flick/term.ad; 40 before, within 64)
+    check(kf is not None and ke is not None and kz is not None and kf <= 56 and ke <= 72 and kz <= 56,
+          f'memory: flick\'s block (48 KB at home) grows for Files ({kf} KB) and the editor ({ke} KB), within its 72 KB, and shrinks when they close ({kz} KB, the clipboard kept)')
     m = re.search(r'files-end\s*\n(?:.*\n){0,40}?ProgArenaFailed:\s+(\d+)', txt)
     check(m is not None and m.group(1) == '0', 'memory: no program arena allocation failed')
 

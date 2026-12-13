@@ -33,7 +33,7 @@
 #                                  sleep timer's minute in ms, for tests)
 
 from lib.flick.sb import sb_reset, sb_buf, sb_n, sb_full, sb_xform, sb_sc, op_clip, op_fill, op_filla, op_rfill, op_rfilla, op_stroke, op_line, op_text, op_textn, op_textc, op_big, op_bigc, op_icon, put_u, put_s, put_hms, slen
-from lib.flick.term import term_rows, term_start, term_poll, term_key, term_draw, term_stop, term_reap, term_running, term_lastline, term_feeds, term_type, tm_ofd, tm_status, tm_dirty, tm_pid, tm_req, tm_req_new
+from lib.flick.term import term_rows, term_start, term_poll, term_key, term_draw, term_stop, term_reap, term_running, term_lastline, term_feeds, term_type, tm_ofd, tm_status, tm_dirty, tm_pid, tm_req, tm_req_new, term_init, term_use, term_free, term_running_at, TM_MAX
 from lib.flick.osk import osk_init, osk_reset, osk_hit, osk_press, osk_draw, osk_set_down, osk_down, KB_Y
 from lib.flick.music import mu_scan, mu_refresh, mu_draw, mu_tap, mu_key, mu_sub, mu_stop, mu_toggle, mu_next, mu_active, mu_playing, mu_title, mu_note, mu_note_new, mu_yield, mu_open
 from lib.flick.books import bk_scan, bk_refresh, bk_draw, bk_tap, bk_key, bk_sub, bk_stop, bk_toggle, bk_skip, bk_active, bk_playing, bk_title, bk_chtitle, bk_note, bk_note_new, bk_yield, bk_minute
@@ -85,7 +85,7 @@ A_BOOKS: uint32 = 5
 A_FILES: uint32 = 6
 A_EDIT: uint32 = 7
 NAPPS: uint32 = 8
-MAX_RUN: uint32 = 8
+MAX_RUN: uint32 = 10                # the seven other apps and TM_MAX terminals
 
 ap_name: Array[8, Ptr[uint8]]
 ap_icon: Array[8, Ptr[uint8]]
@@ -94,8 +94,10 @@ ap_ink: Array[8, uint32]
 
 scr: uint32 = 0
 back: uint32 = 0                    # where an area returns to (home or the app)
-run_app: Array[8, uint32]           # open apps, the most recent first
+run_app: Array[10, uint32]          # open apps, the most recent first
+run_tm: Array[10, uint32]           # a terminal's own number (lib/flick/term.ad: term_use)
 run_n: uint32 = 0
+nm_buf: Array[16, uint8]            # run_name's
 sel: int32 = 0                      # keyboard selection on home and in the areas
 kbd: uint32 = 0                     # the keyboard was used last (the selection shows)
 
@@ -114,6 +116,18 @@ SW_HINT: int32 = 26                 # the hint's line, above the cards
 sw_pos: int32 = 0
 sw_pos0: int32 = 0                  # sw_pos when the finger went down
 sw_drag: uint32 = 0                 # the finger is scrolling the cards
+sw_lite: uint32 = 0                 # 1: a preview in the middle card only, 2: none (render)
+# Flick a card up to close it (2026-12-12, David: "there should be some
+# amount of animation so you can tell that it's going to be closed"): the
+# card follows the finger up, smaller and darker the further it goes;
+# lifted SW_CLOSE pixels or more above where it went down it flies off the
+# top and the cards beside it close the gap, lifted short of that it springs
+# back (sw_close, sw_spring).
+SW_CLOSE: int32 = 80
+sw_lift: int32 = -1                 # the card the finger is lifting, -1 none
+sw_dy: int32 = 0                    # how far up it is (<= 0)
+sw_slide_i: int32 = -1              # cards from this one on are sw_slide pixels right (closing the gap)
+sw_slide: int32 = 0
 an_on: uint32 = 0                   # the entry animation's outline, while it runs
 an_x: int32 = 0
 an_y: int32 = 0
@@ -273,10 +287,70 @@ def run_find(a: uint32) -> int32:
 
 def run_front(i: uint32):
     a: uint32 = run_app[i]
+    t: uint32 = run_tm[i]
     while i > 0:
         run_app[i] = run_app[i - 1]
+        run_tm[i] = run_tm[i - 1]
         i = i - 1
     run_app[0] = a
+    run_tm[0] = t
+
+
+# The name of open app i: its app's, a terminal's with its number after the
+# first ("Terminal", "Terminal 2", ...: the number stays while it is open).
+def run_name(i: uint32) -> Ptr[uint8]:
+    if run_app[i] != A_TERM:
+        return ap_name[run_app[i]]
+    return term_name(run_tm[i])
+
+
+def term_name(t: uint32) -> Ptr[uint8]:
+    if t == 0:
+        return ap_name[A_TERM]
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(&nm_buf[0], &o[0], "Terminal ")
+    put_u(&nm_buf[0], &o[0], cast[uint64](t + 1), 1)
+    return &nm_buf[0]
+
+
+# Open app i's terminal is the one lib/flick/term.ad works on.
+def run_term(i: uint32):
+    if i < run_n and run_app[i] == A_TERM:
+        term_use(run_tm[i])
+
+
+# One more open app, in front (its terminal number t).
+def run_add(a: uint32, t: uint32):
+    k: uint32 = run_n
+    while k > 0:
+        run_app[k] = run_app[k - 1]
+        run_tm[k] = run_tm[k - 1]
+        k = k - 1
+    run_app[0] = a
+    run_tm[0] = t
+    run_n = run_n + 1
+
+
+# The Terminal's tile: a new terminal, each its own hamsh, while fewer than
+# TM_MAX are open (the open ones are in the open apps; a program sent to
+# the terminal, plumb or Files, goes to the one in front: open_app).
+def new_term():
+    if run_n >= MAX_RUN:
+        notify("All apps are open: close one first")
+        return
+    t: int32 = term_free()
+    if t < 0:
+        notify("3 terminals are open: close one first")
+        return
+    term_use(cast[uint32](t))
+    if term_start() != 0:
+        notify("Terminal: hamsh could not be started")
+        return
+    run_add(A_TERM, cast[uint32](t))
+    notify2(run_name(0), ": hamsh started")
+    scr = SCR_APP
+    dirty = 1
 
 
 def open_app(a: uint32):
@@ -288,10 +362,8 @@ def open_app(a: uint32):
             notify("All apps are open: close one first")
             return
         if a == A_TERM:
-            if term_start() != 0:
-                notify("Terminal: hamsh could not be started")
-                return
-            notify("Terminal: hamsh started")
+            new_term()
+            return
         elif a == A_SYS:
             sys_refresh()
         elif a == A_CLOCK:
@@ -312,12 +384,7 @@ def open_app(a: uint32):
             if ed_on == 0 and ed_new() != 0:
                 notify("Editor: no memory for the text")
                 return
-        k: uint32 = run_n
-        while k > 0:
-            run_app[k] = run_app[k - 1]
-            k = k - 1
-        run_app[0] = a
-        run_n = run_n + 1
+        run_add(a, 0)
     scr = SCR_APP
     dirty = 1
 
@@ -327,9 +394,10 @@ def close_run(i: uint32):
         return
     a: uint32 = run_app[i]
     if a == A_TERM:
+        run_term(i)
         term_stop()
         osk_reset()                     # shift, ctrl and the layer start afresh
-        notify("Terminal closed")
+        notify2(run_name(i), " closed")
     if a == A_MUSIC:
         if mu_active() != 0:
             notify("Music stopped")
@@ -344,6 +412,7 @@ def close_run(i: uint32):
         ed_close()
     while i + 1 < run_n:
         run_app[i] = run_app[i + 1]
+        run_tm[i] = run_tm[i + 1]
         i = i + 1
     run_n = run_n - 1
     if sw_pos > cast[int32](run_n - 1) * SW_SP and run_n > 0:
@@ -360,6 +429,8 @@ def go(s: uint32):
         back = scr
     if s == SCR_NOTIF:
         note_unread = 0
+    sw_lift = -1
+    sw_dy = 0
     if s == SCR_APPS and scr != SCR_APPS:
         sw_pos = 0
         if scr == SCR_APP:
@@ -446,7 +517,7 @@ def draw_bar():
     elif scr == SCR_APPS:
         t = "Open apps"
     elif scr == SCR_APP:
-        t = ap_name[run_app[0]]
+        t = run_name(0)
     op_textc(0, W, 4, t, C_TXT)
     n: int32 = cast[int32](slen(&st_mem[0]))
     op_text(W - 26 - n * 6, 4, &st_mem[0], C_DIM)
@@ -631,24 +702,42 @@ def card_h(w: int32, sc: int32) -> int32:
 
 # Card i of the switcher: its box and its scale (of 1024): the further from
 # the middle, the smaller (1 - 0.1 x distance, at least 0.75).
+# The card being lifted is smaller, down to 0.6 at 300 pixels up, and
+# moved up with the finger.
 def card_box(i: uint32, bx: Ptr[int32]):
-    d: int32 = cast[int32](i) * SW_SP - sw_pos
+    d: int32 = card_d(i)
     ad: int32 = d
     if ad < 0:
         ad = 0 - ad
     sc: int32 = 1024 - ad * 1024 / SW_SP / 10
     if sc < 768:
         sc = 768
+    up: int32 = 0
+    if cast[int32](i) == sw_lift:
+        up = 0 - sw_dy
+        k: int32 = up
+        if k > 300:
+            k = 300
+        sc = sc * (1024 - k * 410 / 300) / 1024
     w: int32 = SW_W * sc / 1024
     h: int32 = card_h(w, sc)
     bx[0] = W / 2 + d - w / 2
-    bx[1] = SW_CY - h / 2
+    bx[1] = SW_CY - h / 2 - up
     bx[2] = w
     bx[3] = h
     bx[4] = sc
 
 
-# The cards in drawing order, the furthest from the middle first.
+# Card i's distance from the middle of the row (negative: left of it).
+def card_d(i: uint32) -> int32:
+    d: int32 = cast[int32](i) * SW_SP - sw_pos
+    if sw_slide_i >= 0 and cast[int32](i) >= sw_slide_i:
+        d = d + sw_slide
+    return d
+
+
+# The cards in drawing order, the furthest from the middle first (of two
+# as far, the one on the right last: it is on top).
 def card_order(out: Ptr[uint32]) -> uint32:
     n: uint32 = 0
     while n < run_n:
@@ -663,11 +752,19 @@ def card_order(out: Ptr[uint32]) -> uint32:
             out[j - 1] = t
             j = j - 1
         i = i + 1
+    if sw_lift >= 0 and cast[uint32](sw_lift) < n:
+        # the card being lifted: over all the others
+        k: uint32 = 0
+        while k + 1 < n:
+            if out[k] == cast[uint32](sw_lift):
+                out[k] = out[k + 1]
+                out[k + 1] = cast[uint32](sw_lift)
+            k = k + 1
     return n
 
 
 def card_dist(i: uint32) -> int32:
-    d: int32 = cast[int32](i) * SW_SP - sw_pos
+    d: int32 = card_d(i)
     if d < 0:
         return 0 - d
     return d
@@ -700,7 +797,37 @@ def app_draw(a: uint32, x0: int32, y0: int32, focus: uint32):
         calc_draw(x0, y0)
 
 
+# The part of card i that is seen, x from v[0] to v[1]: the screen, less
+# what its neighbours cover where they are on top (nearer the middle; card_
+# order).  A neighbour on top is larger and as tall or taller: it covers the
+# card's whole height where it is.  v[1] <= v[0]: nothing of it is seen.
+def card_seen(i: uint32, v: Ptr[int32]):
+    bx: Array[5, int32]
+    card_box(i, &bx[0])
+    v[0] = bx[0]
+    v[1] = bx[0] + bx[2]
+    if v[0] < 0:
+        v[0] = 0
+    if v[1] > W:
+        v[1] = W
+    if cast[int32](i) == sw_lift:
+        return                          # on top of all
+    di: int32 = card_dist(i)
+    if i > 0 and card_dist(i - 1) < di and cast[int32](i) - 1 != sw_lift:
+        card_box(i - 1, &bx[0])
+        if bx[0] + bx[2] + 2 > v[0]:
+            v[0] = bx[0] + bx[2] + 2
+    if i + 1 < run_n and card_dist(i + 1) <= di and cast[int32](i) + 1 != sw_lift:
+        card_box(i + 1, &bx[0])
+        if bx[0] - 2 < v[1]:
+            v[1] = bx[0] - 2
+
+
 def draw_card(i: uint32):
+    v: Array[2, int32]
+    card_seen(i, &v[0])
+    if v[1] <= v[0]:
+        return                          # off the screen, or behind its neighbours
     bx: Array[5, int32]
     card_box(i, &bx[0])
     x: int32 = bx[0]
@@ -711,20 +838,48 @@ def draw_card(i: uint32):
     th: int32 = SW_TITLE * bx[4] / 1024
     op_rfill(x - 2, y - 2, w + 4, h + 4, 16, C_BG)      # a dark rim: the cards apart
     op_rfill(x, y, w, h, 14, 0x2a2a3c)
-    op_clip(x, y, w, th)
-    op_text(x + 10, y + (th - 13) / 2, ap_name[a], C_TXT)
+    # the title and the preview: only where the card is seen (a neighbour's
+    # strip beside the middle card is 32 pixels; what is behind the middle
+    # card would only fill the list, which holds 256 ops)
+    cx0: int32 = x
+    if v[0] > cx0:
+        cx0 = v[0]
+    cx1: int32 = x + w
+    if v[1] < cx1:
+        cx1 = v[1]
+    op_clip(cx0, y, cx1 - cx0, th)
+    op_text(x + 10, y + (th - 13) / 2, run_name(i), C_TXT)
     op_icon(x + w - 22, y + (th - 16) / 2, "x16", C_DIM)
     # the app's whole screen, scaled to the card's width (card_h)
     px: int32 = x + 4
     py: int32 = y + th
     pw: int32 = w - 8
     ph: int32 = h - th - 4
-    op_clip(px, py, pw, ph)
-    op_fill(px, py, pw, ph, C_BG)
-    sb_xform(px, py, pw * 1024 / W)
-    app_draw(a, 0, 0, 0)
-    sb_xform(0, 0, 0)
+    if px > cx0:
+        cx0 = px
+    if px + pw < cx1:
+        cx1 = px + pw
+    if cx1 > cx0:
+        op_clip(cx0, py, cx1 - cx0, ph)
+        op_fill(cx0, py, cx1 - cx0, ph, C_BG)
+        if sw_lite == 0 or (sw_lite == 1 and card_dist(i) * 2 <= SW_SP):
+            sb_xform(px, py, pw * 1024 / W)
+            run_term(i)
+            app_draw(a, 0, 0, 0)
+            sb_xform(0, 0, 0)
+        else:
+            # the list had no room for every preview: the app's icon
+            op_icon(px + pw / 2 - 16, py + ph / 2 - 16, ap_icon[a], C_DIM)
     op_clip(0, 0, W, H)
+    if cast[int32](i) == sw_lift and sw_dy < 0:
+        # lifted: darker the further up (half way to the threshold already
+        # plainly so), the frame red once lifting would close it
+        al: int32 = (0 - sw_dy) * 120 / SW_CLOSE
+        if al > 160:
+            al = 160
+        op_rfilla(x, y, w, h, 14, C_BG, cast[uint32](al))
+        if 0 - sw_dy >= SW_CLOSE:
+            op_stroke(x - 2, y - 2, w + 4, h + 4, 2, C_ACC)
     if kbd != 0 and cast[int32](i) * SW_SP == sw_pos:
         op_stroke(x - 2, y - 2, w + 4, h + 4, 2, C_PRI)
 
@@ -736,15 +891,24 @@ def draw_apps():
         op_textc(0, W, 242, "tap an app on the home screen", C_DIM)
         return
     op_textc(0, W, SW_HINT, "tap to switch, flick up to close", C_DIM)
-    order: Array[8, uint32]
+    order: Array[10, uint32]
     n: uint32 = card_order(&order[0])
     k: uint32 = 0
     while k < n:
         draw_card(order[k])
         k = k + 1
+    if sw_lift >= 0 and sw_dy < 0:
+        # a card going up passes under the status bar; below it, where the
+        # card was, what letting go will do
+        draw_bar()
+        if 0 - sw_dy >= SW_CLOSE:
+            op_textc(0, W, 432, "let go to close", C_ACC)
+        else:
+            op_textc(0, W, 432, "further up to close", C_DIM)
 
 
 def draw_app():
+    run_term(0)
     app_draw(run_app[0], 0, BAR_H, cast[uint32](g_down == 0 or g_edge == 0 or osk_down >= 0))
     if osk_shown() != 0:
         osk_draw()
@@ -862,7 +1026,25 @@ def status_refresh() -> uint32:
     return 0
 
 
+# The screen's list, built and committed.  /dev/draw takes at most 256 ops
+# and 8 KB (sb.ad leaves out what does not fit): when the open apps' cards
+# with every preview do not fit, the list is built again with a preview in
+# the middle card only, and then with none (the cards drawn last, the middle
+# one, would otherwise lose theirs).
 def render():
+    sw_lite = 0
+    build()
+    while sb_full != 0 and scr == SCR_APPS and run_n > 0 and sw_lite < 2:
+        sw_lite = sw_lite + 1
+        build()
+    sys_lseek(fd_scene, 0, 0)
+    sys_write(fd_scene, &sb_buf[0], cast[uint64](sb_n))
+    ctl("commit")
+    frames = frames + 1
+    dirty = 0
+
+
+def build():
     sb_reset()
     op_fill(0, 0, W, H, C_BG)
     draw_bar()
@@ -878,17 +1060,12 @@ def render():
     else:
         draw_app()
     draw_pill()
-    sys_lseek(fd_scene, 0, 0)
-    sys_write(fd_scene, &sb_buf[0], cast[uint64](sb_n))
-    ctl("commit")
-    frames = frames + 1
-    dirty = 0
 
 
 # ---- gestures -----------------------------------------------------------------
 # The card under (x, y), the one on top first; -1 for none.
 def card_at(x: int32, y: int32) -> int32:
-    order: Array[8, uint32]
+    order: Array[10, uint32]
     n: uint32 = card_order(&order[0])
     while n > 0:
         n = n - 1
@@ -921,6 +1098,62 @@ def snap():
     dirty = 1
 
 
+# Card j closes: it flies off the top from where it is (SW_FLY frames), then
+# the cards on its right move one place left into the gap (or, when it was
+# the last, the row moves right), SW_GAP frames.  A frame costs what the
+# panel takes for the pixels that change (docs/flick-micro.md, section 8).
+SW_FLY: int32 = 2
+SW_GAP: int32 = 2
+
+
+def sw_close(j: uint32):
+    if j >= run_n:
+        return
+    if scr == SCR_APPS:
+        sw_lift = cast[int32](j)
+        bx: Array[5, int32]
+        card_box(j, &bx[0])
+        dy0: int32 = sw_dy
+        top: int32 = dy0 - (bx[1] + bx[3]) - 4          # its bottom above the screen
+        k: int32 = 1
+        while k <= SW_FLY:
+            sw_dy = dy0 + (top - dy0) * k / (SW_FLY + 1)
+            render()
+            k = k + 1
+    sw_lift = -1
+    sw_dy = 0
+    p0: int32 = sw_pos
+    close_run(j)
+    if scr != SCR_APPS or run_n == 0:
+        snap()
+        return
+    p1: int32 = sw_pos
+    if j < run_n:
+        sw_slide_i = cast[int32](j)                     # the next one takes its place
+    k2: int32 = 0
+    while k2 < SW_GAP:
+        sw_slide = SW_SP * (SW_GAP - k2) / (SW_GAP + 1)
+        sw_pos = p0 + (p1 - p0) * (k2 + 1) / (SW_GAP + 1)
+        if sw_slide_i < 0:
+            sw_slide = 0
+        render()
+        k2 = k2 + 1
+    sw_slide_i = -1
+    sw_slide = 0
+    sw_pos = p1
+    snap()
+
+
+# A card lifted short of SW_CLOSE: back to its place, one frame half way.
+def sw_spring():
+    if sw_dy < -16:
+        sw_dy = sw_dy / 2
+        render()
+    sw_lift = -1
+    sw_dy = 0
+    dirty = 1
+
+
 def tap(x: int32, y: int32):
     if scr == SCR_HOME:
         i: uint32 = 0
@@ -929,7 +1162,10 @@ def tap(x: int32, y: int32):
             ty: Array[1, int32]
             tile_xy(i, &tx[0], &ty[0])
             if x >= tx[0] - 16 and x < tx[0] + 80 and y >= ty[0] - 4 and y < ty[0] + 92:
-                open_app(i)
+                if i == A_TERM:
+                    new_term()          # another terminal (open ones: the open apps)
+                else:
+                    open_app(i)
                 return
             i = i + 1
     elif scr == SCR_APPS:
@@ -939,7 +1175,7 @@ def tap(x: int32, y: int32):
             card_box(cast[uint32](j), &bx[0])
             if y < bx[1] + SW_TITLE * bx[4] / 1024 and x >= bx[0] + bx[2] - 34:
                 if may_close(cast[uint32](j)) != 0:
-                    close_run(cast[uint32](j))     # its x
+                    sw_close(cast[uint32](j))      # its x
             else:
                 run_front(cast[uint32](j))
                 scr = SCR_APP
@@ -1078,6 +1314,18 @@ def touch(x: int32, y: int32, b: uint32):
             mx = 0 - mx
         if my < 0:
             my = 0 - my
+        if sw_lift >= 0 or (sw_drag == 0 and my > TAP and my > mx and y < g_y0):
+            # a card lifted: it follows the finger up (not below where it was)
+            if sw_lift < 0:
+                sw_lift = card_at(g_x0, g_y0)
+            if sw_lift >= 0:
+                ndy: int32 = y - g_y0
+                if ndy > 0:
+                    ndy = 0
+                if ndy != sw_dy:
+                    sw_dy = ndy
+                    dirty = 1
+            return
         if sw_drag != 0 or (mx > TAP and mx > my):
             sw_drag = 1
             np: int32 = sw_pos0 - (x - g_x0)
@@ -1120,6 +1368,18 @@ def touch(x: int32, y: int32, b: uint32):
         sw_drag = 0
         snap()
         return
+    if sw_lift >= 0:
+        g_down = 0
+        g_edge = 0
+        j0: uint32 = cast[uint32](sw_lift)
+        sw_dy = y - g_y0
+        if sw_dy > 0:
+            sw_dy = 0
+        if 0 - sw_dy >= SW_CLOSE and may_close(j0) != 0:
+            sw_close(j0)
+        else:
+            sw_spring()
+        return
     g_down = 0
     dx: int32 = x - g_x0
     dy: int32 = y - g_y0
@@ -1148,14 +1408,13 @@ def touch(x: int32, y: int32, b: uint32):
     if adx < TAP and ady < TAP:
         tap(g_x0, g_y0)
         return
-    if scr == SCR_APPS and 0 - dy >= SWIPE and ady > adx:
-        # a card flicked up: closed
+    if scr == SCR_APPS and 0 - dy >= SW_CLOSE and ady > adx:
+        # a card flicked up with no move seen on the way: closed
         j: int32 = card_at(g_x0, g_y0)
         if j >= 0:
             if may_close(cast[uint32](j)) == 0:
                 return
-            close_run(cast[uint32](j))
-            snap()
+            sw_close(cast[uint32](j))
         return
     if osk_shown() != 0 and g_y0 >= KB_Y and dy >= SWIPE and ady > adx:
         osk_set(0)                      # the keyboard swiped down: hidden
@@ -1180,6 +1439,7 @@ def nsel() -> int32:
 def term_or_calc_key(c: uint32):
     a: uint32 = run_app[0]
     if a == A_TERM:
+        run_term(0)
         term_key(c)
     elif a == A_CALC:
         if calc_key(c) != 0:
@@ -1255,7 +1515,10 @@ def key(c: uint32, seq: Ptr[uint8], n: uint32):
         dirty = 1
     elif c == 13 or c == 10:
         if scr == SCR_HOME and sel < m:
-            open_app(cast[uint32](sel))
+            if cast[uint32](sel) == A_TERM:
+                new_term()
+            else:
+                open_app(cast[uint32](sel))
         elif scr == SCR_APPS and sel < m:
             run_front(cast[uint32](sel))
             scr = SCR_APP
@@ -1269,7 +1532,8 @@ def key(c: uint32, seq: Ptr[uint8], n: uint32):
             dirty = 1
     elif c == 8 or c == 127:
         if scr == SCR_APPS and sel < m:
-            close_run(cast[uint32](sel))
+            if may_close(cast[uint32](sel)) != 0:
+                sw_close(cast[uint32](sel))
             sel = sw_pos / SW_SP
         elif scr == SCR_NOTIF and sel < m - 1:
             note_del(cast[uint32](sel))
@@ -1370,6 +1634,7 @@ def app_tick() -> uint32:
         dy: int32 = g_y - g_y0
         if dx <= TAP and dx >= 0 - TAP and dy <= TAP and dy >= 0 - TAP and now_ms() - g_t0 >= 500 and (osk_shown() == 0 or g_y0 < KB_Y):
             g_lp = 1
+            run_term(0)
             term_type(clip_text(), clip_n)
             r = 1
     app_after()
@@ -1420,6 +1685,7 @@ def plumb_poll():
                 # a program: typed at the terminal's shell (started if need be)
                 open_app(A_TERM)
                 if run_find(A_TERM) == 0:
+                    run_term(0)
                     term_type(&pl_msg[0], slen(&pl_msg[0]))
                     term_key(13)
             else:
@@ -1444,6 +1710,7 @@ def app_after():
             # a program: typed at the terminal's shell (started if need be)
             open_app(A_TERM)
             if run_find(A_TERM) == 0:
+                run_term(0)
                 term_type(&fx_target[0], slen(&fx_target[0]))
                 term_key(13)
     if ed_want_close != 0:
@@ -1577,6 +1844,52 @@ def set_timeout(ms: uint32):
     ctl(&line[0])
 
 
+def terms_running() -> uint32:
+    t: uint32 = 0
+    while t < TM_MAX:
+        if term_running_at(t) != 0:
+            return 1
+        t = t + 1
+    return 0
+
+
+# The open app whose terminal is number t, or -1 (closed: still to be reaped).
+def run_of_term(t: uint32) -> int32:
+    i: uint32 = 0
+    while i < run_n:
+        if run_app[i] == A_TERM and run_tm[i] == t:
+            return cast[int32](i)
+        i = i + 1
+    return -1
+
+
+# Every terminal's shell: what it wrote, `edit FILE` typed in it, its end.
+def terms_poll():
+    t: uint32 = 0
+    while t < TM_MAX:
+        if term_running_at(t) != 0:
+            term_use(t)
+            r: int32 = run_of_term(t)
+            if term_poll() != 0:
+                if r == 0 and scr == SCR_APP:
+                    dirty = 1
+                elif scr == SCR_APPS:
+                    dirty = 1
+            if tm_req_new != 0:
+                tm_req_new = 0          # `edit FILE` in the terminal (/bin/edit)
+                open_editor(&tm_req[0])
+            if tm_ofd < 0 and term_reap() != 0:
+                o: Array[1, uint32]
+                o[0] = 0
+                put_s(&line[0], &o[0], term_name(t))
+                put_s(&line[0], &o[0], ": hamsh ended, status ")
+                put_u(&line[0], &o[0], cast[uint64](tm_status), 1)
+                notify(&line[0])
+                if scr == SCR_APP and r == 0:
+                    dirty = 1
+        t = t + 1
+
+
 def arg_secs(a: Ptr[uint8]) -> uint64:
     v: uint64 = 0
     i: uint32 = 0
@@ -1606,6 +1919,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         wr(2, "usage: flick [-d DIM_SECONDS] [-o OFF_SECONDS] [-m MINUTE_MS]\n")
         return 2
     apps_init()
+    term_init()
     md_yield_music = mu_yield
     md_yield_books = bk_yield
     md_hooks = 1
@@ -1632,7 +1946,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             set_timeout(40)
         elif app_busy() != 0:
             set_timeout(30)
-        elif term_running() != 0:
+        elif terms_running() != 0:
             set_timeout(30)
         else:
             set_timeout(250)
@@ -1645,23 +1959,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         if app_tick() != 0:
             dirty = 1
         screen_idle()
-        if term_running() != 0:
-            if term_poll() != 0:
-                if run_find(A_TERM) == 0 and scr == SCR_APP:
-                    dirty = 1
-                elif scr == SCR_APPS:
-                    dirty = 1
-            if tm_req_new != 0:
-                tm_req_new = 0          # `edit FILE` in the terminal (/bin/edit)
-                open_editor(&tm_req[0])
-            if tm_ofd < 0 and term_reap() != 0:
-                o: Array[1, uint32]
-                o[0] = 0
-                put_s(&line[0], &o[0], "Terminal: hamsh ended, status ")
-                put_u(&line[0], &o[0], cast[uint64](tm_status), 1)
-                notify(&line[0])
-                if scr == SCR_APP and run_find(A_TERM) == 0:
-                    dirty = 1
+        terms_poll()
         plumb_poll()
         s: uint64 = uptime_s()
         if s != md_sec:
@@ -1713,8 +2011,12 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 dirty = 1
         if dirty != 0 and sc != SC_OFF:
             render()
-    if run_find(A_TERM) >= 0:
-        term_stop()
+    ts: uint32 = 0
+    while ts < TM_MAX:
+        if term_running_at(ts) != 0:
+            term_use(ts)
+            term_stop()
+        ts = ts + 1
     bk_stop()                           # the book's place saved, no play left behind
     mu_stop()
     screen(SC_ON)

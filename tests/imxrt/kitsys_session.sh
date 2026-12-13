@@ -466,6 +466,72 @@ sh 'sleep 1'
 key enter
 sh 'echo pw-end; cat /dev/draw/ctl'
 
+# ---- every app open, and two terminals: the open apps (David on the board,
+# 2026-12-12: "I opened up each app and tried to get to the app switcher
+# card view, and it never loaded properly").  With eight cards the list was
+# more than the 256 ops /dev/draw takes and was refused whole: the screen
+# stayed as the entry animation left it.  Now each card's preview is drawn
+# only where the card is seen, and a list that still does not fit is built
+# again with fewer previews (user/progs/flick.ad render).  The Terminal's
+# tile with a terminal open starts another ("Terminal 2", its own hamsh).
+# Then a card lifted with the finger (it follows, smaller and darker; past
+# 80 pixels the hint says it will close), let go: it flies off and the row
+# closes up; lifted short of that it springs back; and all closed by flicks.
+bg 'flick -d 0 -o 0 &'; flickpid4=$BGPID
+sh 'sleep 1'
+for t in "54 68" "160 68" "266 68" "54 172" "160 172" "266 172" "54 276" "160 276" "54 68"; do
+    touch_ tap $t                       # Terminal, System, Clock, Calculator, Music, Audiobooks, Files, Editor, Terminal again
+    sh 'sleep 1'
+    touch_ swipe 160 476 160 200        # home
+done
+touch_ swipe 316 240 100 240            # open apps: Terminal 2 in the middle
+touch_ tap 160 240                      # to it
+typ 'echo two-ok\r'
+sh 'sleep 1'
+frame all-term2
+touch_ swipe 316 240 100 240            # open apps
+sh 'sleep 1'
+frame all-0
+for k in 1 2 3 4 5 6 7 8; do
+    touch_ swipe 220 240 130 240        # one card on
+    frame all-$k
+done
+touch_ down 160 300                     # the last card (Terminal) lifted
+touch_ move 160 280
+sh 'echo measure lift-a; cat /dev/draw/ctl; echo move 160 260 > /dev/model/touch; sleep 0.5; echo measure lift-b; cat /dev/draw/ctl'
+frame all-lift40
+touch_ move 160 160
+frame all-lift140
+sh 'echo measure close-a; cat /dev/draw/ctl; echo up > /dev/model/touch; sleep 2; echo measure close-b; cat /dev/draw/ctl'
+frame all-closed
+touch_ down 160 300                     # System lifted 30 pixels and let go: back
+touch_ move 160 285
+touch_ move 160 270
+frame all-short
+touch_ up
+frame all-sprung
+for k in 1 2 3 4 5 6 7 8; do
+    touch_ swipe 160 240 160 60         # the middle card flicked up: closed
+done
+frame all-none
+key f2
+frame all-notes
+key f1
+for k in 1 2 3 4; do
+    touch_ tap 54 68                    # terminals 1, 2, 3, and one more: refused
+    sh 'sleep 1'
+    touch_ swipe 160 476 160 200
+done
+sh 'echo three-terms; cat /proc/meminfo; ps'
+key f2
+frame all-cap
+key f1
+sh "kill $flickpid4"
+sh 'sleep 1'
+key enter
+sh 'sleep 1'
+sh 'echo after-terms; ps'
+
 # Audiobooks with the screen off: the next chapter starts by itself
 bg 'flick -d 1 -o 2 &'; flickpid3=$BGPID
 sh 'sleep 1'
