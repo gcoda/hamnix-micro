@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
-"""drive.py [--tcp HOST:PORT | --qemu ELF [--machine M]] SESSION OUT
+"""drive.py [--tcp HOST:PORT | --qemu ELF [--machine M] [--card IMG]] SESSION OUT
 
 Types a session at the shell, one command at a time, and writes what each
 command printed and the status it left, as blocks:
@@ -41,17 +41,20 @@ driver then types Ctrl-C, waits for the mark typed ahead to be answered and
 the prompt to come back, and types Enter; if the mark is not answered in 5 s,
 Ctrl-C and Enter.  What the console prints after the timeout is the next
 command's.  Exit status 0 always (the comparison
-is compare.py's); 2 when the shell never showed its first prompt."""
+is compare.py's); 2 when the shell never showed its first prompt.
+--card IMG: the QEMU boards' card, a FAT image loaded into the RAM disk at
+0x20200000 (as `make run` and tests/run_all.sh do)."""
 import os, re, select, socket, subprocess, sys, time
 
 args = sys.argv[1:]
-tcp = elf = None
+tcp = elf = card = None
 machine = "mps2-an500"
 while args and args[0].startswith("--"):
     o = args.pop(0)
     if o == "--tcp": tcp = args.pop(0)
     elif o == "--qemu": elf = args.pop(0)
     elif o == "--machine": machine = args.pop(0)
+    elif o == "--card": card = args.pop(0)
     else: sys.exit("drive.py: option " + o + "?")
 session, outpath = args
 MAXLOG = 8 << 20          # a console that prints without end is cut here
@@ -69,8 +72,9 @@ if tcp:
     send = s.sendall
     proc = None
 else:
+    cardopt = ["-device", "loader,file=%s,addr=0x20200000" % card] if card else []
     proc = subprocess.Popen([os.environ.get("QEMU", "qemu-system-arm"), "-M", machine, "-nographic",
-                             "-monitor", "none", "-serial", "stdio", "-no-reboot", "-kernel", elf],
+                             "-monitor", "none", "-serial", "stdio", "-no-reboot"] + cardopt + ["-kernel", elf],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
     rfd = proc.stdout.fileno()
     send = lambda b: (proc.stdin.write(b), proc.stdin.flush())

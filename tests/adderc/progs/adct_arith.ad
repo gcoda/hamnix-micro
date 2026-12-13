@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# tests/adc: integer arithmetic in every width, as adc compiles it on the
+# device and as the normal toolchain does (the outputs must be the same).
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+digs: Array[24, uint8]
+
+
+def pu(v: uint64):
+    i: int32 = 22
+    digs[23] = 10
+    n: uint64 = v
+    while True:
+        digs[i] = cast[uint8](48 + n % 10)
+        n = n / 10
+        if n == 0:
+            break
+        i = i - 1
+    sys_write(1, &digs[i], cast[uint64](24 - i))
+
+
+def pi(v: int64):
+    if v < 0:
+        sys_write(1, "-", 1)
+        pu(cast[uint64](0 - v))
+    else:
+        pu(cast[uint64](v))
+
+
+def mix(a: int32, b: int32) -> int32:
+    return a * 7 - b / 3 + (a % 5) * (b >> 2)
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    a: int32 = 1000000
+    b: int32 = -77
+    pi(cast[int64](a * 3000))                     # wraps at 32 bits
+    pi(cast[int64](a) * 3000)
+    pi(cast[int64](b / 4))
+    pi(cast[int64](b % 4))
+    pi(cast[int64](b >> 2))
+    u: uint32 = 0xFFFFFFF0
+    pu(cast[uint64](u + 0x20))
+    pu(cast[uint64](u / 3))
+    pu(cast[uint64](u % 1000))
+    x: uint64 = 0x123456789ABCDEF0
+    pu(x / 1000003)
+    pu(x % 1000003)
+    pu(x >> 7)
+    pu(x << 9)
+    pu(x * 0x10001)
+    y: int64 = -9000000000000000000
+    pi(y / 7)
+    pi(y % 7)
+    pi(y >> 33)
+    pi(mix(123, -456))
+    s: uint8 = 250
+    s = s + 10
+    pu(cast[uint64](s))
+    h: int16 = 32767
+    h = h + 1
+    pi(cast[int64](h))
+    c: uint64 = 0
+    i: int32 = 0
+    while i < 100:
+        c = c + cast[uint64](i * i) ^ (c << 3)
+        i = i + 1
+    pu(c)
+    return 0

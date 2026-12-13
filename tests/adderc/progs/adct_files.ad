@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# tests/adc: the system-call library (user/rt): files, arguments, the heap,
+# the exit status.
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_close(fd: int32) -> int32
+extern def sys_remove(path: Ptr[uint8]) -> int32
+extern def hmicro_heap(bytes: uint64) -> uint64
+
+digs: Array[24, uint8]
+
+
+def pu(v: uint64):
+    i: int32 = 22
+    digs[23] = 10
+    n: uint64 = v
+    while True:
+        digs[i] = cast[uint8](48 + n % 10)
+        n = n / 10
+        if n == 0:
+            break
+        i = i - 1
+    sys_write(1, &digs[i], cast[uint64](24 - i))
+
+
+def slen(s: Ptr[uint8]) -> uint64:
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def puts(s: Ptr[uint8]):
+    sys_write(1, s, slen(s))
+
+
+buf: Array[256, uint8]
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    i: int32 = 1
+    while i < argc:
+        puts(cast[Ptr[uint8]](argv[i]))
+        puts("\n")
+        i = i + 1
+    fd: int32 = sys_open_write("/tmp/adct_file")
+    if fd < 0:
+        puts("cannot create\n")
+        return 1
+    line: Ptr[uint8] = "written by an adc program\n"
+    k: int32 = 0
+    while k < 3:
+        sys_write(fd, line, slen(line))
+        k = k + 1
+    sys_close(fd)
+    fd = sys_open("/tmp/adct_file")
+    n: int64 = sys_read(fd, &buf[0], 255)
+    sys_close(fd)
+    pu(cast[uint64](n))
+    sys_write(1, &buf[26], 26)
+    sys_remove("/tmp/adct_file")
+    if sys_open("/tmp/adct_file") < 0:
+        puts("removed\n")
+    p: Ptr[uint8] = cast[Ptr[uint8]](hmicro_heap(4096))
+    if p != cast[Ptr[uint8]](0):
+        j: uint32 = 0
+        while j < 4096:
+            p[j] = cast[uint8](j)
+            j = j + 1
+        pu(cast[uint64](p[4095]) + cast[uint64](p[1000]))
+    else:
+        puts("no heap\n")
+    return 7

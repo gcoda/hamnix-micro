@@ -602,7 +602,9 @@ read into its block whole: its code is copied, into on-chip RAM or PSRAM
 by the rules of section 5.3, and runs from there. The shell's `PATH` is
 `/bin:/sd/bin:/n/flash/bin`, so installing a program is copying its file:
 `cp prog /sd/bin/` (the files are `build/<board>/user/<name>`, stripped).
-`/bin` itself stays in flash and runs in place. The kernel itself is not
+`/bin` itself stays in flash and runs in place. A program can also be
+made on the device: `adderc prog.ad -o /tmp/prog` writes the same format with
+the note naming this board ([`onboard-compiler.md`](onboard-compiler.md)). The kernel itself is not
 RWPI; it treats r9 as an ordinary callee-saved register and therefore
 preserves a program's r9 across every system call and interrupt.
 
@@ -2517,6 +2519,7 @@ this board. Words instead of a letter say what the situation is.
 | Services | E | E | untested | E; **starting a service not confirmed on the board** |
 | Out-of-memory reserve | E | E | untested | E, **H** (refusal, recovery with `rm`, 14 background jobs refused cleanly) |
 | The editor (`vi`) | E | E | untested | E; not run on the board |
+| Adder compiled on the device: `adderc` (2026-12-13, [`onboard-compiler.md`](onboard-compiler.md)) | E | E (float64 in software) | E in QEMU with its memory and PSRAM; never on the board | – |
 | Display and keyboard stacks | E (fake panel, chip model) | E | – | – |
 | SHT4x sensor as files | E (emulated sensor) | E | – | – |
 | UART receive, DMA driver | – | – | – | M, E, **H** |

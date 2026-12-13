@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# tests/adc: float64 and the 64-bit integer conversions (Cortex-M7 boards).
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+digs: Array[24, uint8]
+
+
+def pu(v: uint64):
+    i: int32 = 22
+    digs[23] = 10
+    n: uint64 = v
+    while True:
+        digs[i] = cast[uint8](48 + n % 10)
+        n = n / 10
+        if n == 0:
+            break
+        i = i - 1
+    sys_write(1, &digs[i], cast[uint64](24 - i))
+
+
+def pi(v: int64):
+    if v < 0:
+        sys_write(1, "-", 1)
+        pu(cast[uint64](0 - v))
+    else:
+        pu(cast[uint64](v))
+
+
+def sqrt(x: float64) -> float64:
+    r: float64 = x
+    i: int32 = 0
+    while i < 30:
+        r = 0.5 * (r + x / r)
+        i = i + 1
+    return r
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    pi(cast[int64](sqrt(2.0) * 1000000000.0))
+    big: uint64 = 0xFFFFFFFFFFFF0000
+    d: float64 = cast[float64](big)
+    pu(cast[uint64](d / 65536.0))
+    neg: int64 = -123456789012345
+    e: float64 = cast[float64](neg) * 2.0
+    pi(cast[int64](e))
+    f: float32 = 0.1
+    g: float64 = cast[float64](f)
+    pi(cast[int64](g * 1000000000000.0))
+    acc: float64 = 0.0
+    k: int32 = 0
+    while k < 1000:
+        acc = acc + cast[float64](k) * 0.001
+        k = k + 1
+    pi(cast[int64](acc * 1000.0))
+    if acc > 499.0 and acc < 500.0:
+        pu(1)
+    pi(cast[int64](-2.75))
+    return 0

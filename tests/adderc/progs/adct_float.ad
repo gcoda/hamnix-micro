@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# tests/adc: float32 (every board) and float64 (a board whose FPU has double
+# precision: not the Cortex-M4F; the test leaves it out there).
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+digs: Array[24, uint8]
+
+
+def pu(v: uint64):
+    i: int32 = 22
+    digs[23] = 10
+    n: uint64 = v
+    while True:
+        digs[i] = cast[uint8](48 + n % 10)
+        n = n / 10
+        if n == 0:
+            break
+        i = i - 1
+    sys_write(1, &digs[i], cast[uint64](24 - i))
+
+
+def pi(v: int64):
+    if v < 0:
+        sys_write(1, "-", 1)
+        pu(cast[uint64](0 - v))
+    else:
+        pu(cast[uint64](v))
+
+
+def area(r: float32) -> float32:
+    return 3.14159 * r * r
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    f: float32 = 1.5
+    g: float32 = f * 4.0 - 0.25
+    pi(cast[int64](cast[int32](g * 1000.0)))
+    pi(cast[int64](cast[int32](area(2.0) * 100.0)))
+    s: float32 = 0.0
+    i: int32 = 1
+    while i <= 100:
+        s = s + 1.0 / cast[float32](i)
+        i = i + 1
+    pi(cast[int64](cast[int32](s * 10000.0)))
+    if g > f and f < 2.0 and g != 5.75:
+        pu(1)
+    else:
+        pu(0)
+    n: int32 = -7
+    h: float32 = cast[float32](n) / 2.0
+    pi(cast[int64](cast[int32](h * 10.0)))
+    return 0

@@ -23,6 +23,8 @@
 #      then the system across emulator restarts with the chip's content kept
 #  13. the hamsh language engine (lib/py) on the PC: the compatibility corpus
 #  14. Hamnix Micro on the PC: tools/hamnix started as a user starts it
+#  15. adderc, the compiler on the device: programs compiled at the shell run
+#      and match the normal toolchain's (tests/adderc/run.sh)
 # Exit status is non-zero if anything fails.  Every check is counted: a check
 # that does not run makes the count wrong, which is a failure.
 set -uo pipefail
@@ -39,7 +41,7 @@ OBJCOPY="${OBJCOPY:-llvm-objcopy}"
 B="${HMICRO_B:-build}"
 MACHINE="${HMICRO_MACHINE:-mps2-an500}"
 XP="${HMICRO_XP:-60}"
-ONLY="${HMICRO_ONLY:-1 2 3 4 5 6 7 8 9 10 11 12 13 14}"
+ONLY="${HMICRO_ONLY:-1 2 3 4 5 6 7 8 9 10 11 12 13 14 15}"
 want() { case " $ONLY " in *" $1 "*) return 0;; esac; return 1; }
 # An image ends its run by printing "[hmicro] exit status N" and requesting a
 # system reset; -no-reboot turns the reset into the end of the emulator run.
@@ -1784,6 +1786,17 @@ python3 -I tests/hosted/hosted_test.py $B > $B/hosted.txt 2>&1; horc=$?
 cat $B/hosted.txt
 nho="$(grep -c '^\[hosted\] ok: ' $B/hosted.txt)"
 [ $horc -eq 0 ] && [ "$nho" -ge 31 ] && ok "hosted: tools/hamnix: $nho checks" || bad "hosted: tools/hamnix: status $horc, $nho checks ok (33; one less without an ssh client, one less on a PC with no network address but 127.0.0.1)"
+fi
+if want 15; then
+echo "[test] === 15. adderc, the compiler on the device (docs/onboard-compiler.md, tests/adderc/run.sh)"
+# The board's adderc in /bin compiles the programs of tests/adderc/progs at the
+# shell; they run and print what the same sources built the normal way print,
+# byte for byte the files adderc built on the PC writes; errors name file:line.
+case "$MACHINE" in mps2-an386) akind=qemu-m4;; *) akind=qemu;; esac
+ADDER=$ADDER bash tests/adderc/run.sh $akind > $B/adderc-test.log 2>&1; arc=$?
+grep -E 'FAIL|PASS' $B/adderc-test.log | head -20
+nadc="$(grep -c ' ok: ' $B/adderc-test.log)"
+[ $arc -eq 0 ] && ok "adderc: $nadc checks (tests/adderc/run.sh $akind)" || bad "adderc: status $arc, $nadc checks ok ($B/adderc-test.log)"
 fi
 echo
 if [ $fails -eq 0 ]; then echo "[test] ALL TESTS PASSED"; exit 0; fi

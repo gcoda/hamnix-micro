@@ -55,6 +55,7 @@ FASTMEM_hamsh := 1
 EXTMEM_flick := 1
 EXTMEM_play := 1
 EXTMEM_edit := 1
+EXTMEM_adderc := 1
 # The USB device controller (drivers/usb/dc.ad, the interface the portable
 # USB core is compiled against) is the RT1062's USB1 (ChipIdea) driver.
 BOARD_SWAPS += drivers/usb/dc.ad=soc/imxrt1062/usbdc.ad

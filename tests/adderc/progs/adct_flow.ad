@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# tests/adc: loops, branches, recursion, function pointers.
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+digs: Array[24, uint8]
+
+
+def pu(v: uint64):
+    i: int32 = 22
+    digs[23] = 10
+    n: uint64 = v
+    while True:
+        digs[i] = cast[uint8](48 + n % 10)
+        n = n / 10
+        if n == 0:
+            break
+        i = i - 1
+    sys_write(1, &digs[i], cast[uint64](24 - i))
+
+
+def fib(n: uint32) -> uint64:
+    if n < 2:
+        return cast[uint64](n)
+    return fib(n - 1) + fib(n - 2)
+
+
+def gcd(a: uint64, b: uint64) -> uint64:
+    while b != 0:
+        t: uint64 = a % b
+        a = b
+        b = t
+    return a
+
+
+def collatz(n: uint64) -> uint32:
+    steps: uint32 = 0
+    while n != 1:
+        if (n & 1) == 0:
+            n = n / 2
+        else:
+            n = 3 * n + 1
+        steps = steps + 1
+    return steps
+
+
+def twice(x: uint64) -> uint64:
+    return x * 2
+
+
+def square(x: uint64) -> uint64:
+    return x * x
+
+
+def apply(f: Fn[uint64, uint64], x: uint64) -> uint64:
+    return f(x)
+
+
+def classify(n: int32) -> uint32:
+    if n < 0:
+        return 1
+    elif n == 0:
+        return 2
+    elif n < 10 and n != 7:
+        return 3
+    return 4
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    pu(fib(20))
+    pu(gcd(1071, 462))
+    pu(gcd(0xFFFFFFFFFFFF, 0x3FFFFFFFF))
+    pu(cast[uint64](collatz(27)))
+    pu(apply(twice, 21))
+    pu(apply(square, 12))
+    total: uint32 = 0
+    i: int32 = -3
+    while i < 12:
+        total = total * 5 + classify(i)
+        i = i + 1
+    pu(cast[uint64](total))
+    n: uint32 = 0
+    j: uint32 = 0
+    while j < 50:
+        j = j + 1
+        if j % 3 == 0:
+            continue
+        if j > 40:
+            break
+        n = n + j
+    pu(cast[uint64](n))
+    k: uint32 = 0
+    while True:
+        n = n + k
+        k = k + 1
+        if k == 10:
+            break
+    pu(cast[uint64](n))
+    return 0

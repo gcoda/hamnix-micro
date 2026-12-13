@@ -140,12 +140,16 @@ SRC_AD := $(wildcard drivers/display/*.c kernel/*.ad kernel/*/*.ad mm/*.ad fs/*.
 #   user/hamnix/NAME.ad   came from Hamnix (docs/PROVENANCE.md)
 # Per program: STACK_NAME (bytes of stack, default 8192) and HEAP_NAME
 # (bytes of heap for sys_mmap, default 0).
-PROGS_OWN    := hello help ptest crel halt regprobe sleep setdate suspend idlestat keypress exportfs srv notetest mkflashfs mkhmfs fsck uptime uname cmp thrtest p9test cpu trace plumb rmdir chmod usertest
+PROGS_OWN    := hello help ptest crel halt regprobe sleep setdate suspend idlestat keypress exportfs srv notetest mkflashfs mkhmfs fsck uptime uname cmp thrtest p9test cpu trace plumb rmdir chmod usertest adderc
 HEAP_ptest   := 8192
 HEAP_thrtest := 8192
 HEAP_p9test  := 8192
+HEAP_adct_files := 8192
 PROGS_HAMNIX := echo cat ls cp rm mkdir wc head grep hamsh mv touch tail sort uniq tr date df free ps kill od tee cut seq vi p9srv_demo
 STACK_hamsh  ?= 65536
+# adderc, the compiler on the device (docs/onboard-compiler.md): its tables are
+# 3.3 MB of .bss; the import walk recurses with a 5 KB frame a level
+STACK_adderc    ?= 131072
 GROW_hamsh   ?= 2097152
 # The order of the shell's functions in its file: the language engine's hot
 # ones first and together (user/hamnix/hamsh.order, from instruction counts
@@ -284,6 +288,40 @@ $(B)/user/%.ll: user/progs/%.ad $(SRC_USER) $(HOST_AC) $(SRCROOT) | $(B)/user
 
 $(B)/user/%.ll: user/hamnix/%.ad $(SRC_USER) $(HOST_AC) $(SRCROOT) | $(B)/user
 	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(AOPT) $(PROG_AFLAGS) $< $(abspath $@)
+
+# adderc, the compiler that runs on the device (docs/onboard-compiler.md).  Its
+# source is the Adder tree's: the self-hosted compiler's front end and its
+# Thumb-2 back end, put into one file by $(ADDER)/scripts/adderc_concat.py, with
+# this tree's run-time (user/rt/rt.ad, kernel/rt.ad) inside it for the
+# programs it builds, and this board's name for their note.  Nothing of the
+# Adder tree is copied here.
+ADDERC_SRC  := $(wildcard $(ADDER)/adder/compiler/*.ad $(ADDER)/adder/adderc/*.ad) $(ADDER)/scripts/adderc_concat.py $(ADDER)/scripts/concat_compiler_source.py
+ADDERC_OPTS := --board $(BOARD) $(if $(filter 1,$(SOFT_DOUBLE)),--fp32) --embed @adderc/user/rt/rt.ad=user/rt/rt.ad --embed @adderc/kernel/rt.ad=kernel/rt.ad
+$(B)/adderc/adderc.ad: $(ADDERC_SRC) user/rt/rt.ad kernel/rt.ad
+	@mkdir -p $(B)/adderc
+	python3 -I $(ADDER)/scripts/adderc_concat.py -o $@ $(ADDERC_OPTS)
+
+$(B)/user/adderc.ll: $(B)/adderc/adderc.ad $(HOST_AC) | $(B)/user
+	cd $(B)/adderc && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(AOPT) $(PROG_AFLAGS) adderc.ad $(abspath $@)
+
+# The programs of adderc's tests (tests/adderc/run.sh), built here the normal way
+# to compare with what adderc makes of them: not in /bin, and not in
+# $(B)/user, whose programs the tests count as /bin's.
+ADCT_BINS := $(patsubst tests/adderc/progs/%.ad,$(B)/adct/%,$(wildcard tests/adderc/progs/*.ad))
+$(B)/adct/%.ll: tests/adderc/progs/%.ad $(SRC_USER) $(HOST_AC) $(SRCROOT)
+	@mkdir -p $(B)/adct
+	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(AOPT) $(PROG_AFLAGS) $(abspath $<) $(abspath $@)
+
+$(B)/adct/%.o: $(B)/adct/%.ll $(B)/user/prog.api
+	{ cat $(B)/user/prog.api; sed -n 's/^define [^@]*@\([A-Za-z0-9_.$$]*\)(.*/\1/p' $<; } > $(B)/adct/$*.keep
+	$(OPTLL) -passes='$(INTERN_PASSES)' -internalize-public-api-file=$(B)/adct/$*.keep $< -o $(B)/adct/$*.bc
+	$(CLANG) $(UFLAGS) -c $(B)/adct/$*.bc -o $@
+
+$(B)/adct/%.elf: $(B)/adct/%.o $(URT) $(B)/user/note.o user/rt/prog.ld user/rt/prog_rwpi.ld
+	$(LLD) $(ULDFLAGS) -z stack-size=8192 --defsym=__hmicro_stack=8192 --defsym=__heap_size=$(or $(HEAP_$*),0) -o $@ $(URT) $< $(B)/user/note.o --defsym=__hmicro_flags=0
+
+$(B)/adct/%: $(B)/adct/%.elf
+	$(STRIP) --strip-all -o $@ $<
 
 # The run-time is linked into every program: its names stay.
 $(B)/user/rt.o: $(B)/user/rt.ll
@@ -457,12 +495,12 @@ $(B)/hmicro.bin: $(B)/hmicro.elf
 # The kernel tests and the shell session on QEMU's Cortex-M4F machine
 # (tests/m4/run_all.sh).
 test-m4:
-	$(MAKE) BOARD=qemu-m4 ADDER=$(ADDER) build/qemu-m4/hmicro.elf build/qemu-m4/ktest.elf build/qemu-m4/sd.img build/qemu-m4/fstest.elf build/qemu-m4/hmtest.elf
+	$(MAKE) BOARD=qemu-m4 ADDER=$(ADDER) build/qemu-m4/hmicro.elf build/qemu-m4/ktest.elf build/qemu-m4/sd.img build/qemu-m4/fstest.elf build/qemu-m4/hmtest.elf adct
 	ADDER=$(ADDER) bash tests/m4/run_all.sh
 
 # The checks of the i.MX RT code that need no board (tests/imxrt/README).
 test-teensy:
-	$(MAKE) BOARD=teensy41 ADDER=$(ADDER)
+	$(MAKE) BOARD=teensy41 ADDER=$(ADDER) all adct
 	ADDER=$(ADDER) bash tests/imxrt/run_all.sh
 
 # make BOARD=teensy41 flash: write the image to a Teensy 4.1; a Teensy
@@ -478,8 +516,12 @@ run: $(B)/hmicro.elf $(B)/sd.img
 size: $(B)/hmicro.elf
 	$(SIZE) $<
 
-test: $(B)/hmicro.elf $(B)/monitor.elf $(B)/ktest.elf $(B)/selftest.elf $(B)/faulttest.elf $(B)/sd.img $(B)/fstest.elf $(B)/hmtest.elf
+test: $(B)/hmicro.elf $(B)/monitor.elf $(B)/ktest.elf $(B)/selftest.elf $(B)/faulttest.elf $(B)/sd.img $(B)/fstest.elf $(B)/hmtest.elf $(ADCT_BINS)
 	ADDER=$(ADDER) bash tests/run_all.sh
+
+# adderc's test programs built the normal way (for tests/adderc/run.sh)
+.PHONY: adct
+adct: $(ADCT_BINS)
 
 measure: $(HOST_AC)
 	ADDER=$(ADDER) bash tests/measure.sh
