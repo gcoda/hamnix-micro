@@ -19,6 +19,12 @@ first try on a board was made, read-only steps first.
 Until now every file lived in RAM. With a flash device a board has a second
 place, `/n/flash`, whose files are there after a reset or a power cut.
 
+Since 2026-12-13 the flash may hold **hmfs** instead of norfs
+(`mkflashfs -t hmfs`; the copy-on-write file system the card's `/n/card`
+uses, [`fs.md`](fs.md) section 9). norfs stays the default; the boot mounts
+whichever of the two the flash holds, and what this page says of norfs's
+format is about norfs.
+
 ```
 hamsh$ mkflashfs                      # once: make the file system (refused unless the chip is blank)
 hamsh$ echo remember this > /n/flash/note
@@ -45,7 +51,7 @@ flash0        /n/flash     norfs  rw  2024K, free 2000K
 | file system | `fs/norfs.ad` | **norfs**: the format of section 5 |
 | its place in the namespace | `fs/norvfs.ad`, hooks in `fs/hvfs.ad` | the server `#n`, bound at `/n/flash` |
 | device files, boot, convention | `drivers/flash/flashfs.ad` | `/dev/flash`, `/dev/flashctl`, the mount at boot, `/home` and `/etc` |
-| `mkflashfs` | `user/progs/mkflashfs.ad` | the format command |
+| `mkflashfs` | `user/progs/mkflashfs.ad` | the format command (`-t hmfs`: hmfs, [`fs.md`](fs.md)) |
 | PC tool | `tools/norfs.py` | reads, checks and builds images; shares no code with the kernel |
 
 Which board has what: the QEMU boards (`qemu-mps2`, `qemu-m4`) a 1 MB chip

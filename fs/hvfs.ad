@@ -33,7 +33,10 @@
 #        be read, new names must be 8.3 (what Hamnix's write path supports);
 #        no mkdir, no rename, and a redirection cannot target it yet.
 #   #n   the flash file system, when one is mounted (fs/norvfs.ad over
-#        fs/norfs.ad; docs/flash.md): bound at /n/flash.
+#        fs/norfs.ad or fs/hmfs.ad; docs/flash.md): bound at /n/flash.
+#   #h   the card's hmfs, the file hamnix.fs at the top of the card's FAT
+#        volume, when it holds one (fs/norvfs.ad over fs/hmfs.ad;
+#        docs/fs.md): bound at /n/card.
 # The boot namespace binds them at /, /dev, /bin, /fd, /proc and /sd.
 #
 # /fd names.  Hamnix's shell wires every pipe and redirection with them: each
@@ -54,7 +57,7 @@
 
 from board.board import board_storage_init, board_storage_ok, board_storage_probe, board_storage_socket
 from kernel.block.blk import blk_io_errors
-from kernel.printk.printk import printk0
+from kernel.printk.printk import printk0, printk1
 from kernel.print import kquiet
 from board.config import VFS_NR_OPEN, VFS_DIRBUF, P9C_MAX
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
@@ -72,13 +75,16 @@ from fs.p9c import p9c_init, p9c_connect, p9c_auth, p9c_same, p9c_discard, p9c_g
 from fs.srv import srv_find, srv_post, srv_get, srv_remove, srv_name_of, srv_name, SRV_MAX, SRV_DEVICE
 from fs.ns import ns_conn_get, ns_conn_put, ns_conn_name, ns_conn_hooks, NS_MOUNT
 from kernel.pipe import pipe_readers, pipe_writers
-from fs.devtree import devtree_find, devtree_is_dir, devtree_list, devtree_read, devtree_write, devtree_can, devtree_valid, devtree_take_err, dt_errmsg, devtree_open, devtree_add, devtree_set_oc, devtree_text, dt_fail, DtOut, dt_s, dt_u
+from fs.devtree import devtree_find, devtree_is_dir, devtree_list, devtree_read, devtree_write, devtree_can, devtree_valid, devtree_take_err, dt_errmsg, devtree_open, devtree_add, devtree_set_oc, devtree_text, dt_fail, DtOut, dt_s, dt_u, dt_c, DtIn, dt_in, dt_end, dt_word
 from fs.svcfs import svc_lookup, svc_render, svc_listdir, svc_ctl_text
 from fs.procfs import PBuf, pb_s, pb_u, pb_c, proc_fd_pid, proc_threads_pid, proc_syscall_pid, proc_mem_pid, proc_render_threads, proc_lookup, proc_note_pid, proc_ctl_pid, proc_ctl, proc_ns_pid, proc_pid_dir, proc_render, proc_listdir, proc_note, proc_set_time, proc_fat_mounted, proc_keys, PROC_BUF, PROC_REALTIME, PROC_POWER, PROC_KEYS, PROC_PROF
 from kernel.ktrace import trace_open, trace_close, trace_read, mem_read
 from kernel.power import power_ctl
 from kernel.pipe import pipe_init, pipe_alloc_chan, pipe_valid, pipe_owner, pipe_inc_reader, pipe_inc_writer, pipe_close_reader, pipe_close_writer, pipe_read, pipe_write, pipe_release_unbound
-from fs.norvfs import nv_kind, nv_stat, nv_list, nv_open, nv_close, nv_read, nv_write, nv_size, nv_mkdir, nv_unlink, nv_rename, nv_chmod
+from fs.norvfs import nv_kind, nv_stat, nv_list, nv_open, nv_close, nv_read, nv_write, nv_size, nv_mkdir, nv_unlink, nv_rename, nv_chmod, nv_card_set, nv_card_drop, nv_card_mounted, nv_card_busy, nv_card_format, nv_card_sync, nv_card_vol, nv_check, nv_card_why, nv_card_alive, nv_card_alive_set, norvfs_init, nv_status
+from fs.fat import fat_extents
+from kernel.block.blk import blk_lock_fn, blk_unlock_fn, blk_lock_set
+from fs.hmfs import HmVol, HmCheck, hm_used, hm_avail
 from kernel.user import user_cur, user_name, user_may, user_proc_as, user_dev_public, user_become_none, UID_OWNER, UID_NONE, PERM_R, PERM_W
 from fs.devtree import devtree_path
 from fs.srv import srv_uid
@@ -95,6 +101,7 @@ ENOTDIR: int32 = -20
 EISDIR: int32 = -21
 EINVAL: int32 = -22
 EIO: int32 = -5
+HVFS_E2BIG: int32 = -7               # (E2BIG is another module's name)
 EMFILE: int32 = -24
 ENOSPC: int32 = -28
 EFBIG: int32 = -27
@@ -140,7 +147,7 @@ FS_KIND_PROC: uint32 = 5            # = FS_KIND_EXT4 in Hamnix's table: Hamnix M
 FS_KIND_FD: uint32 = 2              # = FS_KIND_PROCFS, names served by the kernel
 FS_KIND_9P: uint32 = 7              # "/#M<n>/...": files of the 9P server on connection n (fs/p9c.ad)
 FS_KIND_SRV: uint32 = 8             # "/#s/<name>": posted connections (fs/srv.ad)
-FS_KIND_FLASH: uint32 = 9           # "/#n/...": the flash file system (fs/norvfs.ad)
+FS_KIND_FLASH: uint32 = 9           # "/#n/...": the flash file system, "/#h/...": the card's hmfs (fs/norvfs.ad)
 # Each server has a key space of its own in Hamnix's table (fs/vfs_mount.ad):
 # tmpfs holds "/...", every other server "/#<letter>/...", which is what a
 # name is turned into once the caller's namespace has resolved it (below).
@@ -514,6 +521,7 @@ def _fat_check():
             return
         fat_media = 0
         fat_probed = 0
+        _card_drop()
         if fat_mounted != 0:
             fat_mounted = 0
             fat_gen = fat_gen + 1
@@ -525,6 +533,7 @@ def _fat_check():
         fat_probed = 1
         return
     fat_media = 1
+    _card_drop()
     kquiet(1)                               # (the driver's lines: /dev/kmesg only)
     att: uint32 = _fat_attach()
     kquiet(0)
@@ -624,7 +633,7 @@ def vfs_fat_mount() -> uint32:
         return 0
     fat_slot = slot
     devtree_set_oc(devtree_add("sd/data", cast[uint64](&_sd_rd), cast[uint64](&_sd_wr), 0), cast[uint64](&_sd_oc))
-    devtree_add("sd/ctl", cast[uint64](&_sd_ctl_rd), 0, 0)
+    devtree_add("sd/ctl", cast[uint64](&_sd_ctl_rd), cast[uint64](&_sd_ctl_wr), 0)
     fat_err_seen = blk_io_errors
     if board_storage_socket() != 0:
         _fat_name()                     # /sd is a name from the boot on, with or without a card
@@ -652,7 +661,80 @@ def _fat_attach() -> uint32:
         vfs_umount(hm)
     _fat_name()
     fat_mounted = 1
+    _card_attach(0)
     return 1
+
+
+# ---- the card's hmfs: /sd/hamnix.fs at /n/card (docs/fs.md section 9) ----------
+# The file's sectors are found once (fat_extents) and given to fs/norvfs.ad,
+# which reads and writes them in place: the FAT and the file's directory
+# entry are never written for it, so a power cut during a write into
+# /n/card leaves the FAT as it was.  The volume is dropped whenever the card
+# is (pulled, exported, another card), before anything else is done with a
+# card in the socket.  fs_lock held (or the boot).
+card_bound: uint32 = 0
+card_said: uint32 = 0                   # the boot line about /n/card was printed
+card_chk: HmCheck
+card_chk_rc: int32 = 1                  # the last "hmfs check": 1 none, 0 done, < 0 an errno
+CARD_FILE: Ptr[uint8] = "hamnix.fs"
+
+
+def _card_attach(say: uint32) -> int32:
+    lba: Array[16, uint64]
+    cnt: Array[16, uint64]
+    size: uint64 = 0
+    n: int32 = fat_extents(_pc(CARD_FILE), &lba[0], &cnt[0], 16, &size)
+    if n == 0:
+        nv_card_why = "no /sd/hamnix.fs (mkhmfs makes it)"
+        return ENOENT               # (said nowhere: most cards have none)
+    if n < 0:
+        nv_card_why = "/sd/hamnix.fs is in more than 16 pieces on the card, or its cluster chain is broken"
+        printk1("sd: %s\n", cast[uint64](nv_card_why))
+        return HVFS_E2BIG
+    r: int32 = nv_card_set(fat_slot, &lba[0], &cnt[0], cast[uint32](n), size)
+    if r == 0:
+        _card_bind()
+        if say != 0 or card_said == 0:
+            v: Ptr[HmVol] = nv_card_vol()
+            printk1("sd: /sd/hamnix.fs is an hmfs: mounted at /n/card, %d KB free\n", cast[uint64](v[0].nblocks - hm_used(v)) * cast[uint64](v[0].B) / 1024)
+            card_said = 1
+    elif say != 0 or card_said == 0:
+        printk1("sd: /sd/hamnix.fs is not mounted: %s\n", cast[uint64](nv_card_why))
+        card_said = 1
+    return r
+
+
+def _card_bind():
+    if card_bound == 0 and ns_add(0, "/n/card", "#h", 0, NS_BIND) >= 0:
+        card_bound = 1
+
+
+def _card_drop():
+    nv_card_drop()
+
+
+# One command to the card at a time (kernel/block/blk.ad calls these around
+# each read and write): the innermost lock, held for nothing else.
+blk_mutex: Mutex
+
+
+def _blk_lock() -> int32:
+    mutex_lock(&blk_mutex)
+    return 0
+
+
+def _blk_unlock() -> int32:
+    mutex_unlock(&blk_mutex)
+    return 0
+
+
+# Before a name under /n/card is used (fs/norvfs.ad calls it): the card is
+# asked whether it is still there, as for a name under /sd.
+def _card_alive() -> int32:
+    mutex_lock(&fs_lock)
+    _fat_check()
+    mutex_unlock(&fs_lock)
+    return 0
 
 
 # The home directory on the card (David, 2026-12-11: "a file written in the
@@ -716,6 +798,10 @@ def _sd_oc(arg: uint64, open: uint32) -> int64:
         if ofiles[i].refs != 0 and (ofiles[i].kind == OF_FAT or ofiles[i].kind == OF_FATW) and ofiles[i].slot == fat_gen:
             return dt_fail(-16, "sd: files on /sd are open; close them before exporting the card")
         i = i + 1
+    if nv_card_busy() != 0:
+        return dt_fail(-16, "sd: files on /n/card are open; close them before exporting the card")
+    nv_card_sync()
+    _card_drop()
     if fat_mounted != 0:
         fat_mounted = 0
         fat_gen = fat_gen + 1
@@ -754,11 +840,11 @@ def _sd_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
 
 
 def _sd_ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
-    t: Array[96, uint8]
+    t: Array[480, uint8]
     o: DtOut
     o.p = &t[0]
     o.n = 0
-    o.cap = 96
+    o.cap = 480
     dt_s(&o, "sectors ")
     dt_u(&o, blk_capacity_sectors(fat_slot))
     dt_s(&o, "\nstate ")
@@ -770,7 +856,74 @@ def _sd_ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
         dt_s(&o, "no card\n")
     else:
         dt_s(&o, "no FAT volume\n")
+    if nv_card_mounted() == 0 and card_said != 0:     # (a card that never had a hamnix.fs: no line)
+        dt_s(&o, "hmfs not mounted: ")
+        dt_s(&o, nv_card_why)
+        dt_c(&o, 10)
+    nv_status(&o, nv_card_vol(), "hmfs /sd/hamnix.fs, mounted at /n/card: ", &card_chk, card_chk_rc, "hmfs check: ")
     return devtree_text(&t[0], o.n, buf, n, pos)
+
+
+# /dev/sd/ctl commands, one per write (the card's hmfs; docs/fs.md):
+#   hmfs mount            mount /sd/hamnix.fs at /n/card (it is at boot and
+#                         when a card is put in)
+#   hmfs format           make an empty hmfs in /sd/hamnix.fs: refused unless
+#                         the file is blank (zeros: what mkhmfs writes)
+#   hmfs format force     ... whatever it holds
+#   hmfs unmount, hmfs sync
+#   hmfs check            check it (fsck): the "hmfs check" line
+def _sd_ctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    s: DtIn
+    dt_in(&s, buf, n)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    if dt_word(&s, "hmfs") == 0:
+        return dt_fail(-22, "sd/ctl: hmfs mount|unmount|format [force]|sync|check")
+    r: int32 = -22
+    card_said = 1
+    if dt_word(&s, "mount") != 0:
+        mutex_lock(&fs_lock)
+        _fat_check()
+        r = ENOENT
+        if fat_mounted != 0:
+            r = _card_attach(1)
+        mutex_unlock(&fs_lock)
+    elif dt_word(&s, "unmount") != 0:
+        nv_card_sync()
+        if nv_card_busy() != 0:
+            return dt_fail(-16, "sd/ctl: files on /n/card are open")
+        _card_drop()
+        nv_card_why = "unmounted (hmfs mount mounts it again)"
+        r = 0
+    elif dt_word(&s, "format") != 0:
+        force: uint32 = cast[uint32](dt_word(&s, "force") != 0)
+        if nv_card_busy() != 0:
+            return dt_fail(-16, "sd/ctl: files on /n/card are open")
+        mutex_lock(&fs_lock)
+        _fat_check()
+        r = ENOENT
+        if fat_mounted != 0:
+            r = _card_attach(0)
+            if r == 0 and force == 0:
+                r = EEXIST          # an hmfs is there: only force makes a new one
+                nv_card_why = "/sd/hamnix.fs holds an hmfs already (format force makes a new, empty one)"
+            elif r != ENOENT and r != HVFS_E2BIG:
+                r = nv_card_format(force)
+                nv_card_why = nv_card_vol()[0].why
+                if r == 0:
+                    _card_bind()
+        mutex_unlock(&fs_lock)
+        card_chk_rc = 1
+    elif dt_word(&s, "sync") != 0:
+        r = nv_card_sync()
+    elif dt_word(&s, "check") != 0:
+        card_chk_rc = nv_check(1, &card_chk)
+        if card_chk_rc > 0:
+            card_chk_rc = 0
+        r = card_chk_rc
+    if r < 0:
+        return dt_fail(r, nv_card_why)
+    return cast[int64](n)
 
 
 # "/N" with N in 0..15 -> N, else -1.
@@ -3865,6 +4018,15 @@ def vfs_init():
     vfs_mount("/#p", FS_KIND_PROC, 3, 0)
     vfs_mount("/#s", FS_KIND_SRV, 3, 0)
     vfs_mount("/#n", FS_KIND_FLASH, 3, 0)
+    vfs_mount("/#h", FS_KIND_FLASH, 1, 0)       # (the relative path keeps "#h": fs/norvfs.ad)
+    norvfs_init()
+    nv_card_alive = _card_alive
+    nv_card_alive_set = 1
+    mutex_init(&blk_mutex)
+    mutex_register(&blk_mutex)
+    blk_lock_fn = _blk_lock
+    blk_unlock_fn = _blk_unlock
+    blk_lock_set = 1
     p9c_init()
     # the boot namespace: what every process sees until it binds something
     # else (Hamnix's pgrp_init plants its default namespace the same way)

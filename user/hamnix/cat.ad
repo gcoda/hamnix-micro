@@ -49,7 +49,16 @@ def cat_one(path: Ptr[char]) -> int32:
     buf: Array[128, uint8]
     while True:
         n: int64 = sys_read(fd, &buf[0], CHUNK)
-        if n <= 0:
+        if n < 0:
+            # a read that fails (a damaged block of the flash or the card's
+            # hmfs, a card pulled) is said, and the status is 1
+            write_str(2, "cat: ")
+            write_str(2, cast[Ptr[uint8]](path))
+            write_str(2, ": ")
+            perror(cast[Ptr[uint8]](0))
+            sys_close(fd)
+            return -1
+        if n == 0:
             break
         sys_write(1, &buf[0], cast[uint64](n))
     sys_close(fd)

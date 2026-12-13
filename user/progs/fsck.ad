@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- fsck [card|flash]: check an hmfs (docs/fs.md): every
+# block against the CRC its pointer holds, every inode, every directory
+# entry, the counts in the commit record, and that no block is reached
+# twice.  It reads only; damage is reported, not repaired.  Without an
+# argument: the card's /n/card and, if the flash holds an hmfs, /n/flash.
+# Status 0 when everything checked is clean, 1 otherwise.
+
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_close(fd: int32) -> int32
+extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
+
+text: Array[1024, uint8]
+
+
+def say(s: Ptr[uint8]):
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    sys_write(1, s, n)
+
+
+def starts(p: Ptr[uint8], w: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while w[i] != 0:
+        if p[i] != w[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+# Print the line of `ctl` that starts with `key`; 1 if it says "problems 0".
+def line(ctl: Ptr[uint8], key: Ptr[uint8], label: Ptr[uint8]) -> int32:
+    fd: int32 = sys_open(ctl)
+    if fd < 0:
+        return 0
+    n: int64 = sys_read(fd, &text[0], 1023)
+    sys_close(fd)
+    if n < 0:
+        n = 0
+    text[n] = 0
+    i: int64 = 0
+    ok: int32 = 0
+    while i < n:
+        if (i == 0 or text[i - 1] == 10) and starts(&text[i], key) != 0:
+            e: int64 = i
+            while e < n and text[e] != 10:
+                e = e + 1
+            say(label)
+            sys_write(1, &text[i], cast[uint64](e - i))
+            say("\n")
+            if starts(&text[i], "hmfs check: problems 0,") != 0 or starts(&text[i], "fsck: problems 0,") != 0:
+                ok = 1
+        i = i + 1
+    return ok
+
+
+# 1 clean, 0 not, -1 not an hmfs (skipped).
+def check(ctl: Ptr[uint8], cmd: Ptr[uint8], key: Ptr[uint8], label: Ptr[uint8]) -> int32:
+    fd: int32 = sys_open_mode(ctl, 1)
+    if fd < 0:
+        return -1
+    n: uint64 = 0
+    while cmd[n] != 0:
+        n = n + 1
+    r: int64 = sys_write(fd, cmd, n)
+    sys_close(fd)
+    if r < 0:
+        return -1
+    return line(ctl, key, label)
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    card: uint32 = 1
+    flash: uint32 = 1
+    if argc == 2:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+        if starts(a, "card") != 0 and a[4] == 0:
+            flash = 0
+        elif starts(a, "flash") != 0 and a[5] == 0:
+            card = 0
+        else:
+            argc = 3
+    if argc > 2:
+        say("usage: fsck [card|flash]\n  checks the hmfs of /n/card (the card's /sd/hamnix.fs) and of /n/flash\n")
+        return 1
+    bad: int32 = 0
+    done: int32 = 0
+    if card != 0:
+        c: int32 = check("/dev/sd/ctl", "hmfs check", "hmfs check:", "/n/card: ")
+        if c < 0:
+            if flash == 0:
+                say("fsck: no hmfs on the card is mounted (mkhmfs makes /sd/hamnix.fs)\n")
+                return 1
+        else:
+            done = 1
+            if c == 0:
+                bad = 1
+    if flash != 0:
+        f: int32 = check("/dev/flashctl", "fsck", "fsck:", "/n/flash: ")
+        if f < 0:
+            if card == 0:
+                say("fsck: the flash holds no hmfs (norfs checks itself: cat /dev/flashctl)\n")
+                return 1
+        else:
+            done = 1
+            if f == 0:
+                bad = 1
+    if done == 0:
+        say("fsck: no hmfs is mounted\n")
+        return 1
+    return bad

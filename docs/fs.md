@@ -3,6 +3,8 @@
 # hmfs: a copy-on-write file system for the card and the flash
 
 Status: **design written 2026-12-13 before the code; emulator-tested only.**
+In the system since 2026-12-13: the card's `/sd/hamnix.fs` at `/n/card`,
+and hmfs as a choice for the flash (`mkflashfs -t hmfs`): section 9.
 `fs/hmfs.ad` is new code written for this tree from this description (no
 outside code; the idea of a checksummed copy-on-write tree with a
 look-ahead allocator is the one littlefs, ZFS and WAFL are known for, and
@@ -253,17 +255,25 @@ be removed or replaced (as norfs and `/`); no hard links, no symbolic
 links; static data is not moved for wear (only the free blocks are
 rotated through; norfs moves cold data, hmfs does not).
 
-## 6. RAM
+## 6. RAM and code
+
+Measured on the Teensy 4.1 build (2026-12-13, `-O2`):
 
 | | bytes |
 |--|--|
-| static (the handle table, counters) | about 600 |
-| from the heap while any hmfs is mounted: one block buffer, a sector of card cache, pointer buffers for walks | `B` + 512 + 1024 |
-| per mounted volume, from the heap: its state and the allocator's window | 120 + up to 1024 |
+| static: the table of 8 handles, the list of 16 blocks known to match their CRC, the CRC table, the state of the flash's and the card's volumes, the device files' | 2,120 (the image's `.bss` against the image without hmfs; hmfs's own share 1,259) |
+| from the heap while any hmfs is mounted: one block buffer, a sector of card cache, a piece buffer and the walk's buffers | 5,632 (`kmalloc_data`: PSRAM where the board has it) |
+| per mounted volume, from the heap: the allocator's window | 1,024 |
 | per file open, from the heap: its inode | 128 |
-| per file open for writing, from the heap: one block and the list | `B` + 400 |
+| per file open for writing, from the heap: one block and the list of 32 pointers | `B` + 384 (4,480) |
 
-Nothing scales with the number of files or the size of the device.
+Nothing scales with the number of files or the size of the device. A walk
+of the trees (the allocator's window, fsck) uses the shared buffers, so the
+kernel stack sees no recursion deeper than four short frames.
+
+**Code**: 38.5 KB of kernel text for `fs/hmfs.ad` (the kernel's `.text`
+grew by 46.8 KB with the glue: the card's file and its control lines, the
+flash's choice, df); `/bin/mkhmfs` 3.9 KB, `/bin/fsck` 2.4 KB.
 
 ## 7. Tests
 
@@ -301,3 +311,79 @@ hmfs.py check IMAGE              # the checks fsck makes; exit status 1 on a pro
 hmfs.py mkfs IMAGE --size BYTES [--block BYTES] [--flash]
 hmfs.py build DIR IMAGE --size BYTES [--block BYTES] [--flash]
 ```
+
+## 9. In the system: `/n/card`, and the flash
+
+**The card.** The card stays a FAT volume, which a PC reads and writes as
+before; `/sd` is that volume, unchanged. hmfs lives in **one file on it,
+`/sd/hamnix.fs`**, mounted at **`/n/card`** (the server `#h`):
+
+```
+hamsh$ mkhmfs                 # once: /sd/hamnix.fs, 64 MB of zeros, and an empty hmfs in it
+mkhmfs: writing 64 MB of zeros to /sd/hamnix.fs................
+mkhmfs: done
+  hmfs /sd/hamnix.fs, mounted at /n/card: blocks 16384 of 4096 bytes, in use 3, ...
+hamsh$ mkdir /n/card/projects
+hamsh$ cp notes.txt '/n/card/projects/A long name, as long as 255 bytes.txt'
+hamsh$ fsck card
+/n/card: hmfs check: problems 0, files 1, directories 2, blocks 5
+```
+
+`mkhmfs -s MB` makes another size (1 to 4095 MB); `mkhmfs -f` makes a new,
+empty file system in the file that is there. Why a file and not a
+partition: nothing on the card has to be moved or repartitioned, a PC sees
+one more file (it can copy the whole file system away as a backup, or put
+an image made by `tools/hmfs.py build` there), and the card stays what it
+is for everything else. The kernel finds the file's sectors once, when the
+card is mounted (`fat_extents` in `fs/fat.ad`: up to 16 pieces; `mkhmfs`
+writes the file in one go, which on a card that is not full gives one
+piece), and from then on reads and writes those sectors in place: **the
+FAT and the file's directory entry are never written for it**, so a power
+cut during a write into `/n/card` cannot touch the FAT either. (Do not
+change `hamnix.fs` from a PC while it is in the device; a PC that
+defragments or rewrites the card moves it, which is fine while the card is
+out.)
+
+At boot, and whenever a card is put in, `/sd/hamnix.fs` is mounted if it
+holds an hmfs (`sd: /sd/hamnix.fs is an hmfs: mounted at /n/card, N KB
+free`); a card without one is not mentioned. When the card is pulled,
+exported to a PC (the USB drive function; refused while a file on
+`/n/card` is open) or changed, the volume is dropped before anything else
+touches the card, and files open on it are dead. A name under `/n/card`
+asks the card whether it is still there, as a name under `/sd` does.
+`/n/card` keeps the flash's rules for when data is on the card: create,
+remove, rename, mkdir and chmod when the command returns; what is written
+into a file at its close, `sync` and `halt`.
+
+`/dev/sd/ctl` has a line about it (`hmfs ... mounted at /n/card: blocks
+...` or `hmfs not mounted: WHY`) and takes `hmfs mount`, `hmfs unmount`,
+`hmfs format`, `"hmfs format force"`, `hmfs sync` and `hmfs check` (fsck's
+work; the `hmfs check:` line). `df` has a `card0 /n/card hmfs` line.
+Owners and modes are kept and checked as on the flash
+([`users.md`](users.md)).
+
+`/home` does not move: it stays where it was (the flash's, else the card's
+`/sd/home`, else memory). Making `/n/card/home` the home directory is one
+`bind /n/card/home /home` in `/etc/hamsh.rc` for whoever wants it.
+
+**The flash.** `mkflashfs -t hmfs` makes an hmfs on the flash device in
+place of norfs (`-f` as before when the device is not blank); the boot
+mounts whichever of the two the flash holds, and `/dev/flashctl` says
+which (`fs hmfs, mounted at /n/flash`, `content hmfs`) and takes `format
+hmfs`, `"format hmfs force"` and `fsck`. On the Teensy the region and its
+three independent checks are the same for both (flash.md section 10:
+hmfs writes through the same flash layer and driver). **norfs stays the
+default and stays readable**: a flash `/etc` made with norfs is mounted as
+before and nothing converts it. To move it to hmfs (it is not needed):
+
+```
+hamsh$ mkdir /tmp/keep ; cp -r /n/flash/etc /tmp/keep/      # what /n/flash holds, into memory
+hamsh$ mkflashfs -f -t hmfs                                  # the flash erased, hmfs made
+hamsh$ cp -r /tmp/keep/etc /n/flash/                         # back
+hamsh$ ls -l /n/flash/etc/ssh                                # cp keeps no modes:
+hamsh$ chmod 600 /n/flash/etc/ssh/host_ed25519 /n/flash/etc/ssh/id_ed25519 /n/flash/etc/ssh/seed
+```
+
+(in one session, without a restart in between: memory does not survive
+one; restart afterwards). `fsck` without an argument checks `/n/card` and, if it is an hmfs,
+`/n/flash`.

@@ -2404,6 +2404,17 @@ def hm_sync(v: Ptr[HmVol]) -> int32:
     return rc
 
 
+# Files open on volume v.
+def hm_nopen(v: Ptr[HmVol]) -> uint32:
+    n: uint32 = 0
+    i: uint32 = 0
+    while i < HM_HANDLES:
+        if hm_h[i].used != 0 and hm_h[i].vol == v:
+            n = n + 1
+        i = i + 1
+    return n
+
+
 # Forget every handle and every volume's state, as after a reset (the tests).
 def hm_reset():
     i: uint32 = 0

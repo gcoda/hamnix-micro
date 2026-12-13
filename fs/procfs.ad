@@ -69,7 +69,7 @@ from kernel.prof import prof_render
 from drivers.tty.console import con_rx_bytes, con_rx_irqs, con_rx_dropped, con_ring_max, con_throttles, con_hw_overruns, con_hw_errors, con_hw_lost, con_hw_resyncs, con_wire_sessions, con_wire_timeouts, con_wire_orphans, con_mode, con_echo_squelches, con_echo_dropped, ec_on, ec_muted, con_echo_unmutes, con_echo_mute_drops, con_squelch_drops, con_line_drops, con_ec_overflow, console_ec_clock
 from drivers.tty.conmux import mux_on, mux_sessions, mux_errors, mux_leave_drops, mux_last_end, mux_frames_in, mux_frames_out
 from kernel.print import kmsg_held_total, kmsg_lost_total
-from fs.norfs import nf_nsect, nf_D, nf_avail
+from fs.norvfs import nv_df
 from fs.p9c import P9Conn, p9c_conn, p9_live, p9_waited
 from fs.tmpfs import tmpfs_file_cap
 from board.config import P9C_MAX, P9C_TAGS
@@ -616,12 +616,31 @@ def _render_mounts(b: Ptr[PBuf]):
     pb_s(b, "proc          /proc        proc   rw\n")
     if proc_fat_mounted != 0:
         pb_s(b, "sd0           /sd          vfat   rw\n")
-    if proc_flash_mounted != 0:
-        pb_s(b, "flash0        /n/flash     norfs  rw  ")
-        pb_u(b, cast[uint64](nf_nsect) * cast[uint64](nf_D) / 1024, 0, 32)
-        pb_s(b, "K, free ")
-        pb_u(b, cast[uint64](nf_avail()) / 1024, 0, 32)
-        pb_s(b, "K\n")
+    _mounts_hm(b)
+
+
+# The flash's and the card's lines (fs/norvfs.ad nv_df).
+@noinline
+def _mounts_hm(b: Ptr[PBuf]):
+    tot: uint64 = 0
+    fr: uint64 = 0
+    k: uint32 = nv_df(0, &tot, &fr)
+    if proc_flash_mounted != 0 and k != 0:
+        if k == 2:
+            _df_line(b, "flash0        /n/flash     hmfs   rw  ", tot, fr)
+        else:
+            _df_line(b, "flash0        /n/flash     norfs  rw  ", tot, fr)
+    if nv_df(1, &tot, &fr) != 0:
+        _df_line(b, "card0         /n/card      hmfs   rw  ", tot, fr)
+
+
+@noinline
+def _df_line(b: Ptr[PBuf], head: Ptr[uint8], tot: uint64, fr: uint64):
+    pb_s(b, head)
+    pb_u(b, tot / 1024, 0, 32)
+    pb_s(b, "K, free ")
+    pb_u(b, fr / 1024, 0, 32)
+    pb_s(b, "K\n")
 
 
 def _cl(b: Ptr[PBuf], label: Ptr[uint8], v: uint64):

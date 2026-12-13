@@ -16,7 +16,13 @@
 # driver: register_blockdev() with two other functions.
 #
 # No cache: a RAM disk does not need one, and an SD driver should bring its
-# own policy.  Calls are serialised by the file-system lock of the caller.
+# own policy.  Each read and write is made between blk_lock_fn and
+# blk_unlock_fn when fs/hvfs.ad has set them (2026-12-13: a mutex of its
+# own, innermost of all locks): two file systems use the card at once since
+# then, the FAT under fs/hvfs.ad's lock and hmfs in a file on it under
+# fs/norvfs.ad's (docs/fs.md), and one command to the card must end before
+# the next begins.  (Not a mutex here: images without the scheduler import
+# this file.)
 
 from kernel.rt import rt_memcpy
 
@@ -92,13 +98,28 @@ def _blk_ok(slot: int32, lba: uint64, count: uint64) -> uint32:
 # Reads and writes that failed, on any device: the file system above asks
 # the board whether the card is still there when this has moved.
 blk_io_errors: uint32 = 0
+blk_lock_fn: Fn[int32]
+blk_unlock_fn: Fn[int32]
+blk_lock_set: uint32 = 0
+
+
+def _blk_enter():
+    if blk_lock_set != 0:
+        blk_lock_fn()
+
+
+def _blk_leave():
+    if blk_lock_set != 0:
+        blk_unlock_fn()
 
 
 def blk_read_sectors(slot: int32, lba: uint64, count: uint64, buf: Ptr[uint8]) -> int32:
     if _blk_ok(slot, lba, count) == 0:
         return -1
+    _blk_enter()
     blkdevs[slot].rd_sectors = blkdevs[slot].rd_sectors + count
     r: int32 = blkdevs[slot].read(lba, count, cast[uint64](buf))
+    _blk_leave()
     if r != 0:
         blk_io_errors = blk_io_errors + 1
     return r
@@ -107,8 +128,10 @@ def blk_read_sectors(slot: int32, lba: uint64, count: uint64, buf: Ptr[uint8]) -
 def blk_write_sectors(slot: int32, lba: uint64, count: uint64, buf: Ptr[uint8]) -> int32:
     if _blk_ok(slot, lba, count) == 0:
         return -1
+    _blk_enter()
     blkdevs[slot].wr_sectors = blkdevs[slot].wr_sectors + count
     r: int32 = blkdevs[slot].write(lba, count, cast[uint64](buf))
+    _blk_leave()
     if r != 0:
         blk_io_errors = blk_io_errors + 1
     return r

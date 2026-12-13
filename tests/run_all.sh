@@ -1601,6 +1601,13 @@ grep -E '^(INFO|FAIL|--)' $B/fstest.txt | sed 's/^/[test] flash: /'
 bash tests/hmfs/run.sh $B $MACHINE > $B/hmtest.log 2>&1; frc=$?
 grep -E '^(INFO|FAIL|--)' $B/hmtest.txt | sed 's/^/[test] hmfs: /'
 [ $frc -eq 0 ] && ok "hmfs: over the flash and card models: $(grep -c '^PASS ' $B/hmtest.txt) checks, among them $(sed -n 's/^INFO   power cuts: //p' $B/hmtest.txt | awk '{s+=$1} END{print s}') power cuts" || { bad "hmfs: the file system test"; tail -5 $B/hmtest.log; }
+# ... and in the running system: the card's /sd/hamnix.fs at /n/card across
+# emulator runs, read on the PC by tools/hmfs.py; the emulator stopped dead
+# while it writes (tests/hmfs/card_session.py).
+python3 -I tests/hmfs/card_session.py $B $MACHINE > $B/hmfs-card.txt 2>&1; hcrc=$?
+grep -v ' ok: ' $B/hmfs-card.txt | sed 's/^/[test] /'
+nhc="$(grep -c '^\[hmfs\] ok: ' $B/hmfs-card.txt)"
+[ $hcrc -eq 0 ] && ok "hmfs: the card's /n/card in the running system: $nhc checks" || bad "hmfs: the card's /n/card: status $hcrc ($B/hmfs-card.txt)"
 # The shell, 9P and tools/norfs.py, with the chip's content carried from
 # one emulator run to the next (tests/flash/session.py).
 python3 -I tests/flash/session.py $B $MACHINE > $B/flash-session.txt 2>&1; frc=$?

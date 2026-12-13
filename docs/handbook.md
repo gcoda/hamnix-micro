@@ -1363,7 +1363,8 @@ while it runs: [`shell-memory.md`](shell-memory.md), section 6).
   or https since 2026-12-13 (TLS 1.3, [`net.md`](net.md) 2c), a directory
   served read-only; with them the ssh server takes `scp` and
   `sftp` from a PC: [`net.md`](net.md) 2b), `sleep
-  setdate halt suspend idlestat mkflashfs exportfs help` (`date` shows and
+  setdate halt suspend idlestat mkflashfs exportfs help`, `mkhmfs` and `fsck`
+  (2026-12-13: the card's power-safe `/n/card`, [`fs.md`](fs.md)) (`date` shows and
   sets the clock in the zone, `sntp` sets it from a server, `ls -l` shows
   dates: section 8.8), and since
   2026-12-01 `uptime` (`12:00:05 UTC up 1 day, 21:42, 3 processes, idle
@@ -2488,6 +2489,7 @@ this board. Words instead of a letter say what the situation is.
 | Data cache on, RAM write-back (2026-12-03) | – | – | M (a model of the M7's cache registers: the enable and clean sequences); never on the board | – (no cache) |
 | Programs from any file system: the board note, `/sd/bin` on `PATH`, refusal with a reason (2026-12-03) | E (the RAM-disk card) | E | E in QEMU with its memory (card, `/tmp`, installed with `cp`) | E (`/tmp`); see [`boards/feather-nrf52840.md`](boards/feather-nrf52840.md) for the board |
 | Files on flash: norfs at `/n/flash`, `/dev/flash`, `mkflashfs` | E (RAM chip model, power cuts at every write) | E | M, E since 2026-12-12 (the chip's last 252 KB: the driver and the code that programs the chip against a model of FlexSPI1 and the chip, the kit's image with `/etc` on it across restarts: [`flash.md`](flash.md) section 10); never on the board | M (QSPI register model), E (Renode with this tree's chip model), **H** with the build before the merge into 0.8 (`5ed0536`): format, persistence across resets and a reflash, 360 rewrites, a full device; a real power cut during a write not tried |
+| hmfs ([`fs.md`](fs.md)): the card's `/sd/hamnix.fs` at `/n/card`, `mkhmfs`, `fsck`, `mkflashfs -t hmfs` | E (flash and card models, power cuts at every write; the card across runs, the emulator stopped dead mid-write) | E | builds (kernel text +47 KB); never on the board | – |
 | FAT at `/sd` | E (RAM disk) | E | M (QEMU's own SD models); **H** 2026-12-11 (a 32 GB card read and written) | – |
 | Directories removed on the card (`rmdir`, `rm -r`), FSInfo's free count kept (2026-12-12) | E (`tests/sd/rmdir_card.py`: fsck.fat without a word) | E | the same code; not on the board | – |
 | A card pulled, put in, changed while running (2026-12-12) | E (`tests/sd/swap_card.py`: the RAM disk as a socket, changed through QEMU's debugger port) | E | M (the SD driver against QEMU's SD card model: eject and change of medium); not on the board | – |

@@ -623,6 +623,44 @@ def fat_lookup(name: Ptr[char], out_cluster: Ptr[uint64],
         start = cast[uint64](nxt)
 
 
+# Where file `name`'s bytes are on the device, as runs of whole sectors:
+# up to `max` runs (first sector, sectors) into lba[] and cnt[], from the
+# start of the file, together covering its size rounded up to a cluster.
+# The number of runs; 0: no such file (or empty); -1: more than `max` runs,
+# or a chain that is broken or ends before the size says.  For a file that
+# another file system lives in (fs/norvfs.ad: the card's hamnix.fs): its
+# sectors are then read and written in place, and the FAT and the
+# directory entry are never written for it.
+def fat_extents(name: Ptr[char], lba: Ptr[uint64], cnt: Ptr[uint64], max: uint32, size: Ptr[uint64]) -> int32:
+    first: uint64 = 0
+    sz: uint64 = 0
+    if fat_lookup(name, &first, &sz) == 0 or sz == 0 or first < 2:
+        return 0
+    size[0] = sz
+    bytes_per_clu: uint64 = fat_sectors_per_clu * SECTOR_SIZE
+    need: uint64 = (sz + bytes_per_clu - 1) / bytes_per_clu
+    hops: uint64 = _fat_chain_cap()
+    n: uint32 = 0
+    cl: uint64 = first
+    got: uint64 = 0
+    while got < need:
+        if cl < 2 or _is_end_of_chain(cast[uint32](cl)) != 0:
+            return -1
+        s: uint64 = _cluster_to_lba(cl)
+        if n > 0 and lba[n - 1] + cnt[n - 1] == s:
+            cnt[n - 1] = cnt[n - 1] + fat_sectors_per_clu
+        else:
+            if n == max:
+                return -1
+            lba[n] = s
+            cnt[n] = fat_sectors_per_clu
+            n = n + 1
+        got = got + 1
+        if got < need:
+            cl = cast[uint64](_fat_next_checked(cl, &hops))
+    return cast[int32](n)
+
+
 # --- file read (FAT chain walk) -----------------------------------
 
 def fat_read(first_cluster: uint64, file_size: uint64,
