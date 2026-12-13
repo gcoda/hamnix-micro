@@ -260,7 +260,8 @@ server, the device's own name (`sysname`), ndb's other files and its
 
 ## 2b. Moving files and talking to the web: hget, scp and sftp, httpd
 
-Since 2026-12-12. Emulator-tested only (`tests/net/web_test.py`).
+Since 2026-12-12. Emulator-tested only (`tests/net/web_test.py`; https:
+`tests/net/tls_test.py`, section 2c).
 
 ### hget
 
@@ -268,6 +269,7 @@ Since 2026-12-12. Emulator-tested only (`tests/net/web_test.py`).
 hamsh$ hget http://192.168.7.1:8000/notes.txt
 hamsh$ hget http://pc/music/song.mp3 -o /sd/music/song.mp3
 hamsh$ hget -v http://example.org/          # the answer's status line and headers on standard error
+hamsh$ hget https://example.org/ -o /tmp/index.html       # TLS 1.3, section 2c
 ```
 
 Plan 9's `hget`: one HTTP/1.1 `GET` through `/net` (`user/progs/hget.ad`).
@@ -280,13 +282,12 @@ beside the page; five at most). Any answer that is not 2xx prints its status lin
 standard error, writes no body and ends with status 1; so does a body
 that ends before its announced length (what came is written).
 
-**https is refused, in words**: `hget: https://...: https is not possible
-here: this system has no TLS, so it can neither check a server's
-certificate nor encrypt the call (http:// URLs only)`, also when a
-redirect leads there; no call is made. There is no TLS anywhere in the
-tree, and none was written for this. Most of today's web is https only:
-hget reaches what a PC on the link serves (`python3 -m http.server`),
-devices on a local network, and the few sites that still answer http.
+**https** goes through TLS 1.3 since 2026-12-13 (section 2c): `hget
+https://HOST/PATH` checks the server's certificate against the roots in
+`/etc/ssl/cert.pem`, the host name and the clock, and refuses in words
+when any of it fails; there is no switch to skip the check. A redirect
+may lead from http to https and back. `-v` also says the cipher, how long
+the handshake took and, at the end, how many bytes came in how long.
 Not done either: cookies, authentication, compression, proxies, `POST`.
 
 ### scp and sftp: the device's ssh server takes files
@@ -369,9 +370,155 @@ call (`Connection: close`).
   modes existed (`chmod 644` them). `httpd -o DIR` stays the host owner,
   as other listeners do, and serves what the owner can read below DIR:
   `listen tcp 80 raw /bin/httpd -o /sd/www` for a site on the card.
-* **Not there**: TLS (what it serves is readable on the network path),
-  authentication, ranges, compression, a log, virtual hosts, keep-alive.
+* **Not there**: TLS (what it serves is readable on the network path;
+  lib/tls is a client only), authentication, ranges, compression, a log, virtual hosts, keep-alive.
   netd has four listeners in all.
+
+## 2c. TLS 1.3: lib/tls, hget https://
+
+Since 2026-12-13. **Emulator-tested only** (`tests/net/tls_test.py`, the
+known-answer tests below); the same code was run on this PC against
+example.com, www.google.com, letsencrypt.org, github.com and
+www.cloudflare.com with Debian's root bundle (the PC build of the tests,
+through a local relay), never on a board.
+
+A TLS 1.3 client (RFC 8446) in `lib/tls/tls.ad`, the certificate checks in
+`lib/tls/x509.ad`; `hget` is its first user, and any program can call it
+over a NetConn of `lib/net/dial.ad` or any other byte stream (two
+functions, read and write, are handed to `tls_init`):
+
+```
+from lib.tls.tls import Tls, tls_init, tls_handshake, tls_read, tls_write, tls_close, tls_clock, tls_roots, tls_net_rd, tls_net_wr, tls_err
+t: Tls                                         # about 32 KB: a global
+net_dial(&c, "tcp!example.org!https")
+tls_init(&t, cast[uint64](&c), tls_net_rd, tls_net_wr)
+if tls_handshake(&t, "example.org", tls_clock(), tls_roots()) < 0:
+    ... tls_err says why ...
+tls_write(&t, buf, n) ; tls_read(&t, buf, n) ; tls_close(&t)
+```
+
+**What it speaks.** TLS 1.3 only (a server with nothing newer than 1.2
+gets "the server does not speak TLS 1.3"). Key exchange X25519 only; a
+server without it answers handshake_failure, and one that asks for another
+group with a HelloRetryRequest is refused in words. Ciphers
+TLS_CHACHA20_POLY1305_SHA256, offered first because it is the faster one on
+a processor without AES instructions, and TLS_AES_128_GCM_SHA256, which
+every TLS 1.3 server must have. The server's signature: ECDSA P-256 or
+P-384, RSA-PSS (RSA keys of 1024 to 4096 bits) or Ed25519. The name is
+sent (SNI) unless it is an address. No session resumption, no 0-RTT, no
+ALPN (HTTP/1.1 is what the server assumes), no client certificate (a server
+that asks for one gets an empty Certificate, which most accept).
+NewSessionTicket is passed over; KeyUpdate is followed. The end of a call
+without TLS's close_notify is reported (`t.unclean`): hget then fails a
+body that runs to the end of the call, since it may have been cut.
+
+**The certificate check is not optional.** The server's chain must lead,
+each certificate signed by the next (names equal byte for byte), to a root
+in the roots file; the server may send the root too. Every certificate in
+the chain, the root included, must be valid at the clock's time; each
+signer must be a CA (basicConstraints) allowed to sign certificates
+(keyUsage, when present) and within its path length; the server's
+certificate must name the host in its subjectAltName (a DNS name, one
+leftmost `*` label at most, which matches one label; or the address, for
+`https://192.168.7.1/`; the common name is not looked at, as browsers no
+longer do) and, if it has an extKeyUsage, allow serverAuth. An unknown
+critical extension fails a certificate; name constraints are among them
+(they are not checked here, so a CA limited by them is not trusted).
+Signatures on certificates: RSA PKCS#1 v1.5 with SHA-256/384/512, ECDSA
+P-256 and P-384 with SHA-256/384/512, Ed25519; SHA-1 and MD5 are refused.
+What is said when it fails, as hget prints it:
+
+```
+hget: https://...: TLS: the certificate is not for 192.168.7.1: it names other.example, *.other.example
+hget: https://...: TLS: expired.test's certificate expired on 2026-12-12
+hget: https://...: TLS: unknown certificate authority: Unknown Root is not in /etc/ssl/cert.pem
+hget: https://...: TLS: bad signature: ec.test's certificate is not signed by Test Intermediate
+hget: https://...: the clock is not set, and https needs it to check the server's certificate (set it: date -s, or sntp SERVER)
+hget: https://...: TLS: no trust roots: /etc/ssl/cert.pem cannot be read (docs/net.md, TLS: how to put a root bundle there)
+```
+
+Not done: revocation (CRL, OCSP, stapling), RSA-PSS signatures on
+certificates (rare on the web), name constraints, P-521, AES-256-GCM.
+
+**The roots: `/etc/ssl/cert.pem`.** Read when a call is checked, never
+compiled in: PEM certificates, any number, any text between them (the
+name is OpenSSL's default file, as on the BSDs, Alpine and macOS). None
+is in this tree. The usual set is Mozilla's, as the curl project extracts
+it from Firefox's source: <https://curl.se/docs/caextract.html>,
+`cacert.pem`, licensed under the Mozilla Public License 2.0 (as the file's
+own header says). About 145 roots, 225 KB. To put it on the device over
+the USB network, from the PC:
+
+```
+pc$ curl -O https://curl.se/ca/cacert.pem
+hamsh$ mkdir /sd/ssl                                       # the card has room
+pc$ scp cacert.pem hamnix@192.168.7.2:/sd/ssl/cert.pem
+hamsh$ mkdir /etc/ssl ; bind /sd/ssl /etc/ssl              # (a line for /n/flash/etc/hamsh.rc)
+```
+
+or onto the flash /etc (the Teensy's is 252 KB in all, so the whole bundle
+hardly fits): only the roots one uses, cut out of the file with any
+editor, `scp`'d to `/etc/ssl/cert.pem` (a file whose directory is on the
+flash stays across a restart: `mkdir /n/flash/etc/ssl` first,
+[`flash.md`](flash.md), "The convention"). Most of the web is under few roots: ISRG Root X1 and X2 (Let's
+Encrypt), the GTS roots (Google), DigiCert Global Root G2, USERTrust RSA and
+ECC, Amazon Root CA 1. The file is read in one pass per call (each root
+decoded and compared with the chain's issuers); with the whole bundle on
+the card that is about 225 KB read per handshake.
+
+**Records and memory.** A server may send records of 16 KB; the client
+asks for 4 KB ones (max_fragment_length 2^12, RFC 6066, and
+record_size_limit 4097, RFC 8449), which OpenSSL's servers take (`hget -v`
+says "records of at most 4 KB" when the server did) and most big sites do
+not, so the receive buffer stays at the full 16 KB + 261 and the buffer for
+the server's handshake messages at 12 KB (a certificate chain longer than
+that is refused in words). What is sent goes in records of at most 2 KB.
+A `Tls` is 32.9 KB, mostly those two buffers; with the certificate code's
+4 KB for one root at a time and the big-number contexts (3.1 KB), hget's
+data went from 5.6 KB to 50.3 KB and its code from 10.7 KB to 57.9 KB
+(the Teensy build, `-Os`; on the QEMU board, `-O2`, 16.8 KB to 88.3 KB).
+Its stack: at most 6.1 KB measured (an Ed25519 server: TweetNaCl's
+verification), within the 8 KB every program has. The crypto: AES is
+BearSSL's constant-time bitsliced code (no table indexed by a secret),
+GHASH constant-time; ChaCha20-Poly1305 and X25519 as ssh has them; RSA and
+ECDSA verify public values only and are not constant-time. The client's
+random values come from lib/crypto/rand.ad (section 7), seeded as ssh's
+are, its seed file `/etc/ssl/seed`.
+
+**Speed.** In the emulator with one instruction per nanosecond (QEMU
+`-icount shift=0`, the Cortex-M7 board's build): a whole handshake costs
+about 50 million instructions with an RSA-2048 server certificate, 55
+million with P-256 under an RSA intermediate, 77 million with P-384 under
+an RSA-4096 root, 81 million with Ed25519 (X25519 twice and Ed25519's
+verification are TweetNaCl's, the slow part). At the Teensy's 600 MHz and
+about one instruction per cycle that is roughly 0.1 to 0.15 s per
+handshake, estimated, not measured. The data: about 270 instructions per
+byte over AES-128-GCM, 80 over ChaCha20-Poly1305 (200 KB: 68 and 30
+million, plain http 14 million), so about 2 MB/s and 7 MB/s of the
+processor at 600 MHz, more than the full-speed USB link carries.
+
+**Tests.** `tests/net/tls_test.py` (`make test` and `make test-m4`,
+section 11k): OpenSSL's `s_server` on this PC with certificates the test
+makes each run (`tests/net/tlspki.py`: two roots of its own, an RSA
+intermediate, P-256, RSA, P-384 and Ed25519 server keys, and each way a
+certificate can be wrong); hget fetches through each, by address, by a
+name of `/etc/ndb` and by a wildcard, through a server with only AES-GCM
+and one with only ChaCha20, 200 KB compared with the same file over http,
+a server that asks for a client certificate, a redirect from http to
+https; and is refused, in words, by a certificate for another name, an
+expired one, one not yet valid, one from an unknown CA, one with a bad
+signature, one signed by a certificate that is not a CA, a TLS 1.2-only
+server, a server without X25519, and without the clock or the roots
+file. Known answers (`lib/tls/tlskat.ad`, generated by
+`tests/crypto/gentlskat.py`; on the PC in `tests/crypto/host.sh`, on the
+device in `cryptotest`): FIPS 197 AES, AES-GCM (McGrew and Viega's test
+case 4 and every length to 70), RFC 8439's ChaCha20-Poly1305, SHA-384,
+RFC 4231 HMAC, RFC 5869 HKDF, ECDSA P-256 and P-384 and RSA PKCS#1 and PSS
+(2048 to 4096 bits) made with OpenSSL, each with a changed copy that must
+fail, and **RFC 8448's 1-RTT trace**: the shared secret, every secret of
+the key schedule, the traffic keys, the server's encrypted flight opened,
+its RSA-PSS CertificateVerify and Finished checked, the client's Finished,
+the application records of both sides opened and a replayed one refused.
 
 ## 3. /etc/net.conf
 
@@ -636,8 +783,9 @@ changes with every run.
 
 | lane | what |
 |--|--|
-| `make test` (section 2) | the crypto's known-answer tests on the PC (`tests/crypto/host.sh`: lib/crypto compiled by Adder's LLVM lane for x86-64; RFC 6234, 7748, 8032, 8439 vectors and an OpenSSH packet, generated against OpenSSL; for TLS, lib/tls/tlskat.ad: FIPS 197 AES, AES-GCM, RFC 8439's AEAD, SHA-384, RFC 4231 HMAC, RFC 5869 HKDF, ECDSA P-256 and P-384, RSA PKCS#1 and PSS up to 4096 bits); TweetNaCl's files as recorded |
+| `make test` (section 2) | the crypto's known-answer tests on the PC (`tests/crypto/host.sh`: lib/crypto compiled by Adder's LLVM lane for x86-64; RFC 6234, 7748, 8032, 8439 vectors and an OpenSSH packet, generated against OpenSSL; for TLS, lib/tls/tlskat.ad: FIPS 197 AES, AES-GCM, RFC 8439's AEAD, SHA-384, RFC 4231 HMAC, RFC 5869 HKDF, ECDSA P-256 and P-384, RSA PKCS#1 and PSS up to 4096 bits, and RFC 8448's trace, section 2c); TweetNaCl's files as recorded |
 | `make test-m4` (section 8) | `cryptotest`, the whole known-answer set, TLS's too, in the shell session on QEMU's Cortex-M4F |
+| `make test`, `make test-m4` (section 11k) | `tests/net/tls_test.py`: hget https:// against OpenSSL's s_server (section 2c) |
 | `make test-nrf52` | `tests/nrf52/net_test.py` in Renode: the Feather image, frames through the USB controller model (ARP, ping, DHCP, a reset for a closed port, two calls at once into `nc -l` with a lost segment and two out of order, a call out with retransmission against a small window and MSS, UDP both ways, ping from the device, `/net`'s files; names: the script is the DNS server on 192.168.7.1, with A answers, NXDOMAIN and silence: `/etc/ndb`, `csquery`, `dnsquery`, the cache, `nc new.test hm-echo` and `ping pc`; 51 checks); `usb_fn_test.py` with netd in pingd's place. The same script runs against the Teensy's image (`make test-teensy`, step `usbsys`). It never reaches a real network |
 | `make test-nrf52`, `make test-teensy` | `/dev/random`: two reads through Renode's RNG model (`renode_robot`); the TRNG driver against a register model in `tests/imxrt/drvtest.sh` (six checks: set-up, word order, a block boundary, continuing a block, ERR, a dead TRNG) |
 | the device | `ssh -T`: one vector of each primitive, and their times |

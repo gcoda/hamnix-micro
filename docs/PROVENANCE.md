@@ -226,16 +226,23 @@ place.
   loop of aes_ct_ctr.c and src/hash/ghash_ctmul32.c, function for function,
   read from BearSSL's git (gitweb, HEAD of 2026-12-13). The MIT licence is
   compatible with this tree's AGPL-3.0-or-later.
-* lib/crypto/bn.ad, rsa.ad, ecdsa.ad, hkdf.ad, and ChaCha20-Poly1305's
-  AEAD and SHA-384 added to chacha.ad and sha2.ad: written from RFC 8017
-  (RSA), 5869 (HKDF), 2104 (HMAC), 8439 (the AEAD), FIPS 186-4 and SEC 1
-  (ECDSA; the curve formulas from the Explicit-Formulas Database,
-  "dbl-2001-b" and "add-2007-bl"), FIPS 180-4 (SHA-384) and Koc, Acar and
-  Kaliski's paper on Montgomery multiplication. No code copied.
+* lib/crypto/bn.ad, rsa.ad, ecdsa.ad, hkdf.ad, lib/tls/tls.ad, x509.ad, and
+  ChaCha20-Poly1305's AEAD and SHA-384 added to chacha.ad and sha2.ad:
+  written from RFC 8446 (TLS 1.3), 5280 (X.509), 6125 (names), 8017
+  (RSA), 5869 (HKDF), 2104 (HMAC), 8439 (the AEAD), 6066 and 8449 (record
+  sizes), FIPS 186-4 and SEC 1 (ECDSA; the curve formulas from the
+  Explicit-Formulas Database, "dbl-2001-b" and "add-2007-bl"), FIPS 180-4
+  (SHA-384) and Koc, Acar and Kaliski's paper on Montgomery
+  multiplication. No code copied. H. Hinnant's public-domain
+  days_from_civil and civil_from_days algorithms (the dates of
+  certificates) are written out from their description.
 * The known answers (lib/tls/tlskat.ad, made by tests/crypto/gentlskat.py):
-  FIPS 197, McGrew and Viega's GCM test case 4, RFC 8439 2.8.2, RFC 4231
-  and RFC 5869 A.1, checked against OpenSSL through Python's `cryptography`;
-  the signatures made from fixed seeds and checked with it.
+  FIPS 197, McGrew and Viega's GCM test case 4, RFC 8439 2.8.2, RFC 4231,
+  RFC 5869 A.1 and the values of RFC 8448's section 3 trace, checked
+  against OpenSSL through Python's `cryptography` where it can compute
+  them; the signatures made from fixed seeds and checked with it.
+* No trust roots are in the tree; net.md 2c says where to get Mozilla's
+  (curl's cacert.pem, MPL-2.0) and how to put them on a device.
 
 ## The Teensy 4.1's USB device controller (2026-12-04)
 

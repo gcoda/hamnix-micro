@@ -17,24 +17,31 @@
 # beside the page's; five at most).  An answer that is not 2xx prints its
 # status line on standard error, no body, status 1.
 #
-# What it refuses, in so many words: https:// (there is no TLS in this
-# system: nothing can check a server's certificate or encrypt the call),
-# also when a redirect leads there; any other scheme; a body that ends
-# before its announced length (status 1; what came is written).
+# https:// goes through TLS 1.3 (lib/tls/tls.ad; docs/net.md, "TLS"): the
+# server's certificate is checked against the roots in /etc/ssl/cert.pem
+# and the host name, with the clock; there is no way to skip that.  It
+# refuses, in so many words: an https URL while the clock is not set or
+# when the check fails; any other scheme; a body that ends before its
+# announced length (status 1; what came is written), and over https one
+# that ends with the call but without TLS's close_notify (it may be cut).
 # No cookies, no authentication, no compression (none is asked for), no
 # proxy, no HTTP/2.
 
 from lib.net.dial import NetConn, net_dial, net_read, net_write, net_close, net_err
+from lib.tls.tls import Tls, tls_init, tls_handshake, tls_read, tls_write, tls_close, tls_clock, tls_net_rd, tls_net_wr, tls_err, tls_roots
 
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open_write(path: Ptr[uint8]) -> int32
 extern def sys_close(fd: int32) -> int32
+extern def hmicro_ticks_us() -> uint64
 
 HG_REDIRECTS: uint32 = 5
 HG_URL: uint32 = 512                # the longest URL (and Location) taken
 HG_LINE: uint32 = 1024              # the longest header line looked at (longer ones are skipped whole)
 
 c: NetConn
+t: Tls
+secure: uint32 = 0                  # this URL is https
 rb: Array[2048, uint8]              # what came from the server and was not used yet
 rn: uint32 = 0
 rp: uint32 = 0
@@ -46,8 +53,9 @@ port: Array[8, uint8]
 path: Array[512, uint8]
 line: Array[1024, uint8]
 loc: Array[512, uint8]
-ab: Array[300, uint8]
+ab: Array[1024, uint8]             # the request
 verbose: uint32 = 0
+nbody: uint32 = 0                   # bytes of the body written
 outfd: int32 = 1
 
 
@@ -60,6 +68,19 @@ def slen(s: Ptr[uint8]) -> uint32:
 
 def say(s: Ptr[uint8]):
     sys_write(2, s, cast[uint64](slen(s)))
+
+
+def saynum(v: uint32):
+    ms: Array[12, uint8]
+    k: uint32 = 11
+    ms[k] = 0
+    while True:
+        k = k - 1
+        ms[k] = cast[uint8](48 + v % 10)
+        v = v / 10
+        if v == 0:
+            break
+    say(&ms[k])
 
 
 def fail(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
@@ -95,12 +116,21 @@ def starts(s: Ptr[uint8], w: Ptr[uint8]) -> uint32:
     return i
 
 
-# The next byte from the server, or -1 at the end (or an error: reof 2).
+# The next byte from the server, or -1 at the end (or an error: reof 2; the
+# end of a TLS call without close_notify: reof 3).
 def getb() -> int32:
     if rp == rn:
         if reof != 0:
             return -1
-        r: int64 = net_read(&c, &rb[0], 2048, 0)
+        r: int64 = 0
+        if secure != 0:
+            r = tls_read(&t, &rb[0], 2048)
+            if r == 0 and t.unclean != 0:
+                r = -1
+                reof = 3
+                return -1
+        else:
+            r = net_read(&c, &rb[0], 2048, 0)
         if r <= 0:
             reof = 1
             if r < 0:
@@ -144,6 +174,7 @@ def put_out(p: Ptr[uint8], n: uint32) -> int32:
         if w <= 0:
             return -1
         done = done + cast[uint32](w)
+    nbody = nbody + n
     return 0
 
 
@@ -207,14 +238,28 @@ def copy_chunked() -> int32:
     return 0
 
 
-# Split `url` into host (as the Host header has it), hname, port, path.
-# 0; 1 not http; 2 https; 3 no host or too long.
+def send(p: Ptr[uint8], n: uint32) -> int64:
+    if secure != 0:
+        return tls_write(&t, p, n)
+    return net_write(&c, p, n)
+
+
+def hangup():
+    if secure != 0:
+        tls_close(&t)
+    net_close(&c)
+
+
+# Split `url` into host (as the Host header has it), hname, port, path,
+# and secure.  0; 1 neither http nor https; 3 no host or too long.
 def split_url() -> int32:
-    if starts(&url[0], "https://") != 0:
-        return 2
+    secure = 0
     i: uint32 = starts(&url[0], "http://")
     if i == 0:
-        return 1
+        i = starts(&url[0], "https://")
+        if i == 0:
+            return 1
+        secure = 1
     h: uint32 = 0
     while url[i] != 0 and url[i] != 47 and url[i] != 63 and url[i] != 35:
         if h + 1 >= 256:
@@ -234,6 +279,11 @@ def split_url() -> int32:
     port[0] = 56                        # "80"
     port[1] = 48
     port[2] = 0
+    if secure != 0:
+        port[0] = 52                    # "443"
+        port[1] = 52
+        port[2] = 51
+        port[3] = 0
     if k < h:
         pn: uint32 = 0
         k = k + 1
@@ -263,7 +313,7 @@ def split_url() -> int32:
 
 def cat(o: uint32, s: Ptr[uint8]) -> uint32:
     i: uint32 = 0
-    while s[i] != 0 and o + 1 < 300:
+    while s[i] != 0 and o + 1 < 1024:
         ab[o] = s[i]
         o = o + 1
         i = i + 1
@@ -274,27 +324,29 @@ def cat(o: uint32, s: Ptr[uint8]) -> uint32:
 # The Location of a redirect (in loc) becomes the new url.  0, or -1 when
 # it does not fit.
 def follow() -> int32:
-    t: Array[512, uint8]
+    u: Array[512, uint8]
     o: uint32 = 0
     if starts(&loc[0], "http://") != 0 or starts(&loc[0], "https://") != 0:
         o = 0                           # a full URL: taken as it is
     elif loc[0] == 47 and loc[1] == 47:
-        t[0] = 104                      # "//host/path": the same scheme, http
-        t[1] = 116
-        t[2] = 116
-        t[3] = 112
-        t[4] = 58
-        o = 5
+        pre0: Ptr[uint8] = "http:"         # "//host/path": the same scheme
+        if secure != 0:
+            pre0 = "https:"
+        while pre0[o] != 0:
+            u[o] = pre0[o]
+            o = o + 1
     else:
-        # "http://" host, then the Location's path, or the page's
+        # the scheme and host, then the Location's path, or the page's
         # directory and the Location's name
         pre: Ptr[uint8] = "http://"
+        if secure != 0:
+            pre = "https://"
         while pre[o] != 0:
-            t[o] = pre[o]
+            u[o] = pre[o]
             o = o + 1
         k: uint32 = 0
         while host[k] != 0:
-            t[o] = host[k]
+            u[o] = host[k]
             o = o + 1
             k = k + 1
         if loc[0] != 47:
@@ -308,26 +360,26 @@ def follow() -> int32:
             while k <= last:
                 if o + 1 >= 512:
                     return -1
-                t[o] = path[k]
+                u[o] = path[k]
                 o = o + 1
                 k = k + 1
     k2: uint32 = 0
     while loc[k2] != 0:
         if o + 1 >= 512:
             return -1
-        t[o] = loc[k2]
+        u[o] = loc[k2]
         o = o + 1
         k2 = k2 + 1
-    t[o] = 0
+    u[o] = 0
     k2 = 0
     while k2 <= o:
-        url[k2] = t[k2]
+        url[k2] = u[k2]
         k2 = k2 + 1
     return 0
 
 
 def usage() -> int32:
-    say("usage: hget [-v] URL [-o FILE]   (http:// only: this system has no TLS)\n")
+    say("usage: hget [-v] URL [-o FILE]   (http:// and https://)\n")
     return 1
 
 
@@ -361,10 +413,13 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     hops: uint32 = 0
     while True:
         su: int32 = split_url()
-        if su == 2:
-            return fail(&url[0], ": https is not possible here: this system has no TLS, so it can neither check a server's certificate nor encrypt the call (http:// URLs only)")
         if su == 1:
-            return fail(&url[0], ": not an http:// URL")
+            return fail(&url[0], ": not an http:// or https:// URL")
+        now: int64 = 0
+        if secure != 0:
+            now = tls_clock()
+            if now == 0:
+                return fail(&url[0], ": the clock is not set, and https needs it to check the server's certificate (set it: date -s, or sntp SERVER)")
         if su != 0:
             return fail(&url[0], ": no host name in the URL (http://HOST[:PORT]/PATH), or it is too long")
         o: uint32 = cat(0, "tcp!")
@@ -373,16 +428,33 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         o = cat(o, &port[0])
         if net_dial(&c, &ab[0]) < 0:
             return fail3(&hname[0], ": ", &net_err[0])
-        # the request
+        if secure != 0:
+            tls_init(&t, cast[uint64](&c), tls_net_rd, tls_net_wr)
+            j0: uint64 = hmicro_ticks_us()
+            if tls_handshake(&t, &hname[0], now, tls_roots()) < 0:
+                hangup()
+                return fail3(&url[0], ": TLS: ", &tls_err[0])
+            if verbose != 0:
+                say("hget: TLS 1.3, ")
+                if t.suite == 0x1301:
+                    say("TLS_AES_128_GCM_SHA256")
+                else:
+                    say("TLS_CHACHA20_POLY1305_SHA256")
+                say(", the certificate checked against ")
+                say(tls_roots())
+                if t.plimit != 0:
+                    say(", records of at most 4 KB")
+                say(", handshake ")
+                saynum(cast[uint32]((hmicro_ticks_us() - j0) / 1000))
+                say(" ms\n")
+        # the request, in one piece (one TLS record)
         o = cat(0, "GET ")
-        net_write(&c, &ab[0], o)
-        net_write(&c, &path[0], slen(&path[0]))
-        o = cat(0, " HTTP/1.1\r\nHost: ")
-        net_write(&c, &ab[0], o)
-        net_write(&c, &host[0], slen(&host[0]))
-        o = cat(0, "\r\nUser-Agent: hget (Hamnix Micro)\r\nAccept: */*\r\nConnection: close\r\n\r\n")
-        if net_write(&c, &ab[0], o) < 0:
-            net_close(&c)
+        o = cat(o, &path[0])
+        o = cat(o, " HTTP/1.1\r\nHost: ")
+        o = cat(o, &host[0])
+        o = cat(o, "\r\nUser-Agent: hget (Hamnix Micro)\r\nAccept: */*\r\nConnection: close\r\n\r\n")
+        if ab[o - 1] != 10 or send(&ab[0], o) < 0:
+            hangup()
             return fail("the request could not be sent: ", &net_err[0])
         rn = 0
         rp = 0
@@ -392,10 +464,10 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         while True:
             n: int32 = getline()
             if n < 0:
-                net_close(&c)
+                hangup()
                 return fail(&url[0], ": the server closed the call without an answer")
             if starts(&line[0], "HTTP/1.") == 0 or line[8] != 32 or line[9] < 48 or line[9] > 57 or line[10] < 48 or line[10] > 57 or line[11] < 48 or line[11] > 57:
-                net_close(&c)
+                hangup()
                 return fail(&url[0], ": the answer is not HTTP/1.x")
             code = (cast[uint32](line[9]) - 48) * 100 + (cast[uint32](line[10]) - 48) * 10 + cast[uint32](line[11]) - 48
             if verbose != 0:
@@ -450,7 +522,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             if code >= 200:
                 break
         if code == 301 or code == 302 or code == 303 or code == 307 or code == 308:
-            net_close(&c)
+            hangup()
             if loc[0] == 0:
                 return fail(&url[0], ": a redirect without a Location that can be followed")
             hops = hops + 1
@@ -464,25 +536,36 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 say("\n")
             continue
         if code < 200 or code > 299:
-            net_close(&c)
+            hangup()
             return fail3(&url[0], ": ", &status[0])
         if cast[uint64](ofile) != 0:
             outfd = sys_open_write(ofile)
             if outfd < 0:
-                net_close(&c)
+                hangup()
                 return fail(ofile, ": cannot be written")
         r: int32 = 0
+        j1: uint64 = hmicro_ticks_us()
         if code == 204:
             r = 0
         elif chunked != 0:
             r = copy_chunked()
         else:
             r = copy_body(clen)
-        net_close(&c)
+        hangup()
         if cast[uint64](ofile) != 0:
             sys_close(outfd)
+        if verbose != 0:
+            say("hget: ")
+            saynum(nbody)
+            say(" bytes in ")
+            saynum(cast[uint32]((hmicro_ticks_us() - j1) / 1000))
+            say(" ms\n")
         if r == -1:
             return fail("the output could not be written", "")
+        if r == -2 and reof == 3:
+            return fail(&url[0], ": the server ended the call without TLS's close_notify, so the body may be cut short (what came is written)")
+        if r == -2 and reof == 2 and secure != 0:
+            return fail3(&url[0], ": TLS: ", &tls_err[0])
         if r == -2:
             return fail(&url[0], ": the body ended before its announced length (what came is written)")
         if r == -3:

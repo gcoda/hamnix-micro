@@ -151,7 +151,7 @@ done < <(sed -n '/^Files taken/,/^$/p' third_party/tweetnacl/UPSTREAM | grep -E 
 # Adder LLVM lane for x86-64; the device runs them as `ssh -T`, qemu-m4 as
 # `cryptotest` in section 8)
 if B=$B/crypto-host ADDER=$ADDER bash tests/crypto/host.sh > $B/crypto-host.log 2>&1; then
-    ok "crypto: $(grep -c '^kat: ok' $B/crypto-host.log) known-answer checks (SHA-2, X25519, Ed25519, ChaCha20, Poly1305, the OpenSSH packet, hamnix-9ps v1's exchange hash, keys and record; for TLS: AES-GCM, ChaCha20-Poly1305, SHA-384, HKDF, ECDSA, RSA) on the PC"
+    ok "crypto: $(grep -c '^kat: ok' $B/crypto-host.log) known-answer checks (SHA-2, X25519, Ed25519, ChaCha20, Poly1305, the OpenSSH packet, hamnix-9ps v1's exchange hash, keys and record; for TLS: AES-GCM, ChaCha20-Poly1305, SHA-384, HKDF, ECDSA, RSA, RFC 8448's handshake) on the PC"
 else
     bad "crypto: known-answer tests on the PC ($B/crypto-host.log)"; grep -v '^kat: ok' $B/crypto-host.log | tail -5
 fi
@@ -1684,6 +1684,19 @@ cat $B/web-test.txt
 nwb="$(grep -c '^\[web\] ok: ' $B/web-test.txt)"
 wwb=25; [ -e $B/user/ssh ] && command -v scp >/dev/null && command -v sftp >/dev/null && command -v ssh-keygen >/dev/null && wwb=34
 [ $wbrc -eq 0 ] && [ "$nwb" = $wwb ] && ok "hget, httpd, scp and sftp: $nwb checks" || bad "hget, httpd, scp and sftp: status $wbrc, $nwb of $wwb checks ok"
+# TLS 1.3 (tests/net/tls_test.py; docs/net.md 2c): hget https:// against
+# OpenSSL's s_server on this PC with certificates of the test's own, every
+# kind of key, both ciphers, and each way a certificate can be wrong.
+# Everything on 127.0.0.1.
+echo "[test] --- 11k. TLS: hget https:// (tests/net/tls_test.py)"
+if command -v openssl >/dev/null && python3 -c 'import cryptography' 2>/dev/null; then
+    python3 -I tests/net/tls_test.py $B $MACHINE > $B/tls-test.txt 2>&1; tlrc=$?
+    cat $B/tls-test.txt
+    ntl="$(grep -c '^\[tls\] ok: ' $B/tls-test.txt)"
+    [ $tlrc -eq 0 ] && [ "$ntl" = 26 ] && ok "TLS, hget https: $ntl checks" || bad "TLS, hget https: status $tlrc, $ntl of 26 checks ok"
+else
+    bad "TLS: this PC needs openssl and Python's cryptography for tests/net/tls_test.py"
+fi
 fi
 if want 12; then
 echo "[test] === 12. the shell and the programs answer as version 0.8 did; no limit is lower; memory refused (tests/shell/diff, tests/shell/oom_inject.sh)"

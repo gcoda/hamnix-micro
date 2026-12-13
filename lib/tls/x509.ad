@@ -1,0 +1,905 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- X.509 certificates (RFC 5280) as a TLS client checks
+# them (lib/tls/tls.ad; docs/net.md, "TLS").  Written from the RFCs.
+#
+#   x509_parse(&c, der, len)          the fields below, or -1 (x509_err says why)
+#   x509_name_ok(&c, name)            1 when the certificate is for that host
+#                                     name (or IPv4 address): its
+#                                     subjectAltName, RFC 6125's rules
+#   x509_verify(&child, &parent)      1 when parent's key signed child
+#   x509_chain(certs, n, name, now, roots)
+#                                     the whole check of a server's chain:
+#                                     0, or -1 with x509_err saying why
+#
+# What a chain must be: the server's certificate first, each one signed by
+# the next (subject and issuer names equal byte for byte), up to one signed
+# by a trust root, a certificate in the file `roots` (PEM, any number,
+# text between them ignored: Mozilla's bundle as curl publishes it); the
+# root may also be the last certificate the server sent.  Each one in use,
+# the root included, must be valid at `now` (seconds since 1970, UTC; 0 is
+# refused: no clock, no check); each signer must be a CA (basicConstraints)
+# allowed to sign certificates (keyUsage, when present) and within its path
+# length; the server's certificate must name the host in its
+# subjectAltName (dNSName, one leftmost "*" label at most; iPAddress for an
+# address; the subject's common name is not looked at, as browsers no
+# longer do) and, when it has an extKeyUsage, allow serverAuth.  An unknown
+# critical extension fails the certificate (nameConstraints among them:
+# they are not checked here, so a CA limited by them is not trusted).
+# Signatures: RSA PKCS#1 v1.5 with SHA-256/384/512 (SHA-1 and MD5 are
+# refused), ECDSA P-256 and P-384 with SHA-256/384/512, Ed25519.  Not
+# done: revocation (CRL, OCSP), RSA-PSS signatures on certificates, policy
+# checks, name constraints.
+
+from lib.crypto.rsa import rsa_verify, hash2, RSA_PKCS1, HASH_SHA256, HASH_SHA384, HASH_SHA512
+from lib.crypto.ecdsa import ecdsa_verify_der, EC_P256, EC_P384
+from lib.crypto.c25519 import ed25519_verify
+
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+
+X509_MAXCHAIN: uint32 = 8
+X509_ROOTMAX: uint32 = 4096            # the largest root certificate read (DER bytes)
+
+KT_RSA: uint32 = 1
+KT_P256: uint32 = 2
+KT_P384: uint32 = 3
+KT_ED25519: uint32 = 4
+
+SIG_RSA_SHA256: uint32 = 1
+SIG_RSA_SHA384: uint32 = 2
+SIG_RSA_SHA512: uint32 = 3
+SIG_ECDSA_SHA256: uint32 = 4
+SIG_ECDSA_SHA384: uint32 = 5
+SIG_ECDSA_SHA512: uint32 = 6
+SIG_ED25519: uint32 = 7
+
+
+class Cert:
+    der: Ptr[uint8]
+    len: uint32
+    tbs_off: uint32                    # the TBSCertificate, its header included
+    tbs_len: uint32
+    sigalg: uint32
+    sig_off: uint32                    # the signature (the BIT STRING's bytes)
+    sig_len: uint32
+    iss_off: uint32                    # issuer and subject Names, whole TLVs
+    iss_len: uint32
+    sub_off: uint32
+    sub_len: uint32
+    nb: int64                          # notBefore, notAfter (seconds since 1970)
+    na: int64
+    kt: uint32                         # the key: KT_*
+    k1_off: uint32                     # RSA: n; EC: the point; Ed25519: the key
+    k1_len: uint32
+    k2_off: uint32                     # RSA: e
+    k2_len: uint32
+    ca: int32                          # basicConstraints cA: -1 no extension, 0, 1
+    pathlen: int32                     # -1: none
+    ku: int32                          # keyUsage's first byte, -1 no extension
+    eku: int32                         # -1 no extension, 0 without serverAuth, 1 with
+    san_off: uint32                    # subjectAltName's GeneralNames (0: none)
+    san_len: uint32
+    crit: uint32                       # an unknown critical extension
+
+
+x509_err: Array[200, uint8]
+_root: Cert
+_rbuf: Array[4096, uint8]
+
+
+def _xlen(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+@noinline
+def _err(o: uint32, s: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while s[i] != 0 and o + 1 < 200:
+        x509_err[o] = s[i]
+        o = o + 1
+        i = i + 1
+    x509_err[o] = 0
+    return o
+
+
+# A Name's commonName (or, without one, its last attribute) into the error
+# text, printable characters only.
+@noinline
+def _errname(o: uint32, c: Ptr[Cert], off: uint32, len: uint32) -> uint32:
+    d: Ptr[uint8] = c[0].der
+    best: uint32 = 0
+    blen: uint32 = 0
+    p: uint32 = off
+    end: uint32 = off + len
+    # Name ::= SEQUENCE OF SET OF SEQUENCE { OID, value }: walk the bytes
+    # looking for the OID 2.5.4.3 followed by a string
+    while p + 5 < end:
+        if d[p] == 6 and d[p + 1] == 3 and d[p + 2] == 0x55 and d[p + 3] == 4:
+            vt: uint8 = d[p + 5]
+            vl: uint32 = cast[uint32](d[p + 6])
+            if (vt == 0x0c or vt == 0x13 or vt == 0x16 or vt == 0x14) and vl < 0x80 and p + 7 + vl <= end:
+                if d[p + 4] == 3 or best == 0:
+                    best = p + 7
+                    blen = vl
+        p = p + 1
+    if best == 0:
+        return _err(o, "(a name without a common name)")
+    i: uint32 = 0
+    while i < blen and o + 1 < 200:
+        ch: uint8 = d[best + i]
+        if ch < 32 or ch > 126:
+            ch = 63
+        x509_err[o] = ch
+        o = o + 1
+        i = i + 1
+    x509_err[o] = 0
+    return o
+
+
+# One DER TLV at d[p] (below end): its tag, where its value starts and how
+# long it is.  The position after it, or 0 when it is not well-formed.
+@noinline
+def _tlv(d: Ptr[uint8], p: uint32, end: uint32, tag: Ptr[uint32], voff: Ptr[uint32], vlen: Ptr[uint32]) -> uint32:
+    if p + 2 > end:
+        return 0
+    tag[0] = cast[uint32](d[p])
+    if (tag[0] & 0x1F) == 0x1F:
+        return 0
+    l: uint32 = cast[uint32](d[p + 1])
+    q: uint32 = p + 2
+    if l >= 0x80:
+        k: uint32 = l & 0x7F
+        if k == 0 or k > 3 or q + k > end:
+            return 0
+        l = 0
+        while k > 0:
+            l = (l << 8) | cast[uint32](d[q])
+            q = q + 1
+            k = k - 1
+    if l > end - q:
+        return 0
+    voff[0] = q
+    vlen[0] = l
+    return q + l
+
+
+@noinline
+def _oideq(d: Ptr[uint8], off: uint32, len: uint32, oid: Ptr[uint8], olen: uint32) -> uint32:
+    if len != olen:
+        return 0
+    i: uint32 = 0
+    while i < len:
+        if d[off + i] != oid[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+def _same(a: Ptr[uint8], b: Ptr[uint8], n: uint32) -> uint32:
+    i: uint32 = 0
+    while i < n:
+        if a[i] != b[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+# Days from 1970-01-01 to y-m-d (proleptic Gregorian; H. Hinnant's
+# days_from_civil).
+def _days(y: int64, m: int64, d: int64) -> int64:
+    if m <= 2:
+        y = y - 1
+    era: int64 = y / 400
+    if y < 0:
+        era = (y - 399) / 400
+    yoe: int64 = y - era * 400
+    mp: int64 = m + 9
+    if m > 2:
+        mp = m - 3
+    doy: int64 = (153 * mp + 2) / 5 + d - 1
+    doe: int64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+
+
+def _dig(d: Ptr[uint8], p: uint32, n: uint32, v: Ptr[int64]) -> int32:
+    x: int64 = 0
+    i: uint32 = 0
+    while i < n:
+        c: uint8 = d[p + i]
+        if c < 48 or c > 57:
+            return -1
+        x = x * 10 + cast[int64](c - 48)
+        i = i + 1
+    v[0] = x
+    return 0
+
+
+# UTCTime (YYMMDDHHMMSSZ) or GeneralizedTime (YYYYMMDDHHMMSSZ).
+def _time(d: Ptr[uint8], tag: uint32, off: uint32, len: uint32, out: Ptr[int64]) -> int32:
+    y: int64 = 0
+    p: uint32 = off
+    if tag == 0x17 and len == 13:
+        if _dig(d, p, 2, &y) < 0:
+            return -1
+        y = y + 1900
+        if y < 1950:
+            y = y + 100
+        p = p + 2
+    elif tag == 0x18 and len == 15:
+        if _dig(d, p, 4, &y) < 0:
+            return -1
+        p = p + 4
+    else:
+        return -1
+    mo: int64 = 0
+    dd: int64 = 0
+    hh: int64 = 0
+    mi: int64 = 0
+    ss: int64 = 0
+    if _dig(d, p, 2, &mo) < 0 or _dig(d, p + 2, 2, &dd) < 0 or _dig(d, p + 4, 2, &hh) < 0 or _dig(d, p + 6, 2, &mi) < 0 or _dig(d, p + 8, 2, &ss) < 0:
+        return -1
+    if d[p + 10] != 90 or mo < 1 or mo > 12 or dd < 1 or dd > 31 or hh > 23 or mi > 59 or ss > 60:
+        return -1
+    out[0] = _days(y, mo, dd) * 86400 + hh * 3600 + mi * 60 + ss
+    return 0
+
+
+def _sigalg(d: Ptr[uint8], off: uint32, len: uint32) -> uint32:
+    # AlgorithmIdentifier: SEQUENCE { OID, params }
+    tag: uint32 = 0
+    vo: uint32 = 0
+    vl: uint32 = 0
+    if _tlv(d, off, off + len, &tag, &vo, &vl) == 0 or tag != 6:
+        return 0
+    if _oideq(d, vo, vl, "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b", 9) != 0:
+        return SIG_RSA_SHA256
+    if _oideq(d, vo, vl, "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0c", 9) != 0:
+        return SIG_RSA_SHA384
+    if _oideq(d, vo, vl, "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0d", 9) != 0:
+        return SIG_RSA_SHA512
+    if _oideq(d, vo, vl, "\x2a\x86\x48\xce\x3d\x04\x03\x02", 8) != 0:
+        return SIG_ECDSA_SHA256
+    if _oideq(d, vo, vl, "\x2a\x86\x48\xce\x3d\x04\x03\x03", 8) != 0:
+        return SIG_ECDSA_SHA384
+    if _oideq(d, vo, vl, "\x2a\x86\x48\xce\x3d\x04\x03\x04", 8) != 0:
+        return SIG_ECDSA_SHA512
+    if _oideq(d, vo, vl, "\x2b\x65\x70", 3) != 0:
+        return SIG_ED25519
+    return 0
+
+
+# SubjectPublicKeyInfo ::= SEQUENCE { AlgorithmIdentifier, BIT STRING }
+def _spki(c: Ptr[Cert], off: uint32, len: uint32) -> int32:
+    d: Ptr[uint8] = c[0].der
+    end: uint32 = off + len
+    tag: uint32 = 0
+    ao: uint32 = 0
+    al: uint32 = 0
+    p: uint32 = _tlv(d, off, end, &tag, &ao, &al)
+    if p == 0 or tag != 0x30:
+        return -1
+    bo: uint32 = 0
+    bl: uint32 = 0
+    if _tlv(d, p, end, &tag, &bo, &bl) == 0 or tag != 3 or bl < 2 or d[bo] != 0:
+        return -1
+    bo = bo + 1
+    bl = bl - 1
+    oo: uint32 = 0
+    ol: uint32 = 0
+    q: uint32 = _tlv(d, ao, ao + al, &tag, &oo, &ol)
+    if q == 0 or tag != 6:
+        return -1
+    if _oideq(d, oo, ol, "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01", 9) != 0:
+        # RSAPublicKey ::= SEQUENCE { n INTEGER, e INTEGER }
+        so: uint32 = 0
+        sl: uint32 = 0
+        if _tlv(d, bo, bo + bl, &tag, &so, &sl) == 0 or tag != 0x30:
+            return -1
+        r: uint32 = _tlv(d, so, so + sl, &tag, &c[0].k1_off, &c[0].k1_len)
+        if r == 0 or tag != 2 or _tlv(d, r, so + sl, &tag, &c[0].k2_off, &c[0].k2_len) == 0 or tag != 2:
+            return -1
+        c[0].kt = KT_RSA
+        return 0
+    if _oideq(d, oo, ol, "\x2a\x86\x48\xce\x3d\x02\x01", 7) != 0:
+        co: uint32 = 0
+        cl: uint32 = 0
+        if _tlv(d, q, ao + al, &tag, &co, &cl) == 0 or tag != 6:
+            return -1
+        if _oideq(d, co, cl, "\x2a\x86\x48\xce\x3d\x03\x01\x07", 8) != 0 and bl == 65:
+            c[0].kt = KT_P256
+        elif _oideq(d, co, cl, "\x2b\x81\x04\x00\x22", 5) != 0 and bl == 97:
+            c[0].kt = KT_P384
+        else:
+            return -2                   # another curve, or a compressed point
+        c[0].k1_off = bo
+        c[0].k1_len = bl
+        return 0
+    if _oideq(d, oo, ol, "\x2b\x65\x70", 3) != 0 and bl == 32:
+        c[0].kt = KT_ED25519
+        c[0].k1_off = bo
+        c[0].k1_len = bl
+        return 0
+    return -2
+
+
+def _exts(c: Ptr[Cert], off: uint32, len: uint32) -> int32:
+    d: Ptr[uint8] = c[0].der
+    end: uint32 = off + len
+    tag: uint32 = 0
+    so: uint32 = 0
+    sl: uint32 = 0
+    if _tlv(d, off, end, &tag, &so, &sl) == 0 or tag != 0x30:
+        return -1
+    p: uint32 = so
+    while p < so + sl:
+        eo: uint32 = 0
+        el: uint32 = 0
+        p = _tlv(d, p, so + sl, &tag, &eo, &el)
+        if p == 0 or tag != 0x30:
+            return -1
+        oo: uint32 = 0
+        ol: uint32 = 0
+        q: uint32 = _tlv(d, eo, eo + el, &tag, &oo, &ol)
+        if q == 0 or tag != 6:
+            return -1
+        crit: uint32 = 0
+        vo: uint32 = 0
+        vl: uint32 = 0
+        r: uint32 = _tlv(d, q, eo + el, &tag, &vo, &vl)
+        if r == 0:
+            return -1
+        if tag == 1:
+            if vl == 1 and d[vo] != 0:
+                crit = 1
+            r = _tlv(d, r, eo + el, &tag, &vo, &vl)
+            if r == 0:
+                return -1
+        if tag != 4:
+            return -1
+        # vo, vl: the extension's value (an OCTET STRING's content)
+        t2: uint32 = 0
+        io: uint32 = 0
+        il: uint32 = 0
+        if _oideq(d, oo, ol, "\x55\x1d\x11", 3) != 0:
+            if _tlv(d, vo, vo + vl, &t2, &io, &il) == 0 or t2 != 0x30:
+                return -1
+            c[0].san_off = io
+            c[0].san_len = il
+        elif _oideq(d, oo, ol, "\x55\x1d\x13", 3) != 0:
+            # BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLen INTEGER OPTIONAL }
+            if _tlv(d, vo, vo + vl, &t2, &io, &il) == 0 or t2 != 0x30:
+                return -1
+            c[0].ca = 0
+            x: uint32 = io
+            if x < io + il:
+                bo: uint32 = 0
+                bl: uint32 = 0
+                y: uint32 = _tlv(d, x, io + il, &t2, &bo, &bl)
+                if y == 0:
+                    return -1
+                if t2 == 1:
+                    if bl == 1 and d[bo] != 0:
+                        c[0].ca = 1
+                    x = y
+                if x < io + il:
+                    if _tlv(d, x, io + il, &t2, &bo, &bl) == 0 or t2 != 2 or bl != 1 or d[bo] > 127:
+                        return -1
+                    c[0].pathlen = cast[int32](d[bo])
+        elif _oideq(d, oo, ol, "\x55\x1d\x0f", 3) != 0:
+            if _tlv(d, vo, vo + vl, &t2, &io, &il) == 0 or t2 != 3 or il < 1:
+                return -1
+            c[0].ku = 0
+            if il >= 2:
+                c[0].ku = cast[int32](d[io + 1])
+        elif _oideq(d, oo, ol, "\x55\x1d\x25", 3) != 0:
+            if _tlv(d, vo, vo + vl, &t2, &io, &il) == 0 or t2 != 0x30:
+                return -1
+            c[0].eku = 0
+            x2: uint32 = io
+            while x2 < io + il:
+                po: uint32 = 0
+                pl: uint32 = 0
+                x2 = _tlv(d, x2, io + il, &t2, &po, &pl)
+                if x2 == 0:
+                    return -1
+                if _oideq(d, po, pl, "\x2b\x06\x01\x05\x05\x07\x03\x01", 8) != 0 or _oideq(d, po, pl, "\x55\x1d\x25\x00", 4) != 0:
+                    c[0].eku = 1
+        elif crit != 0:
+            c[0].crit = 1
+    return 0
+
+
+# 0, -1 not a certificate this code reads, -2 a key type it does not take.
+def x509_parse(c: Ptr[Cert], der: Ptr[uint8], len: uint32) -> int32:
+    c[0].der = der
+    c[0].len = len
+    c[0].ca = -1
+    c[0].pathlen = -1
+    c[0].ku = -1
+    c[0].eku = -1
+    c[0].san_off = 0
+    c[0].san_len = 0
+    c[0].crit = 0
+    c[0].kt = 0
+    d: Ptr[uint8] = der
+    tag: uint32 = 0
+    co: uint32 = 0
+    cl: uint32 = 0
+    if _tlv(d, 0, len, &tag, &co, &cl) != len or tag != 0x30:
+        return -1
+    # Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    to: uint32 = 0
+    tl: uint32 = 0
+    p: uint32 = _tlv(d, co, co + cl, &tag, &to, &tl)
+    if p == 0 or tag != 0x30:
+        return -1
+    c[0].tbs_off = co
+    c[0].tbs_len = p - co
+    ao: uint32 = 0
+    al: uint32 = 0
+    p = _tlv(d, p, co + cl, &tag, &ao, &al)
+    if p == 0 or tag != 0x30:
+        return -1
+    c[0].sigalg = _sigalg(d, ao, al)
+    so: uint32 = 0
+    sl: uint32 = 0
+    if _tlv(d, p, co + cl, &tag, &so, &sl) != co + cl or tag != 3 or sl < 2 or d[so] != 0:
+        return -1
+    c[0].sig_off = so + 1
+    c[0].sig_len = sl - 1
+    # TBSCertificate ::= SEQUENCE { [0] version, serial, signature, issuer,
+    #   validity, subject, subjectPublicKeyInfo, [1], [2], [3] extensions }
+    end: uint32 = to + tl
+    q: uint32 = to
+    vo: uint32 = 0
+    vl: uint32 = 0
+    q = _tlv(d, q, end, &tag, &vo, &vl)
+    if q == 0:
+        return -1
+    if tag == 0xa0:
+        q = _tlv(d, q, end, &tag, &vo, &vl)         # the serial number
+        if q == 0:
+            return -1
+    if tag != 2:
+        return -1
+    q = _tlv(d, q, end, &tag, &vo, &vl)             # signature (must match the outer one)
+    if q == 0 or tag != 0x30 or _sigalg(d, vo, vl) != c[0].sigalg:
+        return -1
+    c[0].iss_off = q
+    q = _tlv(d, q, end, &tag, &vo, &vl)
+    if q == 0 or tag != 0x30:
+        return -1
+    c[0].iss_len = q - c[0].iss_off
+    q = _tlv(d, q, end, &tag, &vo, &vl)             # Validity ::= SEQUENCE { notBefore, notAfter }
+    if q == 0 or tag != 0x30:
+        return -1
+    t2: uint32 = 0
+    xo: uint32 = 0
+    xl: uint32 = 0
+    r: uint32 = _tlv(d, vo, vo + vl, &t2, &xo, &xl)
+    if r == 0 or _time(d, t2, xo, xl, &c[0].nb) < 0:
+        return -1
+    if _tlv(d, r, vo + vl, &t2, &xo, &xl) == 0 or _time(d, t2, xo, xl, &c[0].na) < 0:
+        return -1
+    c[0].sub_off = q
+    q = _tlv(d, q, end, &tag, &vo, &vl)
+    if q == 0 or tag != 0x30:
+        return -1
+    c[0].sub_len = q - c[0].sub_off
+    q = _tlv(d, q, end, &tag, &vo, &vl)
+    if q == 0 or tag != 0x30:
+        return -1
+    k: int32 = _spki(c, vo, vl)
+    if k < 0:
+        return k
+    while q < end:
+        q = _tlv(d, q, end, &tag, &vo, &vl)
+        if q == 0:
+            return -1
+        if tag == 0xa3 and _exts(c, vo, vl) < 0:
+            return -1
+    return 0
+
+
+def _lc(ch: uint8) -> uint8:
+    if ch >= 65 and ch <= 90:
+        return ch + 32
+    return ch
+
+
+# Does the dNSName pattern p[0..pl) match the host name h (RFC 6125 6.4)?
+def _dnsmatch(p: Ptr[uint8], pl: uint32, h: Ptr[uint8]) -> uint32:
+    hl: uint32 = _xlen(h)
+    if hl > 0 and h[hl - 1] == 46:
+        hl = hl - 1                     # "name." is "name"
+    if pl >= 3 and p[0] == 42 and p[1] == 46:
+        # "*.rest": h is one label (not empty, no dot) followed by ".rest";
+        # rest must have a dot of its own (no "*.com")
+        dot: uint32 = 0
+        i: uint32 = 2
+        while i < pl:
+            if p[i] == 46:
+                dot = 1
+            i = i + 1
+        if dot == 0:
+            return 0
+        f: uint32 = 0
+        while f < hl and h[f] != 46:
+            f = f + 1
+        if f == 0 or f >= hl or hl - f != pl - 1:
+            return 0
+        i = 0
+        while i < pl - 1:
+            if _lc(h[f + i]) != _lc(p[1 + i]):
+                return 0
+            i = i + 1
+        return 1
+    if pl != hl:
+        return 0
+    i2: uint32 = 0
+    while i2 < pl:
+        if p[i2] == 42 or _lc(h[i2]) != _lc(p[i2]):
+            return 0
+        i2 = i2 + 1
+    return 1
+
+
+# An IPv4 address in dotted form into a[0..4).  0, or -1 when it is not one.
+def _ipv4(h: Ptr[uint8], a: Ptr[uint8]) -> int32:
+    i: uint32 = 0
+    k: uint32 = 0
+    while k < 4:
+        v: uint32 = 0
+        nd: uint32 = 0
+        while h[i] >= 48 and h[i] <= 57 and nd < 4:
+            v = v * 10 + cast[uint32](h[i]) - 48
+            i = i + 1
+            nd = nd + 1
+        if nd == 0 or v > 255:
+            return -1
+        a[k] = cast[uint8](v)
+        k = k + 1
+        if k < 4:
+            if h[i] != 46:
+                return -1
+            i = i + 1
+    if h[i] != 0:
+        return -1
+    return 0
+
+
+def x509_name_ok(c: Ptr[Cert], name: Ptr[uint8]) -> uint32:
+    if c[0].san_off == 0:
+        return 0
+    d: Ptr[uint8] = c[0].der
+    ip: Array[4, uint8]
+    isip: uint32 = 0
+    if _ipv4(name, &ip[0]) == 0:
+        isip = 1
+    p: uint32 = c[0].san_off
+    end: uint32 = p + c[0].san_len
+    while p < end:
+        tag: uint32 = 0
+        vo: uint32 = 0
+        vl: uint32 = 0
+        p = _tlv(d, p, end, &tag, &vo, &vl)
+        if p == 0:
+            return 0
+        if tag == 0x82 and isip == 0 and _dnsmatch(&d[vo], vl, name) != 0:
+            return 1
+        if tag == 0x87 and isip != 0 and vl == 4 and _same(&d[vo], &ip[0], 4) != 0:
+            return 1
+    return 0
+
+
+# The names a certificate is for, for the error text.
+def _errsan(o: uint32, c: Ptr[Cert]) -> uint32:
+    if c[0].san_off == 0:
+        return _err(o, "(no subjectAltName)")
+    d: Ptr[uint8] = c[0].der
+    p: uint32 = c[0].san_off
+    end: uint32 = p + c[0].san_len
+    n: uint32 = 0
+    while p < end and n < 4:
+        tag: uint32 = 0
+        vo: uint32 = 0
+        vl: uint32 = 0
+        p = _tlv(d, p, end, &tag, &vo, &vl)
+        if p == 0:
+            break
+        if n > 0:
+            o = _err(o, ", ")
+        if tag == 0x82:
+            i: uint32 = 0
+            while i < vl and o + 1 < 200:
+                ch: uint8 = d[vo + i]
+                if ch < 32 or ch > 126:
+                    ch = 63
+                x509_err[o] = ch
+                o = o + 1
+                i = i + 1
+            x509_err[o] = 0
+        elif tag == 0x87 and vl == 4:
+            k: uint32 = 0
+            while k < 4:
+                v: uint32 = cast[uint32](d[vo + k])
+                nb: Array[4, uint8]
+                j: uint32 = 0
+                if v >= 100:
+                    nb[j] = cast[uint8](48 + v / 100)
+                    j = j + 1
+                if v >= 10:
+                    nb[j] = cast[uint8](48 + (v / 10) % 10)
+                    j = j + 1
+                nb[j] = cast[uint8](48 + v % 10)
+                nb[j + 1] = 0
+                o = _err(o, &nb[0])
+                if k < 3:
+                    o = _err(o, ".")
+                k = k + 1
+        else:
+            o = _err(o, "(another kind of name)")
+        n = n + 1
+    if p < end:
+        o = _err(o, ", ...")
+    return o
+
+
+def _sighash(alg: uint32) -> uint32:
+    if alg == SIG_RSA_SHA256 or alg == SIG_ECDSA_SHA256:
+        return HASH_SHA256
+    if alg == SIG_RSA_SHA384 or alg == SIG_ECDSA_SHA384:
+        return HASH_SHA384
+    if alg == SIG_RSA_SHA512 or alg == SIG_ECDSA_SHA512:
+        return HASH_SHA512
+    return 0
+
+
+def x509_verify(child: Ptr[Cert], parent: Ptr[Cert]) -> uint32:
+    alg: uint32 = child[0].sigalg
+    cd: Ptr[uint8] = child[0].der
+    pd: Ptr[uint8] = parent[0].der
+    tbs: Ptr[uint8] = &cd[child[0].tbs_off]
+    sig: Ptr[uint8] = &cd[child[0].sig_off]
+    kt: uint32 = parent[0].kt
+    if alg == SIG_ED25519:
+        if kt != KT_ED25519 or child[0].sig_len != 64:
+            return 0
+        return cast[uint32](ed25519_verify(sig, &pd[parent[0].k1_off], tbs, cast[uint64](child[0].tbs_len)))
+    hid: uint32 = _sighash(alg)
+    if hid == 0:
+        return 0
+    dg: Array[64, uint8]
+    hash2(hid, &dg[0], tbs, cast[uint64](child[0].tbs_len), tbs, 0)
+    dl: uint32 = 32
+    if hid == HASH_SHA384:
+        dl = 48
+    elif hid == HASH_SHA512:
+        dl = 64
+    if alg == SIG_RSA_SHA256 or alg == SIG_RSA_SHA384 or alg == SIG_RSA_SHA512:
+        if kt != KT_RSA:
+            return 0
+        return rsa_verify(RSA_PKCS1, hid, &pd[parent[0].k1_off], parent[0].k1_len, &pd[parent[0].k2_off], parent[0].k2_len, &dg[0], sig, child[0].sig_len)
+    curve: uint32 = EC_P256
+    if kt == KT_P384:
+        curve = EC_P384
+    elif kt != KT_P256:
+        return 0
+    return ecdsa_verify_der(curve, &pd[parent[0].k1_off], parent[0].k1_len, &dg[0], dl, sig, child[0].sig_len)
+
+
+def _b64(ch: uint8) -> int32:
+    if ch >= 65 and ch <= 90:
+        return cast[int32](ch) - 65
+    if ch >= 97 and ch <= 122:
+        return cast[int32](ch) - 71
+    if ch >= 48 and ch <= 57:
+        return cast[int32](ch) + 4
+    if ch == 43:
+        return 62
+    if ch == 47:
+        return 63
+    return -1
+
+
+# The date as YYYY-MM-DD into the error text.
+def _errdate(o: uint32, t: int64) -> uint32:
+    z: int64 = t / 86400
+    if t < 0 and z * 86400 != t:
+        z = z - 1
+    # H. Hinnant's civil_from_days
+    z = z + 719468
+    era: int64 = z / 146097
+    if z < 0:
+        era = (z - 146096) / 146097
+    doe: int64 = z - era * 146097
+    yoe: int64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    y: int64 = yoe + era * 400
+    doy: int64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp: int64 = (5 * doy + 2) / 153
+    d: int64 = doy - (153 * mp + 2) / 5 + 1
+    m: int64 = mp + 3
+    if mp >= 10:
+        m = mp - 9
+    if m <= 2:
+        y = y + 1
+    b: Array[12, uint8]
+    b[0] = cast[uint8](48 + (y / 1000) % 10)
+    b[1] = cast[uint8](48 + (y / 100) % 10)
+    b[2] = cast[uint8](48 + (y / 10) % 10)
+    b[3] = cast[uint8](48 + y % 10)
+    b[4] = 45
+    b[5] = cast[uint8](48 + m / 10)
+    b[6] = cast[uint8](48 + m % 10)
+    b[7] = 45
+    b[8] = cast[uint8](48 + d / 10)
+    b[9] = cast[uint8](48 + d % 10)
+    b[10] = 0
+    return _err(o, &b[0])
+
+
+# The roots file, scanned once: every root whose subject is the issuer of
+# certs[i] and whose key verifies certs[i]'s signature makes i an anchor;
+# the lowest i is returned (-1 none).  bad[0] is set when a root had the
+# right name but its signature did not verify; found[0] when the file was
+# read at all.
+def _scan_roots(certs: Ptr[Cert], n: uint32, roots: Ptr[uint8], now: int64, bad: Ptr[uint32], found: Ptr[uint32]) -> int32:
+    fd: int32 = sys_open(roots)
+    if fd < 0:
+        return -1
+    found[0] = 1
+    best: int32 = -1
+    buf: Array[512, uint8]
+    line: Array[80, uint8]
+    ll: uint32 = 0
+    inpem: uint32 = 0
+    over: uint32 = 0
+    dn: uint32 = 0
+    acc: uint32 = 0
+    nbits: uint32 = 0
+    while True:
+        r: int64 = sys_read(fd, &buf[0], 512)
+        if r <= 0:
+            break
+        k: uint32 = 0
+        while k < cast[uint32](r):
+            ch: uint8 = buf[k]
+            k = k + 1
+            if ch != 10:
+                if ch != 13 and ll < 79:
+                    line[ll] = ch
+                    ll = ll + 1
+                continue
+            line[ll] = 0
+            if ll >= 11 and line[0] == 45 and line[5] == 66 and _same(&line[0], "-----BEGIN CERTIFICATE-----", 27) != 0:
+                inpem = 1
+                over = 0
+                dn = 0
+                acc = 0
+                nbits = 0
+            elif inpem != 0 and line[0] == 45:
+                inpem = 0
+                if over == 0 and _same(&line[0], "-----END CERTIFICATE-----", 25) != 0 and x509_parse(&_root, &_rbuf[0], dn) == 0:
+                    i: uint32 = 0
+                    while i < n:
+                        if cast[int32](i) < best or best < 0:
+                            if certs[i].iss_len == _root.sub_len and _same(&certs[i].der[certs[i].iss_off], &_rbuf[_root.sub_off], _root.sub_len) != 0:
+                                if now >= _root.nb and now <= _root.na and x509_verify(&certs[i], &_root) != 0:
+                                    best = cast[int32](i)
+                                else:
+                                    bad[0] = 1
+                        i = i + 1
+            elif inpem != 0:
+                j: uint32 = 0
+                while j < ll:
+                    v: int32 = _b64(line[j])
+                    if v >= 0:
+                        acc = (acc << 6) | cast[uint32](v)
+                        nbits = nbits + 6
+                        if nbits >= 8:
+                            nbits = nbits - 8
+                            if dn < X509_ROOTMAX:
+                                _rbuf[dn] = cast[uint8]((acc >> nbits) & 0xFF)
+                                dn = dn + 1
+                            else:
+                                over = 1
+                    j = j + 1
+            ll = 0
+    sys_close(fd)
+    return best
+
+
+def _datebad(o: uint32, c: Ptr[Cert], now: int64) -> int32:
+    if now < c[0].nb:
+        o = _errname(o, c, c[0].sub_off, c[0].sub_len)
+        o = _err(o, "'s certificate is not valid before ")
+        _errdate(o, c[0].nb)
+        return -1
+    if now > c[0].na:
+        o = _errname(o, c, c[0].sub_off, c[0].sub_len)
+        o = _err(o, "'s certificate expired on ")
+        _errdate(o, c[0].na)
+        return -1
+    return 0
+
+
+def x509_chain(certs: Ptr[Cert], n: uint32, name: Ptr[uint8], now: int64, roots: Ptr[uint8]) -> int32:
+    x509_err[0] = 0
+    o: uint32 = 0
+    if now <= 0:
+        _err(0, "the clock is not set, so no certificate can be checked (set it: date -s, or sntp)")
+        return -1
+    if n == 0:
+        _err(0, "the server sent no certificate")
+        return -1
+    if x509_name_ok(&certs[0], name) == 0:
+        o = _err(0, "the certificate is not for ")
+        o = _err(o, name)
+        o = _err(o, ": it names ")
+        _errsan(o, &certs[0])
+        return -1
+    if certs[0].eku == 0:
+        _err(0, "the certificate may not be used for a web server (extKeyUsage)")
+        return -1
+    bad: uint32 = 0
+    found: uint32 = 0
+    anchor: int32 = _scan_roots(certs, n, roots, now, &bad, &found)
+    if found == 0:
+        o = _err(0, "no trust roots: ")
+        o = _err(o, roots)
+        _err(o, " cannot be read (docs/net.md, TLS: how to put a root bundle there)")
+        return -1
+    # the chain below the anchor: each signed by the next, the signers CAs
+    lim: uint32 = n - 1
+    if anchor >= 0:
+        lim = cast[uint32](anchor)
+    j: uint32 = 0
+    while j <= lim:
+        if certs[j].crit != 0:
+            o = _errname(0, &certs[j], certs[j].sub_off, certs[j].sub_len)
+            _err(o, "'s certificate has a critical extension this system does not know")
+            return -1
+        if _datebad(0, &certs[j], now) < 0:
+            return -1
+        if j < lim or anchor < 0:
+            if j + 1 >= n:
+                break
+            p: Ptr[Cert] = &certs[j + 1]
+            if p[0].sub_len != certs[j].iss_len or _same(&p[0].der[p[0].sub_off], &certs[j].der[certs[j].iss_off], p[0].sub_len) == 0:
+                o = _err(0, "the server's certificates are not a chain: ")
+                o = _errname(o, &certs[j], certs[j].sub_off, certs[j].sub_len)
+                o = _err(o, " is not issued by the next one, ")
+                _errname(o, p, p[0].sub_off, p[0].sub_len)
+                return -1
+            if x509_verify(&certs[j], p) == 0:
+                o = _err(0, "bad signature: ")
+                o = _errname(o, &certs[j], certs[j].sub_off, certs[j].sub_len)
+                o = _err(o, "'s certificate is not signed by ")
+                _errname(o, p, p[0].sub_off, p[0].sub_len)
+                return -1
+            if p[0].ca != 1 or (p[0].ku >= 0 and (p[0].ku & 0x04) == 0):
+                o = _errname(0, p, p[0].sub_off, p[0].sub_len)
+                _err(o, " is not a certificate authority (basicConstraints, keyUsage)")
+                return -1
+            if p[0].pathlen >= 0 and cast[int32](j) > p[0].pathlen:
+                o = _errname(0, p, p[0].sub_off, p[0].sub_len)
+                _err(o, ": the chain is longer than its path length allows")
+                return -1
+        j = j + 1
+    if anchor < 0:
+        if bad != 0:
+            o = _err(0, "bad signature: a trust root named ")
+            o = _errname(o, &certs[n - 1], certs[n - 1].iss_off, certs[n - 1].iss_len)
+            _err(o, " is in the roots file, but it did not sign this chain (or it has expired)")
+            return -1
+        o = _err(0, "unknown certificate authority: ")
+        o = _errname(o, &certs[n - 1], certs[n - 1].iss_off, certs[n - 1].iss_len)
+        o = _err(o, " is not in ")
+        _err(o, roots)
+        return -1
+    return 0

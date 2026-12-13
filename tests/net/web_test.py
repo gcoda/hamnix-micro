@@ -13,7 +13,7 @@ leaves this PC.
            chunked one (extensions, a trailer), one that ends with the
            call, 204; redirects by full URL (with a name from /etc/ndb),
            by path and by a relative name; a loop of redirects; a redirect
-           to https and an https URL (refused in words, no call made); 404;
+           to https (followed; TLS itself is tests/net/tls_test.py's); 404;
            a body cut short; the Host header and the request line it sends;
            -o FILE with every byte value
   httpd    off until a listen line; then from this PC through a forwarded
@@ -138,7 +138,7 @@ class Web(threading.Thread):
             elif path == "/loop":
                 c.sendall(b"HTTP/1.1 302 Found\r\nLocation: /loop\r\n\r\n")
             elif path == "/tohttps":
-                c.sendall(b"HTTP/1.1 301 Moved Permanently\r\nLocation: https://example.org/secure\r\n\r\n")
+                c.sendall(b"HTTP/1.1 301 Moved Permanently\r\nLocation: https://192.168.7.1:1/secure\r\n\r\n")
             elif path == "/short":
                 c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nonly forty bytes of the hundred promised")
             elif path == "/garbage":
@@ -213,16 +213,17 @@ def main():
     n0 = len(web.seen)
     o = sh("hget -v %s/redir1 ; echo r-$status" % U)
     hops = [s[0].split(" ")[1] for s in web.seen[n0:]]
+    o = [l for l in o if not re.match(r"hget: \d+ bytes in \d+ ms$", l)]      # -v's last line (2026-12-13)
     check(o[-2:] == ["the end of the road", "r-0"] and hops == ["/redir1", "/redir2", "/sub/rel?q=1", "/sub/final.txt"] and web.seen[-1][1] == "webpc:%d" % web.port,
           "hget: three redirects followed: a path, a full URL whose host is a name of /etc/ndb (through /net/cs), a name beside the page (%r, Host %r)" % (hops, web.seen[-1][1]))
     n0 = len(web.seen)
     o = sh("hget %s/loop ; echo l-$status" % U)
     check(o[-1] == "l-1" and "more than five redirects" in o[0] and len(web.seen) - n0 == 6, "hget: a redirect to itself is given up after five (%r, %d calls)" % (o, len(web.seen) - n0))
     n0 = len(web.seen)
-    o = sh("hget %s/tohttps ; echo h1-$status ; hget https://192.168.7.1:%d/plain ; echo h2-$status ; hget ftp://192.168.7.1/x ; echo h3-$status" % (U, web.port))
+    o = sh("hget -v %s/tohttps ; echo h1-$status ; hget ftp://192.168.7.1/x ; echo h3-$status" % U)
     t = "\n".join(o)
-    check("h1-1" in o and "h2-1" in o and "h3-1" in o and t.count("no TLS") == 2 and "https://example.org/secure" in t and "not an http:// URL" in t and len(web.seen) - n0 == 1,
-          "hget: https is refused in words (`this system has no TLS`), as a URL and as a redirect's target, and no call is made for it; another scheme too (%r)" % o[:2])
+    check("h1-1" in o and "h3-1" in o and "redirected to https://192.168.7.1:1/secure" in t and "the clock is not set" in t and "not an http:// or https:// URL" in t
+          and len(web.seen) - n0 == 1, "hget: a redirect to https is followed (since 2026-12-13 there is TLS: tests/net/tls_test.py; refused here only because this emulator's clock is not set); another scheme is refused (%r)" % o[-4:])
     o = sh("hget %s/nothing ; echo a-$status ; hget %s/short | wc -c ; hget %s/short > /dev/null ; echo s-$status ; hget %s/garbage ; echo g-$status ; hget http://192.168.7.1:1/ ; echo c-$status ; hget http://nosuchname/ ; echo d-$status"
            % (U, U, U, U), 240)
     t = "\n".join(o)

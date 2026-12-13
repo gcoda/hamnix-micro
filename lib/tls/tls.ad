@@ -1,0 +1,980 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- a TLS 1.3 client (RFC 8446): what hget uses for https://,
+# and any program that wants a checked, encrypted call (docs/net.md, "TLS").
+# Written from the RFC.
+#
+#   t: Tls                                      (about 31 KB: put it in .bss)
+#   tls_init(&t, ctx, rd, wr)                   rd(ctx, buf, n) -> bytes, 0 at
+#                                               the end, < 0 an error;
+#                                               wr(ctx, buf, n) -> n or < 0
+#                                               (tls_net_rd/tls_net_wr: a
+#                                               lib/net/dial NetConn as ctx)
+#   tls_handshake(&t, name, now, roots)         0, or -1 and tls_err says why
+#   tls_read(&t, buf, n)                        > 0 bytes; 0 the server is done
+#                                               (t.unclean: it closed without
+#                                               saying so); -1 an error
+#   tls_write(&t, buf, n)                       n or -1
+#   tls_close(&t)                               close_notify
+#   tls_clock()                                 seconds since 1970 from
+#                                               /dev/time, 0 while the clock
+#                                               is not set
+#
+# What it speaks: TLS 1.3 only; the key exchange X25519 (only: a server
+# that wants another group asks for it with a HelloRetryRequest, which is
+# refused in words); TLS_CHACHA20_POLY1305_SHA256 (first: the faster one
+# without AES instructions) and TLS_AES_128_GCM_SHA256 (which every TLS 1.3
+# server must have); the server's signature ECDSA P-256 or P-384, RSA-PSS
+# or Ed25519; its certificate chain checked by lib/tls/x509.ad against the
+# roots file (there is no way to skip that), the name the program asked
+# for in its subjectAltName.  The server name is sent (SNI) unless it is an
+# address.  No session resumption, no 0-RTT, no client certificate (a
+# server that asks gets an empty Certificate), no ALPN.  NewSessionTicket is
+# passed over; KeyUpdate is followed.
+#
+# Records: the server may send 16 KB records; the client offers
+# max_fragment_length 2^12 (RFC 6066) and record_size_limit 4096+1 (RFC
+# 8449), but most servers take neither, so the receive buffer is the full
+# 16 KB + 256.  What is sent goes in records of at most 2 KB.
+
+from lib.crypto.sha2 import Sha256, sha256_init, sha256_update, sha256_final
+from lib.crypto.hkdf import hmac_sha256, hkdf_extract, hkdf_expand
+from lib.crypto.aes import AesGcm, aes_gcm_init, aes_gcm_seal, aes_gcm_open
+from lib.crypto.chacha import ccp_ietf_seal, ccp_ietf_open
+from lib.crypto.c25519 import x25519, x25519_base, ed25519_verify
+from lib.crypto.rand import rand_init, rand_bytes
+from lib.crypto.rsa import rsa_verify, hash2, RSA_PSS, HASH_SHA256, HASH_SHA384, HASH_SHA512
+from lib.crypto.ecdsa import ecdsa_verify_der, EC_P256, EC_P384
+from lib.tls.x509 import Cert, x509_parse, x509_chain, x509_err, X509_MAXCHAIN, KT_RSA, KT_P256, KT_P384, KT_ED25519
+from lib.net.dial import NetConn, net_read, net_write
+
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+
+TLS_RMAX: uint32 = 16645               # a record: 5 + 2^14 + 256
+TLS_HSMAX: uint32 = 12288              # the longest handshake message (the certificates)
+TLS_WMAX: uint32 = 2048                # the longest record sent (its text)
+
+TLS_AES128GCM: uint32 = 0x1301
+TLS_CHACHA: uint32 = 0x1303
+
+
+class Tls:
+    rd: Fn[int64, uint64, Ptr[uint8], uint32]
+    wr: Fn[int64, uint64, Ptr[uint8], uint32]
+    ctx: uint64
+    suite: uint32
+    klen: uint32
+    renc: uint32                       # records from the server are encrypted
+    wenc: uint32
+    rkey: Array[32, uint8]
+    riv: Array[12, uint8]
+    rseq: uint64
+    wkey: Array[32, uint8]
+    wiv: Array[12, uint8]
+    wseq: uint64
+    rsec: Array[32, uint8]             # the traffic secrets (KeyUpdate)
+    wsec: Array[32, uint8]
+    rg: AesGcm
+    wg: AesGcm
+    th: Sha256                         # the transcript
+    eof: uint32
+    unclean: uint32
+    err: uint32
+    # the record being read: its plain text is rec[pp .. pp + pn), of type ptype
+    rec: Array[16645, uint8]
+    pp: uint32
+    pn: uint32
+    ptype: uint32
+    # handshake messages not yet used: hs[0 .. hn)
+    hs: Array[12288, uint8]
+    hn: uint32
+    wb: Array[2080, uint8]
+    # the server's key, kept from its Certificate for its CertificateVerify
+    kt: uint32
+    k1: Array[512, uint8]
+    k1len: uint32
+    k2: Array[8, uint8]
+    k2len: uint32
+    certreq: uint32
+    plimit: uint32                     # the server took max_fragment_length or record_size_limit: its records' limit
+    wlim: uint32                       # the longest text we send in one record
+
+
+tls_err: Array[240, uint8]
+
+
+# The roots file a program uses unless it is told otherwise.
+def tls_roots() -> Ptr[uint8]:
+    return "/etc/ssl/cert.pem"
+
+_certs: Array[8, Cert]
+
+
+def _tlen(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def _tcpy(d: Ptr[uint8], s: Ptr[uint8], n: uint32):
+    i: uint32 = 0
+    while i < n:
+        d[i] = s[i]
+        i = i + 1
+
+
+def _wipe(d: Ptr[uint8], n: uint32):
+    i: uint32 = 0
+    while i < n:
+        d[i] = 0
+        i = i + 1
+
+
+def _seterr(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
+    o: uint32 = 0
+    i: uint32 = 0
+    while a[i] != 0 and o + 1 < 240:
+        tls_err[o] = a[i]
+        o = o + 1
+        i = i + 1
+    i = 0
+    while b[i] != 0 and o + 1 < 240:
+        tls_err[o] = b[i]
+        o = o + 1
+        i = i + 1
+    tls_err[o] = 0
+    return -1
+
+
+@noinline
+def _fail(t: Ptr[Tls], a: Ptr[uint8], b: Ptr[uint8]) -> int32:
+    t[0].err = 1
+    return _seterr(a, b)
+
+
+def _be16(p: Ptr[uint8]) -> uint32:
+    return (cast[uint32](p[0]) << 8) | cast[uint32](p[1])
+
+
+def _be24(p: Ptr[uint8]) -> uint32:
+    return (cast[uint32](p[0]) << 16) | (cast[uint32](p[1]) << 8) | cast[uint32](p[2])
+
+
+def _put16(p: Ptr[uint8], v: uint32):
+    p[0] = cast[uint8]((v >> 8) & 0xFF)
+    p[1] = cast[uint8](v & 0xFF)
+
+
+# ------------------------------------------------------------ the key schedule
+
+# HKDF-Expand-Label(secret, label, context, len) (RFC 8446 7.1)
+@noinline
+def tls_expand_label(out: Ptr[uint8], len: uint32, secret: Ptr[uint8], label: Ptr[uint8], ctx: Ptr[uint8], clen: uint32):
+    info: Array[100, uint8]
+    ll: uint32 = _tlen(label)
+    _put16(&info[0], len)
+    info[2] = cast[uint8](6 + ll)
+    _tcpy(&info[3], "tls13 ", 6)
+    _tcpy(&info[9], label, ll)
+    info[9 + ll] = cast[uint8](clen)
+    _tcpy(&info[10 + ll], ctx, clen)
+    hkdf_expand(out, len, secret, &info[0], cast[uint64](10 + ll + clen))
+
+
+# Derive-Secret(secret, label, messages), the messages' hash given.
+def tls_derive(out: Ptr[uint8], secret: Ptr[uint8], label: Ptr[uint8], hash: Ptr[uint8]):
+    tls_expand_label(out, 32, secret, label, hash, 32)
+
+
+def _empty_hash(h: Ptr[uint8]):
+    s: Sha256
+    sha256_init(&s)
+    sha256_final(&s, h)
+
+
+# The transcript's hash so far (the running hash is left as it is).
+def _thash(t: Ptr[Tls], out: Ptr[uint8]):
+    c: Sha256
+    i: uint32 = 0
+    while i < 8:
+        c.h[i] = t[0].th.h[i]
+        i = i + 1
+    _tcpy(&c.buf[0], &t[0].th.buf[0], 64)
+    c.n = t[0].th.n
+    c.total = t[0].th.total
+    sha256_final(&c, out)
+
+
+# The keys of one direction (dir 0: what the server sends) from a traffic secret.
+def tls_keys(t: Ptr[Tls], dir: uint32, secret: Ptr[uint8]):
+    if dir == 0:
+        _tcpy(&t[0].rsec[0], secret, 32)
+        tls_expand_label(&t[0].rkey[0], t[0].klen, secret, "key", "", 0)
+        tls_expand_label(&t[0].riv[0], 12, secret, "iv", "", 0)
+        if t[0].suite == TLS_AES128GCM:
+            aes_gcm_init(&t[0].rg, &t[0].rkey[0], 16)
+        t[0].rseq = 0
+        t[0].renc = 1
+    else:
+        _tcpy(&t[0].wsec[0], secret, 32)
+        tls_expand_label(&t[0].wkey[0], t[0].klen, secret, "key", "", 0)
+        tls_expand_label(&t[0].wiv[0], 12, secret, "iv", "", 0)
+        if t[0].suite == TLS_AES128GCM:
+            aes_gcm_init(&t[0].wg, &t[0].wkey[0], 16)
+        t[0].wseq = 0
+        t[0].wenc = 1
+
+
+def tls_set_suite(t: Ptr[Tls], suite: uint32):
+    t[0].suite = suite
+    t[0].klen = 32
+    if suite == TLS_AES128GCM:
+        t[0].klen = 16
+
+
+# verify_data = HMAC(finished_key, transcript hash) (RFC 8446 4.4.4)
+def tls_finished(out: Ptr[uint8], base: Ptr[uint8], hash: Ptr[uint8]):
+    fk: Array[32, uint8]
+    tls_expand_label(&fk[0], 32, base, "finished", "", 0)
+    hmac_sha256(out, &fk[0], 32, hash, 32)
+    _wipe(&fk[0], 32)
+
+
+def _nonce(n: Ptr[uint8], iv: Ptr[uint8], seq: uint64):
+    _tcpy(n, iv, 12)
+    i: uint32 = 0
+    while i < 8:
+        n[11 - i] = n[11 - i] ^ cast[uint8]((seq >> (8 * i)) & 0xFF)
+        i = i + 1
+
+
+# Open the protected record r[0 .. 5 + clen) in place: its inner text's
+# length (the content type is the byte after it), or -1.
+def tls_open_record(t: Ptr[Tls], r: Ptr[uint8], clen: uint32) -> int32:
+    if clen < 17:
+        return -1
+    nc: Array[12, uint8]
+    _nonce(&nc[0], &t[0].riv[0], t[0].rseq)
+    n: uint32 = clen - 16
+    ok: int32 = 0
+    if t[0].suite == TLS_AES128GCM:
+        ok = aes_gcm_open(&t[0].rg, &nc[0], r, 5, &r[5], cast[uint64](n), &r[5 + n])
+    else:
+        ok = ccp_ietf_open(&t[0].rkey[0], &nc[0], r, 5, &r[5], cast[uint64](n), &r[5 + n])
+    if ok != 0:
+        return -1
+    t[0].rseq = t[0].rseq + 1
+    # the content type is the last byte that is not zero
+    while n > 0 and r[4 + n] == 0:
+        n = n - 1
+    if n == 0:
+        return -1
+    return cast[int32](n - 1)
+
+
+# ------------------------------------------------------------ records
+
+def _readn(t: Ptr[Tls], p: Ptr[uint8], n: uint32) -> int32:
+    got: uint32 = 0
+    while got < n:
+        r: int64 = t[0].rd(t[0].ctx, &p[got], n - got)
+        if r <= 0:
+            if r == 0:
+                return 0
+            return -1
+        got = got + cast[uint32](r)
+    return 1
+
+
+# The next record into rec; its text at pp, pn bytes, type ptype.
+# 1, 0 the server closed the call (at a record's start), -1 an error.
+@noinline
+def _next_record(t: Ptr[Tls]) -> int32:
+    while True:
+        r: int32 = _readn(t, &t[0].rec[0], 5)
+        if r <= 0:
+            if r == 0:
+                t[0].eof = 1
+                return 0
+            return _fail(t, "the call broke", "")
+        typ: uint32 = cast[uint32](t[0].rec[0])
+        len: uint32 = _be16(&t[0].rec[3])
+        if t[0].rec[1] != 3:
+            return _fail(t, "the server does not speak TLS", "")
+        if len > TLS_RMAX - 5:
+            return _fail(t, "the server sent a record longer than TLS allows", "")
+        r = _readn(t, &t[0].rec[5], len)
+        if r <= 0:
+            return _fail(t, "the call broke in the middle of a record", "")
+        if typ == 20:
+            # change_cipher_spec: "middlebox compatibility", passed over
+            if len != 1 or t[0].rec[5] != 1:
+                return _fail(t, "a broken change_cipher_spec record", "")
+            continue
+        if t[0].renc != 0:
+            if typ != 23:
+                return _fail(t, "the server sent an unprotected record after the keys were set", "")
+            n: int32 = tls_open_record(t, &t[0].rec[0], len)
+            if n < 0:
+                return _fail(t, "a record that does not decrypt (bad record MAC)", "")
+            t[0].pp = 5
+            t[0].pn = cast[uint32](n)
+            t[0].ptype = cast[uint32](t[0].rec[5 + cast[uint32](n)])
+        else:
+            if typ != 22 and typ != 21:
+                return _fail(t, "the server sent an unexpected record", "")
+            t[0].pp = 5
+            t[0].pn = len
+            t[0].ptype = typ
+        if t[0].ptype == 21:
+            if t[0].pn < 2:
+                return _fail(t, "a broken alert", "")
+            if t[0].rec[t[0].pp + 1] == 0:
+                t[0].eof = 1
+                t[0].pn = 0
+                return 0
+            return _fail(t, "the server sent the alert ", _alert(cast[uint32](t[0].rec[t[0].pp + 1])))
+        if t[0].pn == 0 and t[0].ptype != 23:
+            return _fail(t, "an empty handshake record", "")
+        return 1
+    return -1
+
+
+def _alert(a: uint32) -> Ptr[uint8]:
+    if a == 10:
+        return "unexpected_message"
+    if a == 20:
+        return "bad_record_mac"
+    if a == 40:
+        return "handshake_failure (nothing in common: no cipher, group or signature both sides have)"
+    if a == 42:
+        return "bad_certificate"
+    if a == 47:
+        return "illegal_parameter"
+    if a == 48:
+        return "unknown_ca"
+    if a == 50:
+        return "decode_error"
+    if a == 51:
+        return "decrypt_error"
+    if a == 70:
+        return "protocol_version (the server does not speak TLS 1.3)"
+    if a == 71:
+        return "insufficient_security"
+    if a == 80:
+        return "internal_error"
+    if a == 109:
+        return "missing_extension"
+    if a == 110:
+        return "unsupported_extension"
+    if a == 112:
+        return "unrecognized_name (the server does not know that name)"
+    if a == 116:
+        return "certificate_required"
+    if a == 120:
+        return "no_application_protocol"
+    return "(an alert of another kind)"
+
+
+# Send one record of type typ with text p[0..n) (n <= TLS_WMAX).
+@noinline
+def _send(t: Ptr[Tls], typ: uint32, p: Ptr[uint8], n: uint32) -> int32:
+    w: Ptr[uint8] = &t[0].wb[0]
+    tot: uint32 = n
+    w[0] = cast[uint8](typ)
+    if t[0].wenc != 0:
+        w[0] = 23
+        tot = n + 17
+    w[1] = 3
+    w[2] = 3
+    if t[0].wenc == 0 and typ == 22:
+        w[2] = 1                        # a ClientHello's record says 3.1 (RFC 8446 5.1)
+    _put16(&w[3], tot)
+    _tcpy(&w[5], p, n)
+    if t[0].wenc != 0:
+        w[5 + n] = cast[uint8](typ)
+        nc: Array[12, uint8]
+        _nonce(&nc[0], &t[0].wiv[0], t[0].wseq)
+        if t[0].suite == TLS_AES128GCM:
+            aes_gcm_seal(&t[0].wg, &nc[0], w, 5, &w[5], cast[uint64](n + 1), &w[6 + n])
+        else:
+            ccp_ietf_seal(&t[0].wkey[0], &nc[0], w, 5, &w[5], cast[uint64](n + 1), &w[6 + n])
+        t[0].wseq = t[0].wseq + 1
+    if t[0].wr(t[0].ctx, w, 5 + tot) != cast[int64](5 + tot):
+        return _fail(t, "the call broke while sending", "")
+    return 0
+
+
+# The next whole handshake message to hs[0 .. 4 + len): its type, or -1.
+def _hs_next(t: Ptr[Tls], len: Ptr[uint32]) -> int32:
+    while True:
+        if t[0].hn >= 4:
+            l: uint32 = _be24(&t[0].hs[1])
+            if l + 4 > TLS_HSMAX:
+                return _fail(t, "the server's handshake message is too long for this system's buffer (certificate chain over 12 KB?)", "")
+            if t[0].hn >= l + 4:
+                len[0] = l
+                return cast[int32](t[0].hs[0])
+        r: int32 = _next_record(t)
+        if r <= 0:
+            if r == 0 and t[0].err == 0:
+                return _fail(t, "the server closed the call in the handshake", "")
+            return -1
+        if t[0].ptype != 22:
+            return _fail(t, "the server sent data before the handshake was done", "")
+        if t[0].hn + t[0].pn > TLS_HSMAX:
+            return _fail(t, "the server's handshake does not fit this system's buffer", "")
+        _tcpy(&t[0].hs[t[0].hn], &t[0].rec[t[0].pp], t[0].pn)
+        t[0].hn = t[0].hn + t[0].pn
+    return -1
+
+
+# The message at hs[0 ..) is used: into the transcript, and out of hs.
+def _hs_done(t: Ptr[Tls], len: uint32):
+    n: uint32 = len + 4
+    sha256_update(&t[0].th, &t[0].hs[0], cast[uint64](n))
+    i: uint32 = 0
+    while i + n < t[0].hn:
+        t[0].hs[i] = t[0].hs[i + n]
+        i = i + 1
+    t[0].hn = t[0].hn - n
+
+
+def tls_init(t: Ptr[Tls], ctx: uint64, rd: Fn[int64, uint64, Ptr[uint8], uint32], wr: Fn[int64, uint64, Ptr[uint8], uint32]):
+    t[0].ctx = ctx
+    t[0].rd = rd
+    t[0].wr = wr
+    t[0].renc = 0
+    t[0].wenc = 0
+    t[0].eof = 0
+    t[0].unclean = 0
+    t[0].err = 0
+    t[0].pn = 0
+    t[0].pp = 0
+    t[0].hn = 0
+    t[0].certreq = 0
+    t[0].kt = 0
+    t[0].plimit = 0
+    t[0].wlim = TLS_WMAX
+    sha256_init(&t[0].th)
+
+
+def tls_net_rd(ctx: uint64, buf: Ptr[uint8], n: uint32) -> int64:
+    return net_read(cast[Ptr[NetConn]](ctx), buf, n, 0)
+
+
+def tls_net_wr(ctx: uint64, buf: Ptr[uint8], n: uint32) -> int64:
+    return net_write(cast[Ptr[NetConn]](ctx), buf, n)
+
+
+# Seconds since 1970 from /dev/time ("SECONDS NANOSECONDS TICKS HZ"), 0
+# when the clock is not set or there is no such file.
+def tls_clock() -> int64:
+    fd: int32 = sys_open("/dev/time")
+    if fd < 0:
+        return 0
+    b: Array[64, uint8]
+    r: int64 = sys_read(fd, &b[0], 63)
+    sys_close(fd)
+    if r <= 0:
+        return 0
+    v: int64 = 0
+    i: uint32 = 0
+    while i < cast[uint32](r) and b[i] >= 48 and b[i] <= 57:
+        v = v * 10 + cast[int64](b[i] - 48)
+        i = i + 1
+    return v
+
+
+# ------------------------------------------------------------ the handshake
+
+def _ext(p: Ptr[uint8], o: uint32, typ: uint32, body: Ptr[uint8], n: uint32) -> uint32:
+    _put16(&p[o], typ)
+    _put16(&p[o + 2], n)
+    _tcpy(&p[o + 4], body, n)
+    return o + 4 + n
+
+
+def _isaddr(name: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    dots: uint32 = 0
+    while name[i] != 0:
+        if name[i] == 46:
+            dots = dots + 1
+        elif name[i] < 48 or name[i] > 57:
+            return 0
+        i = i + 1
+    if dots == 3:
+        return 1
+    return 0
+
+
+# The ClientHello (RFC 8446 4.1.2) into hs-free space wb[5..): its length.
+def _client_hello(t: Ptr[Tls], m: Ptr[uint8], name: Ptr[uint8], pub: Ptr[uint8]) -> uint32:
+    m[0] = 1
+    o: uint32 = 4
+    m[o] = 3
+    m[o + 1] = 3
+    o = o + 2
+    rand_bytes(&m[o], 32)                       # random
+    o = o + 32
+    m[o] = 32                                   # legacy_session_id: random too (compatibility mode)
+    rand_bytes(&m[o + 1], 32)
+    o = o + 33
+    _put16(&m[o], 4)
+    _put16(&m[o + 2], TLS_CHACHA)
+    _put16(&m[o + 4], TLS_AES128GCM)
+    o = o + 6
+    m[o] = 1
+    m[o + 1] = 0                                # no compression
+    o = o + 2
+    eo: uint32 = o
+    o = o + 2
+    e: Array[300, uint8]
+    nl: uint32 = _tlen(name)
+    if _isaddr(name) == 0 and nl > 0 and nl < 256:
+        _put16(&e[0], nl + 3)
+        e[2] = 0
+        _put16(&e[3], nl)
+        _tcpy(&e[5], name, nl)
+        o = _ext(m, o, 0, &e[0], nl + 5)        # server_name
+    o = _ext(m, o, 10, "\x00\x02\x00\x1d", 4)   # supported_groups: x25519
+    # signature_algorithms: ecdsa P-256, P-384, ed25519, rsa_pss_rsae 256/384/512, rsa_pkcs1 256/384/512 (for certificates)
+    o = _ext(m, o, 13, "\x00\x12\x04\x03\x05\x03\x08\x07\x08\x04\x08\x05\x08\x06\x04\x01\x05\x01\x06\x01", 20)
+    o = _ext(m, o, 43, "\x02\x03\x04", 3)       # supported_versions: TLS 1.3
+    e[0] = 0
+    e[1] = 36
+    e[2] = 0
+    e[3] = 0x1d
+    e[4] = 0
+    e[5] = 32
+    _tcpy(&e[6], pub, 32)
+    o = _ext(m, o, 51, &e[0], 38)               # key_share: x25519
+    o = _ext(m, o, 45, "\x01\x01", 2)           # psk_key_exchange_modes: psk_dhe_ke (OpenSSL wants it with a ticket; harmless)
+    o = _ext(m, o, 1, "\x02", 1)                # max_fragment_length: 2^12
+    o = _ext(m, o, 28, "\x10\x01", 2)           # record_size_limit: 4097 (4096 and the type byte)
+    _put16(&m[eo], o - eo - 2)
+    m[1] = 0
+    _put16(&m[2], o - 4)
+    return o
+
+
+# The CertificateVerify's signature (RFC 8446 4.4.3) of the transcript
+# hash by the server's key: 1 when it holds.
+def tls_cv_verify(scheme: uint32, kt: uint32, k1: Ptr[uint8], k1len: uint32, k2: Ptr[uint8], k2len: uint32, hash: Ptr[uint8], sig: Ptr[uint8], slen: uint32) -> uint32:
+    c: Array[130, uint8]
+    i: uint32 = 0
+    while i < 64:
+        c[i] = 32
+        i = i + 1
+    _tcpy(&c[64], "TLS 1.3, server CertificateVerify", 33)
+    c[97] = 0
+    _tcpy(&c[98], hash, 32)
+    dg: Array[64, uint8]
+    if scheme == 0x0807:
+        if kt != KT_ED25519 or slen != 64:
+            return 0
+        return cast[uint32](ed25519_verify(sig, k1, &c[0], 130))
+    if scheme == 0x0403 or scheme == 0x0804:
+        hash2(HASH_SHA256, &dg[0], &c[0], 130, &c[0], 0)
+    elif scheme == 0x0503 or scheme == 0x0805:
+        hash2(HASH_SHA384, &dg[0], &c[0], 130, &c[0], 0)
+    elif scheme == 0x0806:
+        hash2(HASH_SHA512, &dg[0], &c[0], 130, &c[0], 0)
+    else:
+        return 0
+    if scheme == 0x0403:
+        if kt != KT_P256:
+            return 0
+        return ecdsa_verify_der(EC_P256, k1, k1len, &dg[0], 32, sig, slen)
+    if scheme == 0x0503:
+        if kt != KT_P384:
+            return 0
+        return ecdsa_verify_der(EC_P384, k1, k1len, &dg[0], 48, sig, slen)
+    if kt != KT_RSA:
+        return 0
+    hid: uint32 = HASH_SHA256
+    if scheme == 0x0805:
+        hid = HASH_SHA384
+    elif scheme == 0x0806:
+        hid = HASH_SHA512
+    return rsa_verify(RSA_PSS, hid, k1, k1len, k2, k2len, &dg[0], sig, slen)
+
+
+def _server_hello(t: Ptr[Tls], len: uint32, sid: Ptr[uint8], peer: Ptr[uint8]) -> int32:
+    m: Ptr[uint8] = &t[0].hs[4]
+    if len < 38 + 32:
+        return _fail(t, "a ServerHello too short", "")
+    # the random of a HelloRetryRequest (RFC 8446 4.1.3)
+    if _tsame(&m[2], "\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c", 32) != 0:
+        return _fail(t, "the server asks for a key exchange other than X25519 (HelloRetryRequest), which this system does not have", "")
+    if m[34] != 32 or _tsame(&m[35], sid, 32) == 0:
+        return _fail(t, "the ServerHello does not echo the session id", "")
+    o: uint32 = 67
+    cs: uint32 = _be16(&m[o])
+    if cs != TLS_AES128GCM and cs != TLS_CHACHA:
+        return _fail(t, "the server chose a cipher that was not offered", "")
+    tls_set_suite(t, cs)
+    o = o + 3
+    if o + 2 > len:
+        return _fail(t, "the server does not speak TLS 1.3 (a ServerHello without extensions)", "")
+    el: uint32 = _be16(&m[o])
+    o = o + 2
+    if o + el != len:
+        return _fail(t, "a ServerHello of the wrong length", "")
+    ver: uint32 = 0
+    ks: uint32 = 0
+    while o + 4 <= len:
+        et: uint32 = _be16(&m[o])
+        en: uint32 = _be16(&m[o + 2])
+        o = o + 4
+        if o + en > len:
+            return _fail(t, "a broken ServerHello extension", "")
+        if et == 43 and en == 2:
+            ver = _be16(&m[o])
+        elif et == 51:
+            if en != 36 or _be16(&m[o]) != 0x1d or _be16(&m[o + 2]) != 32:
+                return _fail(t, "the server's key share is not X25519", "")
+            _tcpy(peer, &m[o + 4], 32)
+            ks = 1
+        o = o + en
+    if ver != 0x0304:
+        return _fail(t, "the server does not speak TLS 1.3 (this system has nothing older)", "")
+    if ks == 0:
+        return _fail(t, "the ServerHello has no key share", "")
+    return 0
+
+
+# EncryptedExtensions (RFC 8446 4.3.1): what the server took of ours.
+def _encrypted_extensions(t: Ptr[Tls], len: uint32) -> int32:
+    m: Ptr[uint8] = &t[0].hs[4]
+    if len < 2 or _be16(&m[0]) + 2 != len:
+        return _fail(t, "broken EncryptedExtensions", "")
+    o: uint32 = 2
+    while o + 4 <= len:
+        et: uint32 = _be16(&m[o])
+        en: uint32 = _be16(&m[o + 2])
+        o = o + 4
+        if o + en > len:
+            return _fail(t, "broken EncryptedExtensions", "")
+        if et == 1:
+            if en != 1 or m[o] != 2:
+                return _fail(t, "the server answered max_fragment_length with another size", "")
+            t[0].plimit = 4096
+        elif et == 28:
+            if en != 2 or _be16(&m[o]) < 64:
+                return _fail(t, "a broken record_size_limit", "")
+            v: uint32 = _be16(&m[o]) - 1
+            if v < t[0].wlim:
+                t[0].wlim = v
+            t[0].plimit = 4096
+        o = o + en
+    return 0
+
+
+def _tsame(a: Ptr[uint8], b: Ptr[uint8], n: uint32) -> uint32:
+    i: uint32 = 0
+    while i < n:
+        if a[i] != b[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+# Certificate (RFC 8446 4.4.2): parse the list, check the chain, keep the key.
+def _certificate(t: Ptr[Tls], len: uint32, name: Ptr[uint8], now: int64, roots: Ptr[uint8]) -> int32:
+    m: Ptr[uint8] = &t[0].hs[4]
+    if len < 4:
+        return _fail(t, "a broken Certificate message", "")
+    o: uint32 = 1 + cast[uint32](m[0])                  # certificate_request_context
+    if o + 3 > len:
+        return _fail(t, "a broken Certificate message", "")
+    ll: uint32 = _be24(&m[o])
+    o = o + 3
+    if o + ll != len:
+        return _fail(t, "a broken Certificate message", "")
+    n: uint32 = 0
+    while o < len:
+        if o + 3 > len:
+            return _fail(t, "a broken Certificate message", "")
+        cl: uint32 = _be24(&m[o])
+        o = o + 3
+        if cl == 0 or o + cl + 2 > len:
+            return _fail(t, "a broken Certificate message", "")
+        if n >= X509_MAXCHAIN:
+            return _fail(t, "the server sent more than 8 certificates", "")
+        r: int32 = x509_parse(&_certs[n], &m[o], cl)
+        if r < 0:
+            if r == -2:
+                return _fail(t, "a certificate's key is of a kind this system cannot check (it takes RSA, ECDSA P-256 and P-384, Ed25519)", "")
+            return _fail(t, "a certificate this system cannot read", "")
+        n = n + 1
+        o = o + cl
+        o = o + 2 + _be16(&m[o])                       # the entry's extensions
+    if x509_chain(&_certs[0], n, name, now, roots) < 0:
+        return _fail(t, &x509_err[0], "")
+    c: Ptr[Cert] = &_certs[0]
+    t[0].kt = c[0].kt
+    k1: Ptr[uint8] = &c[0].der[c[0].k1_off]
+    l1: uint32 = c[0].k1_len
+    while l1 > 0 and k1[0] == 0:
+        k1 = &k1[1]
+        l1 = l1 - 1
+    k2: Ptr[uint8] = &c[0].der[c[0].k2_off]
+    l2: uint32 = c[0].k2_len
+    if t[0].kt == KT_RSA:
+        while l2 > 0 and k2[0] == 0:
+            k2 = &k2[1]
+            l2 = l2 - 1
+    else:
+        l2 = 0
+    if l1 > 512 or l2 > 8:
+        return _fail(t, "the server's key is too large (RSA up to 4096 bits)", "")
+    _tcpy(&t[0].k1[0], k1, l1)
+    t[0].k1len = l1
+    _tcpy(&t[0].k2[0], k2, l2)
+    t[0].k2len = l2
+    return 0
+
+
+def tls_handshake(t: Ptr[Tls], name: Ptr[uint8], now: int64, roots: Ptr[uint8]) -> int32:
+    tls_err[0] = 0
+    if now <= 0:
+        return _fail(t, "the clock is not set, so no certificate can be checked (set it: date -s, or sntp)", "")
+    rand_init("/etc/ssl/seed")
+    priv: Array[32, uint8]
+    pub: Array[32, uint8]
+    peer: Array[32, uint8]
+    shared: Array[32, uint8]
+    sid: Array[32, uint8]
+    rand_bytes(&priv[0], 32)
+    x25519_base(&pub[0], &priv[0])
+    m: Ptr[uint8] = &t[0].hs[0]
+    n: uint32 = _client_hello(t, m, name, &pub[0])
+    _tcpy(&sid[0], &m[39], 32)
+    sha256_update(&t[0].th, m, cast[uint64](n))
+    if _send(t, 22, m, n) < 0:
+        return -1
+    len: uint32 = 0
+    typ: int32 = _hs_next(t, &len)
+    if typ < 0:
+        return -1
+    if typ != 2:
+        return _fail(t, "the server did not answer with a ServerHello", "")
+    if _server_hello(t, len, &sid[0], &peer[0]) < 0:
+        return -1
+    _hs_done(t, len)
+    # the handshake secret
+    x25519(&shared[0], &priv[0], &peer[0])
+    _wipe(&priv[0], 32)
+    z: uint32 = 0
+    i: uint32 = 0
+    while i < 32:
+        z = z | cast[uint32](shared[i])
+        i = i + 1
+    if z == 0:
+        return _fail(t, "the server's key share is a weak point", "")
+    zero: Array[32, uint8]
+    _wipe(&zero[0], 32)
+    eh: Array[32, uint8]
+    _empty_hash(&eh[0])
+    sec: Array[32, uint8]
+    d: Array[32, uint8]
+    hsec: Array[32, uint8]
+    h: Array[32, uint8]
+    chs: Array[32, uint8]
+    shs: Array[32, uint8]
+    hkdf_extract(&sec[0], &zero[0], 32, &zero[0], 32)      # early secret
+    tls_derive(&d[0], &sec[0], "derived", &eh[0])
+    hkdf_extract(&hsec[0], &d[0], 32, &shared[0], 32)
+    _wipe(&shared[0], 32)
+    _thash(t, &h[0])
+    tls_derive(&chs[0], &hsec[0], "c hs traffic", &h[0])
+    tls_derive(&shs[0], &hsec[0], "s hs traffic", &h[0])
+    tls_keys(t, 0, &shs[0])
+    # EncryptedExtensions
+    typ = _hs_next(t, &len)
+    if typ < 0:
+        return -1
+    if typ != 8:
+        return _fail(t, "the server did not send EncryptedExtensions", "")
+    if _encrypted_extensions(t, len) < 0:
+        return -1
+    _hs_done(t, len)
+    typ = _hs_next(t, &len)
+    if typ < 0:
+        return -1
+    if typ == 13:
+        t[0].certreq = 1                                    # CertificateRequest: answered with no certificate
+        _hs_done(t, len)
+        typ = _hs_next(t, &len)
+        if typ < 0:
+            return -1
+    if typ != 11:
+        return _fail(t, "the server did not send its certificate", "")
+    if _certificate(t, len, name, now, roots) < 0:
+        return -1
+    _hs_done(t, len)
+    # CertificateVerify
+    typ = _hs_next(t, &len)
+    if typ < 0:
+        return -1
+    if typ != 15:
+        return _fail(t, "the server did not send CertificateVerify", "")
+    cv: Ptr[uint8] = &t[0].hs[4]
+    if len < 4 or _be16(&cv[2]) + 4 != len:
+        return _fail(t, "a broken CertificateVerify", "")
+    _thash(t, &h[0])
+    if tls_cv_verify(_be16(&cv[0]), t[0].kt, &t[0].k1[0], t[0].k1len, &t[0].k2[0], t[0].k2len, &h[0], &cv[4], len - 4) == 0:
+        return _fail(t, "the server's CertificateVerify signature does not hold: it does not have the certificate's key", "")
+    _hs_done(t, len)
+    # Finished
+    typ = _hs_next(t, &len)
+    if typ < 0:
+        return -1
+    if typ != 20 or len != 32:
+        return _fail(t, "the server did not send Finished", "")
+    _thash(t, &h[0])
+    vd: Array[32, uint8]
+    tls_finished(&vd[0], &shs[0], &h[0])
+    if _tsame(&vd[0], &t[0].hs[4], 32) == 0:
+        return _fail(t, "the server's Finished does not match", "")
+    _hs_done(t, len)
+    # the application secrets, from the transcript up to the server's Finished
+    _thash(t, &h[0])
+    msec: Array[32, uint8]
+    cap: Array[32, uint8]
+    sap: Array[32, uint8]
+    tls_derive(&d[0], &hsec[0], "derived", &eh[0])
+    hkdf_extract(&msec[0], &d[0], 32, &zero[0], 32)
+    tls_derive(&cap[0], &msec[0], "c ap traffic", &h[0])
+    tls_derive(&sap[0], &msec[0], "s ap traffic", &h[0])
+    # our side: change_cipher_spec (compatibility), [Certificate], Finished
+    if _send(t, 20, "\x01", 1) < 0:
+        return -1
+    tls_keys(t, 1, &chs[0])
+    fin: Array[36, uint8]
+    if t[0].certreq != 0:
+        fin[0] = 11
+        fin[1] = 0
+        fin[2] = 0
+        fin[3] = 4
+        fin[4] = 0
+        fin[5] = 0
+        fin[6] = 0
+        fin[7] = 0
+        sha256_update(&t[0].th, &fin[0], 8)
+        if _send(t, 22, &fin[0], 8) < 0:
+            return -1
+    _thash(t, &h[0])
+    fin[0] = 20
+    fin[1] = 0
+    fin[2] = 0
+    fin[3] = 32
+    tls_finished(&fin[4], &chs[0], &h[0])
+    if _send(t, 22, &fin[0], 36) < 0:
+        return -1
+    tls_keys(t, 0, &sap[0])
+    tls_keys(t, 1, &cap[0])
+    _wipe(&hsec[0], 32)
+    _wipe(&msec[0], 32)
+    _wipe(&chs[0], 32)
+    _wipe(&shs[0], 32)
+    t[0].pn = 0
+    return 0
+
+
+# KeyUpdate (RFC 8446 4.6.3): the next secret of one direction.
+def _key_update(t: Ptr[Tls], dir: uint32):
+    ns: Array[32, uint8]
+    if dir == 0:
+        tls_expand_label(&ns[0], 32, &t[0].rsec[0], "traffic upd", "", 0)
+    else:
+        tls_expand_label(&ns[0], 32, &t[0].wsec[0], "traffic upd", "", 0)
+    tls_keys(t, dir, &ns[0])
+    _wipe(&ns[0], 32)
+
+
+# Post-handshake messages in the current record's text.
+def _post_hs(t: Ptr[Tls]) -> int32:
+    if t[0].hn + t[0].pn > TLS_HSMAX:
+        return _fail(t, "a post-handshake message too long", "")
+    _tcpy(&t[0].hs[t[0].hn], &t[0].rec[t[0].pp], t[0].pn)
+    t[0].hn = t[0].hn + t[0].pn
+    t[0].pn = 0
+    while t[0].hn >= 4:
+        l: uint32 = _be24(&t[0].hs[1])
+        if l + 4 > TLS_HSMAX:
+            return _fail(t, "a post-handshake message too long", "")
+        if t[0].hn < l + 4:
+            return 0
+        typ: uint32 = cast[uint32](t[0].hs[0])
+        if typ == 24:
+            if l != 1:
+                return _fail(t, "a broken KeyUpdate", "")
+            req: uint32 = cast[uint32](t[0].hs[4])
+            _key_update(t, 0)
+            if req == 1:
+                if _send(t, 22, "\x18\x00\x00\x01\x00", 5) < 0:
+                    return -1
+                _key_update(t, 1)
+        elif typ != 4:
+            return _fail(t, "an unexpected handshake message after the handshake", "")
+        # (NewSessionTicket: there is no resumption, passed over)
+        n: uint32 = l + 4
+        i: uint32 = 0
+        while i + n < t[0].hn:
+            t[0].hs[i] = t[0].hs[i + n]
+            i = i + 1
+        t[0].hn = t[0].hn - n
+    return 0
+
+
+def tls_read(t: Ptr[Tls], buf: Ptr[uint8], n: uint32) -> int64:
+    while t[0].pn == 0:
+        if t[0].err != 0:
+            return -1
+        if t[0].eof != 0:
+            return 0
+        r: int32 = _next_record(t)
+        if r < 0:
+            return -1
+        if r == 0:
+            if t[0].ptype != 21:
+                t[0].unclean = 1        # the call ended without close_notify
+            return 0
+        if t[0].ptype == 22:
+            if _post_hs(t) < 0:
+                return -1
+        elif t[0].ptype != 23:
+            _fail(t, "an unexpected record", "")
+            return -1
+    k: uint32 = n
+    if k > t[0].pn:
+        k = t[0].pn
+    _tcpy(buf, &t[0].rec[t[0].pp], k)
+    t[0].pp = t[0].pp + k
+    t[0].pn = t[0].pn - k
+    return cast[int64](k)
+
+
+def tls_write(t: Ptr[Tls], buf: Ptr[uint8], n: uint32) -> int64:
+    if t[0].err != 0:
+        return -1
+    done: uint32 = 0
+    while done < n:
+        k: uint32 = n - done
+        if k > t[0].wlim:
+            k = t[0].wlim
+        if _send(t, 23, &buf[done], k) < 0:
+            return -1
+        done = done + k
+    return cast[int64](n)
+
+
+def tls_close(t: Ptr[Tls]):
+    if t[0].err == 0 and t[0].wenc != 0:
+        _send(t, 21, "\x01\x00", 2)

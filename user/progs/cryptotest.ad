@@ -4,7 +4,7 @@
 # (lib/crypto/kat.ad: SHA-256, SHA-512, X25519, Ed25519, ChaCha20,
 # Poly1305, the OpenSSH chacha20-poly1305 packet) and of what TLS adds
 # (lib/tls/tlskat.ad: AES-GCM, ChaCha20-Poly1305, SHA-384, HKDF, ECDSA,
-# RSA) on the machine itself.
+# RSA, RFC 8448's key schedule) on the machine itself.
 # Exit status: the number of failures.  Built for the boards with room for
 # it; the Feather's ssh carries a subset (`ssh -T`).
 from lib.crypto.kat import kat_run
