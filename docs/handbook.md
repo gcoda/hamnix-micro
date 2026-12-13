@@ -1513,7 +1513,9 @@ width is:
   recorded sessions of the tests type lines longer than that at the QEMU
   boards and compare what comes back.)
 
-The reverse history search (Ctrl-R) paints one row still.
+The reverse history search (Ctrl-R) paints its line the same way, in rows
+(2026-12-12; it was one row, and a match longer than the terminal was
+painted again a row lower for every key).
 `tests/shell/linewrap_check.py` types long lines at a 40-column terminal of
 its own and looks at its screen after every key; the kit sessions check
 flick's terminal and the panel's console.

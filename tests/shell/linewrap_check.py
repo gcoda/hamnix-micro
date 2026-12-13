@@ -24,6 +24,9 @@ console do), of exactly that width, and the terminal's screen is looked at:
   5  history: Up brings a three-row line back, Down a short one: the long
      one's rows are cleared
   6  Ctrl-C in the middle of a three-row line: the next prompt is below it
+  7  Ctrl-R (the reverse history search) finding a three-row line: the
+     search line painted in rows as well, never more rows than it needs
+     (2026-12-12: it was one row, painted again a row lower for every key)
   0  (first) without $COLUMNS the editor prints what it always did: CR, the
      prompt, the text, ESC [ K, CR, ESC [ n C; no cursor-up or line feed
 
@@ -231,6 +234,14 @@ def main():
     scr = term.text()
     check(scr[:2] == [full3[:W - 1], full3[W - 1:2 * (W - 1)]] and scr[2].startswith(full3[2 * (W - 1):]) and scr[2].endswith("^C") and scr[3].startswith("hamsh$ echo end-mark"),
           "Ctrl-C with the cursor at the start of a three-row line: ^C after the line's end, the next prompt below it (%r)" % scr[2:4])
+
+    # Ctrl-R: the search line in rows (long3 is the newest line with "hhhh")
+    scr, raw = run([b"\x12", b"h", b"h", b"h", b"h"], W)
+    srch = "(reverse-i-search)`hhhh': " + long3
+    rows = [srch[i:i + W - 1] for i in range(0, len(srch), W - 1)]
+    check(scr[:len(rows)] == rows and scr[len(rows)] == ("h" * 90)[:W] and scr[len(rows) + 3].startswith("hamsh$"),
+          "Ctrl-R and four keys of a query: the search line and its three-row match painted in %d rows of 39 from the line's first row, "
+          "no row painted twice; Enter runs the match below it (%r)" % (len(rows), scr[len(rows) - 1:len(rows) + 1]))
 
     r.end()
     return 1 if fails else 0

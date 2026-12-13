@@ -754,8 +754,7 @@ next one opening the terminal ([`power.md`](power.md)).
 - Ctrl-C (Fn+C) reaches hamsh in the terminal as a byte: it clears the line
   being typed, but a program the terminal's shell runs is not interrupted
   (notes go to the console's process group only). The terminal does not
-  scroll back. The reverse history search (Ctrl-R) still paints one row: a
-  match longer than the terminal runs over the edge.
+  scroll back.
 - The gestures and the key map were tried only in the emulator: edge widths,
   distances and the touch panel's orientation on the kit (`touchctl`
   swap/flip, `portrait MADCTL`) are to be set on the real panel.

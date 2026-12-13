@@ -12929,8 +12929,9 @@ def ed_readline() -> int64:
             continue
         if c == 18:                           # Ctrl-R — reverse history search
             if ed_cols != 0 and ed_local_echo != 0 and ed_rows > 0:
-                # a line of several rows: the search's own line (one row,
-                # _rs_paint) starts on the line's first row, the rest cleared
+                # a line of several rows: the search's own line (_rs_paint,
+                # in rows of its own) starts on the line's first row, the
+                # rest cleared
                 if ed_row > 0:
                     _ed_csi_n(ed_row, 65)
                 _ed_esc(cast[Ptr[uint8]]("\r\x1b[J"))
@@ -12942,6 +12943,8 @@ def ed_readline() -> int64:
                 if ed_local_echo != 0:
                     _ed_putc(13)
                     _ed_putc(10)
+                ed_row = 0
+                ed_rows = 0
                 return cast[int64](ed_len)
             # Search cancelled or accepted-for-editing: leave history
             # browsing state fresh and repaint the (possibly loaded) line.
@@ -13086,6 +13089,9 @@ def _rs_paint():
     # entry. Mirrors readline's `(reverse-i-search)'QUERY': MATCH`.
     if ed_local_echo == 0:
         return
+    if ed_cols != 0:
+        _rs_paint_rows()
+        return
     _ed_putc(13)                              # CR — column 0
     _ed_esc(cast[Ptr[uint8]]("(reverse-i-search)`"))
     if rs_qlen > 0:
@@ -13104,6 +13110,67 @@ def _rs_paint():
             if h1 < n:
                 sys_write(1, &hist_buf[0], n - h1)
     _ed_esc(cast[Ptr[uint8]]("\x1b[K"))       # clear stale tail
+
+
+# The search line where the terminal's width is known (ed_cols): painted
+# from its first row, in rows as _ed_redraw_rows paints the edit line, the
+# rows it had before and no longer needs cleared.  Until 2026-12-12 it was
+# one row, CR and ESC [ K: a match longer than the terminal ran over the
+# edge, and every key painted it again a row lower.  ed_row and ed_rows
+# follow it, so the edit line painted after the search starts where it did.
+rs_col: uint64 = 0
+rs_row: uint64 = 0
+
+
+def _rs_put(s: Ptr[uint8], n: uint64):
+    wd: uint64 = ed_cols - 1
+    i: uint64 = 0
+    while i < n:
+        if rs_col >= wd:
+            _ed_esc(cast[Ptr[uint8]]("\x1b[K\r\n"))
+            rs_col = 0
+            rs_row = rs_row + 1
+        k: uint64 = wd - rs_col
+        if k > n - i:
+            k = n - i
+        sys_write(1, &s[i], k)
+        i = i + k
+        rs_col = rs_col + k
+
+
+def _rs_paint_rows():
+    if ed_row > 0:
+        _ed_csi_n(ed_row, 65)                 # up to the line's first row
+    _ed_putc(13)
+    rs_col = 0
+    rs_row = 0
+    _rs_put(cast[Ptr[uint8]]("(reverse-i-search)`"), 19)
+    if rs_qlen > 0:
+        q: Ptr[uint8] = cast[Ptr[uint8]](sb_need(SB_RS_QUERY))
+        _rs_put(q, rs_qlen)
+    _rs_put(cast[Ptr[uint8]]("': "), 3)
+    if rs_back >= 0:
+        slot: uint64 = (hist_count - 1 - cast[uint64](rs_back)) % HIST_MAX
+        n: uint64 = hist_len[slot]
+        if n > 0:
+            h0: uint64 = hist_off[slot]
+            h1: uint64 = n
+            if h0 + h1 > HIST_BYTES:
+                h1 = HIST_BYTES - h0
+            _rs_put(&hist_buf[h0], h1)
+            if h1 < n:
+                _rs_put(&hist_buf[0], n - h1)
+    if ed_rows > rs_row:
+        _ed_esc(cast[Ptr[uint8]]("\x1b[J"))  # rows below from before: gone
+    else:
+        _ed_esc(cast[Ptr[uint8]]("\x1b[K"))
+    if rs_col >= ed_cols - 1:
+        # the text filled its last row: the cursor on a fresh one
+        _ed_esc(cast[Ptr[uint8]]("\r\n\x1b[K"))
+        rs_row = rs_row + 1
+        rs_col = 0
+    ed_rows = rs_row
+    ed_row = rs_row
 
 
 def _rs_accept_into_buf():
