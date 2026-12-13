@@ -12,9 +12,11 @@
 #              card, parsing, decoding, writing the samples), minus the same
 #              for a file it refuses at once (starting the program, the
 #              header), per second of sound
-#   interrupt  /dev/model/audio `bench N`: N blocks of 256 frames through
-#              audio_fill, the DMA interrupt's work, at gain 1 and at a
-#              volume below 100 (a multiply a sample)
+#   interrupt  /dev/model/audio `bench N [S [RATE]]`: N blocks of 256
+#              frames through audio_fill, the DMA interrupt's work, at gain
+#              1 and at a volume below 100 (a multiply a sample); and the
+#              mixer: two and three streams summed and clipped, the 2nd
+#              and 3rd at 44.1 kHz or resampled from RATE
 # The percentages assume one instruction a cycle at 600 MHz (the
 # Cortex-M7 often does better, flash wait states and cache misses worse):
 # they are estimates, not measurements on the chip.  The models' own work
@@ -49,6 +51,10 @@ if wait_for 'hamsh$ ' && wait_for ed-readline-first; then
     sh "echo T-seek2; cat /dev/ticks; play -q -o /dev/null -t 39000 '/sd/books/Short Stories/2 Middle.mp3'; cat /dev/ticks"
     sh 'echo vol 100 > /dev/audioctl; echo bench 2000 > /dev/model/audio; echo B-unity; cat /dev/model/audio'
     sh 'echo vol 60 > /dev/audioctl; echo bench 2000 > /dev/model/audio; echo B-vol60; cat /dev/model/audio'
+    sh 'echo vol 100 > /dev/audioctl; echo bench 2000 2 > /dev/model/audio; echo B-two; cat /dev/model/audio'
+    sh 'echo bench 2000 3 > /dev/model/audio; echo B-three; cat /dev/model/audio'
+    sh 'echo bench 2000 2 22050 > /dev/model/audio; echo B-two22; cat /dev/model/audio'
+    sh 'echo bench 2000 3 8000 > /dev/model/audio; echo B-three8; cat /dev/model/audio'
     printf 'halt 0\r' >&9
 else
     bad "the shell never printed its prompt"
@@ -88,7 +94,9 @@ for name, (n, rate, what) in frames.items():
         rc = 1
 if 'seek' in ms and 'seek2' in ms:
     print('[audioload] ok: play -t 39000 into a 40 s chapter: %.1f M instructions with the index written first, %.1f M with it there (both include decoding the last second and the start-up)' % (ms['seek'][0], ms['seek2'][0]))
-for tag, what in (('B-unity', 'gain 1 (vol 100)'), ('B-vol60', 'vol 60 (a multiply a sample)')):
+for tag, what in (('B-unity', 'gain 1 (vol 100)'), ('B-vol60', 'vol 60 (a multiply a sample)'),
+                  ('B-two', 'two streams mixed'), ('B-three', 'three streams mixed'),
+                  ('B-two22', 'two, the 2nd 22.05 kHz resampled'), ('B-three8', 'three, 2nd and 3rd 8 kHz resampled')):
     m = re.search(tag + r'\s*\n.* bench (\d+)', t)
     if not m:
         print('[audioload] FAIL: no bench result for ' + tag)

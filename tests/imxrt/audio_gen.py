@@ -25,6 +25,15 @@ writes into OUTDIR:
                    long file names, the first two of the list)
   part1.raw, part2.raw  0.25 s each of raw s16le stereo 44100 Hz (left
                    613 Hz, right 907 Hz), for an underrun between them
+  mix/mix-a.wav, mix/mix-b.wav, mix/mix-c.wav  1.5, 0.8 and 0.3 s of
+                   44100 Hz 16-bit stereo noise (every channel its own,
+                   within +-6000: three of them sum without clipping, and
+                   where one starts is found to the frame), for the mixer
+                   (drivers/audio/audio.ad): played at once, the output
+                   must be their sum exactly (in a directory of their own,
+                   kitsys.sh's /sd/mp3/mix: not in the Music app's list)
+  mix/loud-a.wav, mix/loud-b.wav  0.3 s each of the same within +-20000:
+                   their sum clips
 The IMA ADPCM encoder and decoder below are written from the IMA's
 published algorithm (the step and index tables are the standard ones).
 """
@@ -131,6 +140,14 @@ def sine(n, rate, f, a, phase=0.0):
     return [int(round(a * math.sin(2 * math.pi * f * i / rate + phase))) for i in range(n)]
 
 
+def noise(n, amp, seed):
+    x, out = seed, []
+    for _ in range(n):
+        x = (x * 1103515245 + 12345) & 0x7fffffff
+        out.append((x >> 8) % (2 * amp + 1) - amp)
+    return out
+
+
 def s16(v):
     return v - 65536 if v >= 32768 else v
 
@@ -171,6 +188,11 @@ def files():
     raw = b''.join(struct.pack('<hh', l, r) for l, r in zip(L, R))
     out['part1.raw'] = (raw[:len(raw) // 2], None, 44100)
     out['part2.raw'] = (raw[len(raw) // 2:], None, 44100)
+    # the mixer's streams: noise from a linear congruential generator
+    for name, n, amp, seed in (('mix-a', 66150, 6000, 1), ('mix-b', 35280, 6000, 3), ('mix-c', 13230, 6000, 5),
+                               ('loud-a', 13230, 20000, 7), ('loud-b', 13230, 20000, 9)):
+        fr = list(zip(noise(n, amp, seed), noise(n, amp, seed + 1)))
+        out['mix/' + name + '.wav'] = (wav(1, 2, 44100, 16, b''.join(struct.pack('<hh', l, r) for l, r in fr)), fr, 44100)
     return out
 
 
@@ -178,6 +200,7 @@ def main(argv):
     d = argv[1]
     os.makedirs(d, exist_ok=True)
     for name, (blob, _, _) in files().items():
+        os.makedirs(os.path.dirname(os.path.join(d, name)), exist_ok=True)
         with open(os.path.join(d, name), 'wb') as f:
             f.write(blob)
     return 0

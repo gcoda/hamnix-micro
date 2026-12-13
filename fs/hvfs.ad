@@ -2021,7 +2021,11 @@ def _close_index(idx: int32) -> uint64:
             if ofiles[idx].aux0 != 0:
                 kfree(ofiles[idx].aux0)     # the text snapshot (devtree_text)
                 ofiles[idx].aux0 = 0
+            # the driver's close sees which open file ends (dt_snap, as in a write)
+            snap: uint64 = current_thread()[0].dt_snap
+            current_thread()[0].dt_snap = cast[uint64](&ofiles[idx].aux0)
             devtree_open(cast[uint32](ofiles[idx].slot - DEV_TREE), 0)
+            current_thread()[0].dt_snap = snap
         ofiles[idx].kind = 0
     return tok
 
@@ -2728,7 +2732,11 @@ def vfs_write_nb(fd: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int
         if dev == DEV_CONSOLE:
             console_write(buf, n)
         elif dev >= DEV_TREE:
+            # the open file in use, for a driver whose state is per open
+            # (drivers/audio/audio.ad: every open of /dev/audio a stream)
+            current_thread()[0].dt_snap = cast[uint64](&f[0].aux0)
             tw: int64 = _tree_io(dev, 1, buf, n, f[0].pos)
+            current_thread()[0].dt_snap = 0
             if tw > 0:
                 f[0].pos = f[0].pos + cast[uint64](tw)
             return tw

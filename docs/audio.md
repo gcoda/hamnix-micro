@@ -9,17 +9,21 @@ Status (2026-12-02): **built for the Teensy 4.1 (the hack tablet, decision
 i.MX RT1062's MQS on pins 12 (left) and 10 (right) into the tablet's
 headphone jack. Part A is what was built and how it is tested; A.10 is
 MP3 (added 2026-12-02: minimp3 ported to Adder, bit for bit against the C
-in the emulator). Part B, sections 1 to 6, is the design note of
-2026-11-27, kept as written (where the build went another way, A.9 says
-so). The nRF52840 has no audio.
+in the emulator). A.11 is the mixer (added 2026-12-13: several players at
+once, each open of `/dev/audio` a stream; emulator only), A.12 the design
+of recording for v2's microphone (not built). Part B, sections 1 to 6, is
+the design note of 2026-11-27, kept as written (where the build went
+another way, A.9 says so). The nRF52840 has no audio.
 
 ## Part A: what is built
 
 ### A.1 The path
 
 ```
-FILE.wav --play (a process)--> write(/dev/audio) --> ring, 6144 frames (139 ms
-at 44.1 kHz), ITCM --DMA interrupt, audio_fill: volume, fades--> DMA double
+FILE.wav --play (a process)--> write(/dev/audio) --> its stream's ring, 6144
+frames (139 ms at 44.1 kHz; the first stream's in ITCM, others' in PSRAM)
+--DMA interrupt, audio_fill: each stream's volume and fades, resampled to
+the output's rate, summed in 32 bits, clipped (A.11)--> DMA double
 buffer, 2 x 256 frames --eDMA channel 0, 16 bits a request--> SAI3 TDR0
 (FIFO 32 words, a request at 1 or fewer) --> MQS --> PWM on pins 12 / 10
 --> RC filter --> 3.5 mm jack
@@ -27,7 +31,7 @@ buffer, 2 x 256 frames --eDMA channel 0, 16 bits a request--> SAI3 TDR0
 
 | Piece | File | |
 |--|--|--|
-| ring, files, volume, fades, underrun count | `drivers/audio/audio.ad` | board-independent; the board gives the memory and a sink (start(rate), stop()) |
+| streams and their rings, the mixer, files, volumes, fades, underrun count | `drivers/audio/audio.ad` | board-independent; the board gives the first ring's memory and a sink (start(rate), stop()) |
 | MQS sink: PLL4, SAI3, eDMA, the DC ramp, the interrupt | `soc/imxrt1062/mqs.ad` | the route and values of PJRC's `AudioOutputMQS` (Teensy Audio library, MIT; values, not code: [`PROVENANCE.md`](PROVENANCE.md)) |
 | SAI transmitter, eDMA channel | `soc/imxrt/sai.ad`, `soc/imxrt/edma.ad` | the IP blocks the RT1062 and RT1170 share |
 | wiring | `boards/teensy41/devices.ad` (pins, `/dev/audio`), `link.ld` (`__audio_mem_*`), `vectors.S` (IRQ 0 = `dma0_irq_handler`) | |
@@ -89,10 +93,11 @@ on the Teensy is untried.
 | | Bytes | Where |
 |--|--|--|
 | DMA double buffer | 2,048 | ITCM 0x1000 (`__audio_mem_start`) |
-| ring, 6144 frames (139 ms at 44.1 kHz) | 24,576 | ITCM, after it (to 0x7800); 2 KB of ITCM stay free |
-| driver state | about 360 | DTCM .bss |
+| ring, 6144 frames (139 ms at 44.1 kHz) | 24,576 | ITCM, after it (to 0x7800); 2 KB of ITCM stay free: the first stream's |
+| a further stream's ring (A.11) | 24,576 each, while it plays | a block of the program arena, PSRAM first (`palloc_in(..., PA_EXT)`); given back when the stream ends |
+| driver state | about 1,100 (4 streams of 192 bytes; was 360) | DTCM .bss |
 | kernel heap | **0** | (the heap is the scarce memory on this board: with the terminal open a 3 KB thread already made `cat` fail to load, so there is none) |
-| kernel code (flash) | 11.6 KB | audio.ad, mqs.ad, sai.ad, edma.ad, the board's part |
+| kernel code (flash) | 20.1 KB (audio.ad 15.9 KB of it, was 7.4 KB before the mixer) | audio.ad, mqs.ad, sai.ad, edma.ad, the board's part |
 | `play` | 40.2 KB of code (in place from flash: 7.1 KB WAV, the rest MP3 and its 9.6 KB of tables, and WSOLA); 71 KB of data and 8 KB of stack in the arena while it runs (was 21 KB): the MP3 decoder's 35.8 KB (A.10), WSOLA's 13.3 KB, the probe's and index walk's 5 KB, and the WAV path's 12 KB | |
 | flick's Music app | 7.8 KB of code, 1.7 KB of data | |
 | flick's Audiobooks app | about 14 KB of code, 11.5 KB of data (lists, chapters, a 2 KB listing buffer, the shared probe's 5.4 KB) | flick's block: 40 KB |
@@ -109,38 +114,57 @@ cached).
 ### A.4 The files
 
 `/dev/audio` takes PCM, signed 16-bit little-endian, stereo interleaved, at
-`/dev/audioctl`'s rate. `/dev/audioctl` reads a line per item:
+its stream's rate: **every open of the file is a stream** (A.11), and up
+to four play at once. `/dev/audioctl` reads a line per item, then a line
+per stream, oldest first:
 
 ```
 state playing          (playing, paused, idle: running on silence, off)
-rate 44100             (the rate the clocks make, read back from the registers)
-vol 60
-buffer 6144 queued 3172 low 1536
-played 441000          (frames sent since boot)
+rate 44100             (the output's rate the clocks make, read back from the registers)
+vol 60                 (the master volume)
+buffer 6144 queued 3172 low 1536     (a ring's frames; the most queued in a stream; the least any open stream had left)
+played 441000          (frames sent with sound in them, since boot)
 underruns 0 silence 0
 irqs 1723 errors 0 starts 1
-title A long tone
+title A long tone      (the oldest stream's that has one, else the last set)
+streams 2
+stream 7 pid 31 rate 22050 vol 100 state playing queued 3172 low 1536 played 88200 underruns 0 title A long tone
+stream 9 pid 40 rate 44100 vol 100 state playing queued 2300 low 2300 played 2992 underruns 0 title 
 ```
 
-and takes one command a line: `rate 8000..48000`, `vol 0..100` (a square
-law: 50 is -12 dB), `pause`, `resume`, `flush`, `idle MS` (how long the
-output runs on silence before it is switched off, default 2000), `title
-TEXT`. In the Plan 9 way it needs no program: `echo vol 40 >
-/dev/audioctl`, `cat x.raw > /dev/audio`.
+and takes one command a line:
+
+| Command | Does |
+|--|--|
+| `rate 8000..48000` | the rate of the writing process's streams, from its next sample on (samples of the old rate queued in a stream play out first), and of those it opens later; also the rate of a stream whose writer set none (`echo rate 22050 > /dev/audioctl; cat x.raw > /dev/audio` as before) |
+| `title TEXT` | the same way: the writing process's streams |
+| `vol 0..100` | the master volume (a square law: 50 is -12 dB) |
+| `pause`, `resume`, `flush` | every stream (a stream opened after a pause plays: a notification while Music is paused is heard) |
+| `stream ID vol N`, `stream ID pause`, `resume`, `flush` | one stream, ID from the read |
+| `idle MS` | how long the output runs on silence before it is switched off (default 2000) |
+
+In the Plan 9 way it needs no program: `echo vol 40 > /dev/audioctl`,
+`cat x.raw > /dev/audio`, and two `cat`s at once mix.
 
 - **Starting.** The output starts after a write of 256 frames or more (a
   player's blocks), or once a quarter of the ring is queued (`cat` writes
   32 frames at a time; starting on the first of them ran dry at once), or
   when audioctl is read or written. There is no timer for a short sound
   written in small pieces: a thread for it would cost kernel heap.
-- **Underruns** play silence and are counted: an underrun is a silence
-  after which more of the same stream arrives (the writer was late);
-  `silence` counts its frames. A stream begins with the output off or with
-  a `rate`, `flush` or `title` command (every player writes them first), so
-  the end of one file and the start of the next is not an underrun.
+- **Underruns** play silence and are counted, for the stream and the
+  device: an underrun is a silence after which more of the same stream
+  arrives (its writer was late); `silence` counts its frames. A stream
+  (re)begins with its first write or with a `rate`, `flush` or `title`
+  command (every player writes them first), so the end of one file and the
+  start of the next is not an underrun, and neither is the end of one
+  program's stream and the start of another's.
 - **Fades.** The gain moves at most a quarter of full scale per block: a
-  start, a resume, a pause and a volume change fade over up to 4 blocks
-  (23 ms); pause fades out and then holds the ring.
+  start of the output, a resume, a pause and a volume change fade over up
+  to 4 blocks (23 ms); pause fades out and then holds the ring; a flush
+  fades the stream out within one block (5.8 ms) and then drops what it
+  had queued. A stream that joins the running output comes in at its own
+  first sample (unfaded: so a file goes out bit for bit) and leaves with
+  its last.
 - **Clicks at start and stop** (A.8): the MQS driver ramps the pins' DC
   level from 0 V to the middle (1.65 V) over 0.1 s before the first sample,
   and back before switching off.
@@ -190,6 +214,7 @@ decode.
 | `kitsys` MP3 | four MP3s captured from the SAI3 model (MPEG-1 44.1 kHz joint stereo 128 kbps with an ID3 tag, MPEG-1 48 kHz plain stereo 160 kbps, MPEG-2 22.05 kHz mono VBR with a Xing header, MPEG-2.5 8 kHz mono) **bit for bit against minimp3 itself** compiled on the host (`tests/imxrt/mp3ref.c`, the same two macros, started where play starts), from the end of the output's fade-in to the end of the file, and play's frame count equal to the reference's; `play -t 1000` the same against the reference from 1 s on (so the start is to the sample); the rate from the clock registers; `play -i` (tags, chapters). The pass mark is bit-exact or at least 90 dB SNR; it is bit-exact. The MP3s are encoded in the test by the host's ffmpeg with libmp3lame (`tests/imxrt/mp3_gen.py`) or, without it, taken from `tests/imxrt/mp3vec/` (80 KB, synthetic, made the same way) |
 | `kitsys` play -s | `play -s 150` on the 44.1 kHz stereo MP3: two thirds of the frames (within 2 %), the left tone still 1000 Hz and the right 441 Hz (WSOLA keeps the pitch) |
 | `kitsys` Audiobooks | 37 checks: [`flick-micro.md`](flick-micro.md), 6c |
+| `kitsys` mixer (A.11) | three streams (`play`s of 44.1 kHz noise) started one after another: every captured frame their exact sum, through one, two, three, two and one streams; two loud ones: the sum clipped to 16 bits; master `vol 50` and `stream ID vol 50` on a resampled 22.05 kHz stream while it plays, then `stream ID pause`: each at its gain exactly, then silence; a 22.05 kHz `play` over a 44.1 kHz one: the frames equal to the interpolation computed in Python; no underrun added; `/dev/audioctl`'s stream lines |
 | `tests/imxrt/audioload.sh` | the costs below, under `-icount` |
 
 The data paths that matter (DMA half buffers, the ring's wrap, the
@@ -219,8 +244,12 @@ worse): estimates, not measurements on the chip.
 | `play`, MP3 8 kHz mono 16 kbps | 5.2 M a second | 0.9 % |
 | `play`, MP3 8 kHz mono 8 kbps (an audiobook chapter, 40 s) | 4.0 M a second | 0.7 % |
 | `play -t 39000` into that chapter: the index written (555 frames walked) and the last second decoded | 11 M, once; 7 M with the index there | |
-| interrupt (`audio_fill`), vol 100 (gain 1: a copy) | 5,900 a block of 256 frames, 1.0 M a second at 44.1 kHz | 0.17 % |
-| interrupt (`audio_fill`), vol below 100 (a multiply a sample) | 11,500 a block, 2.0 M a second | 0.33 % |
+| interrupt (`audio_fill`), vol 100 (gain 1: a copy) | 6,169 a block of 256 frames, 1.06 M a second at 44.1 kHz (5,900 before the mixer) | 0.18 % |
+| interrupt (`audio_fill`), vol below 100 (a multiply a sample) | 7,961 a block, 1.37 M a second (11,500 before the mixer: the sign extension is now a shift) | 0.23 % |
+| interrupt, two streams mixed (A.11) | 21,767 a block, 3.75 M a second | 0.62 % |
+| interrupt, three streams mixed | 30,525 a block, 5.26 M a second | 0.88 % |
+| interrupt, two, the second a 22.05 kHz stream resampled | 31,047 a block, 5.35 M a second | 0.89 % |
+| interrupt, three, two of them 8 kHz resampled | 44,844 a block, 7.73 M a second (75 us with interrupts held off, at 600 MHz) | 1.29 % |
 
 The decoding figures are the whole run of `play -q -o /dev/null` between
 two reads of /dev/ticks, so they include whatever else ran meanwhile (an
@@ -344,6 +373,103 @@ used (RPSL/RCSL, section 3.1).
   miscompile). And the run-time got the float32 <-> int64 helpers
   (`__aeabi_l2f` and the like, `kernel/rt.ad`) that LLVM calls for a
   64-bit integer conversion.
+
+### A.11 The mixer (2026-12-13, emulator only)
+
+Roadmap wave 3, "Music plus notification sounds": several players at
+once. Each open of `/dev/audio` is a **stream** (a dup or a fork shares
+it, as it shares the open file: `fs/hvfs.ad` names the open file to the
+driver during a write and at the close, `dt_snap`); a stream has its own
+ring, rate, volume, pause and counters, and ends when its file is closed
+and its ring has played out. The shell's redirections are `/fd` names
+(`fs/hvfs.ad`), which have no open file of their own: `cat x.raw >
+/dev/audio` is a stream of the `cat` process, which ends when the process
+has ended and its ring has played out.
+
+- **Rates.** The output runs at one rate: when it starts, the highest rate
+  of the streams with something queued. A stream at another rate is
+  resampled to it in the interrupt by linear interpolation (from silence
+  before its first frame; no filter, so a downsampled stream can alias). A
+  stream whose rate differs while nothing else is queued restarts the
+  output at its own rate (a player's next file, as before the mixer), so a
+  stream that plays alone goes out as it is, bit for bit, and every test
+  of A.6 from before the mixer passes unchanged. A stream on its way out (fading after a
+  flush, its file closed, its writer being killed: Music's "next" kills
+  the play process, which may still put a block in) does not hold the
+  output at its rate. A notification at 44.1
+  kHz over Music at 22.05 kHz is resampled down; Music that starts while a
+  notification at 44.1 kHz plays is resampled to 44.1 kHz until it is the
+  only stream again at a file's start.
+- **Volumes.** A stream's gain is its volume (100 when it starts) times the
+  master's (`vol`), both Q15, a square law each; the sum of the streams in
+  32 bits is clipped to 16. One stream at the output's rate is the old
+  path (a copy at gain 1, a multiply below it); two or more, or one
+  resampled, are summed 32 frames at a time in a 256-byte buffer on the
+  interrupt's stack.
+- **Rings.** The first stream takes the board's ring (ITCM); a further one
+  a 24 KB block of the program arena, PSRAM first, taken at its first
+  write and given back when it ends. A fifth stream, or one without
+  memory for its ring, is refused (`EBUSY`, `ENOMEM`, with the reason in
+  the error string). The kernel heap is not used.
+- **Who controls what.** A player controls its own stream through
+  `audioctl` with `rate` and `title` (they apply to the streams of the
+  process that writes them: `play` writes them before its samples, and
+  its stream takes them, even when another player starts at the same
+  moment). Volume, pause, resume and flush without a stream number are
+  the device's: flick's Music and Audiobooks write them from flick's
+  process. `stream ID ...` is one stream, for a mixer program or the shell.
+- **Tests** (kitsys, `tests/imxrt/audio_check.py`): three `play`s of
+  44.1 kHz noise (`/sd/mp3/mix`) started one after another, every captured
+  frame their exact sum through one, two, three, two and one streams; two
+  loud streams, the sum clipped; the master at 50 and a 22.05 kHz stream
+  turned down to 50 while it plays, each at its gain exactly (after the
+  block where the gain moves), then paused (silent within 4 blocks); a
+  22.05 kHz `play` over a 44.1 kHz one, the frames equal to the
+  interpolation computed in Python; no underrun counted in any of them;
+  `/dev/audioctl`'s stream lines; the underrun test writes both halves through one open
+  file (two `cat`s are two streams now).
+- **CPU** (`tests/imxrt/audioload.sh`, A.7, under `-icount`: instructions,
+  not the chip): one stream as before (6,169 instructions a block at gain
+  1); two streams 21,767 a block (0.62 % of 600 MHz at 44.1 kHz), three
+  30,525 (0.88 %), three with two of them resampled 44,844 (1.29 %, 75 us
+  a block with interrupts held off). The decoders' cost (A.7) is per
+  player and adds up: Music's MP3 and a notification are about 5 %.
+- **Memory**: 768 bytes of driver state more (four streams of 192 bytes),
+  a 24 KB arena block per further stream while it plays, no kernel heap;
+  8.5 KB more kernel code (audio.ad 7.4 KB before, 15.9 KB now: its
+  control file is most of it).
+- **Not done**: a better resampler (polyphase) for music at a rate the
+  output does not run at; per-stream volume for a player's own use
+  (`play -v`); ducking (Music quieter while a notification sounds);
+  stream classes (a notification that pause does not hold); a mixer page
+  in flick.
+
+### A.12 Recording: the design for v2's microphone (not built)
+
+The v1 tablet has no microphone, so nothing of this is built. Plan 9's
+`/dev/audio` records when it is read; this is how v2's microphone (an I2S
+MEMS microphone such as the ICS-43434 on SAI1's receiver, or a PDM one on
+SAI1 with the decimation in software, as PJRC's `AudioInputPDM` does) is
+to slot in without a new file:
+
+- **An open for reading is a capture stream**, as an open for writing is a
+  playing one: its own ring (from the arena, like a further stream's),
+  filled by the receiver's eDMA interrupt (its own channel) through
+  `audio_capture(src, frames)`, the mirror of `audio_fill`; the board
+  gives a source as it gives the sink (`start(rate)`, `stop()`).
+- **Format and rate** as for writing: signed 16-bit little-endian stereo
+  (a mono microphone in both channels), at the reading process's `rate`;
+  the microphone runs at the output's rate when both run (one PLL4, A.2)
+  and a reader at another rate is resampled, as a player is.
+- **A reader that falls behind loses frames**, counted (`overruns`); the
+  interrupt never waits. A read waits for frames as a write waits for
+  room.
+- **audioctl** gains `in recording|off rate R gain G overruns N` on the
+  device and `gain 0..100` (the microphone's, a square law as `vol`);
+  stream lines say `in` or `out`.
+- **Left**: the microphone itself (v2 hardware), the SAI receiver and
+  its DMA channel, echo (the speaker into the microphone) and a `rec`
+  program (`rec -o x.wav -t SECONDS`).
 
 ## Part B: the design note of 2026-11-27
 

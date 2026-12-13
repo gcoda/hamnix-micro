@@ -261,15 +261,17 @@ def devtree_write(n: uint32, buf: Ptr[uint8], cnt: uint64, pos: uint64) -> int64
 #     devtree_set_oc(devtree_add(...), &oc)
 #     oc(arg, 1) at an open: 0, or a negative errno that refuses it
 #     oc(arg, 0) when the last descriptor of that open is closed (also when
-#                its process ends)
+#                its process ends); the thread's dt_snap names that open
+#                file then, as it does during a read or a write of it
+#                (drivers/audio/audio.ad keeps a stream per open)
 # Called with the file layer's lock held: they must not sleep.
-dt_ocn: Array[6, uint8]             # node + 1
-dt_ocf: Array[6, uint32]
+dt_ocn: Array[8, uint8]             # node + 1
+dt_ocf: Array[8, uint32]
 dt_occ: uint32 = 0
 
 
 def devtree_set_oc(node: int32, f: uint64):
-    if node >= 0 and dt_occ < 6:
+    if node >= 0 and dt_occ < 8:
         dt_ocn[dt_occ] = cast[uint8](node + 1)
         dt_ocf[dt_occ] = cast[uint32](f)
         dt_occ = dt_occ + 1

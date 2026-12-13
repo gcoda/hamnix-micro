@@ -60,10 +60,30 @@ sh 'play -s 150 /sd/mp3/st48.mp3'
 sh 'sleep 1'
 seg st48.mp3_s150
 sh 'play -i /sd/mp3/s44.mp3 /sd/mp3/m22v.mp3 "/sd/books/One File.mp3"'
-# an underrun: the second half written 0.5 s after the first ran out
+# an underrun: the second half written 1 s after the first, through the
+# same open file (one stream: two programs that each open /dev/audio are
+# two streams, and the end of one is no underrun)
 sh 'echo capture on > /dev/model/audio'
-sh 'echo rate 44100 > /dev/audioctl; cat /sd/music/part1.raw > /dev/audio; sleep 1; cat /sd/music/part2.raw > /dev/audio; sleep 1'
+sh 'echo rate 44100 > /dev/audioctl; f = open("/dev/audio", "wb") ; f.write(open("/sd/music/part1.raw", "rb").read()) ; sleep 1 ; f.write(open("/sd/music/part2.raw", "rb").read()) ; f.close() ; sleep 1'
 seg underrun
+# the mixer (drivers/audio/audio.ad): every open of /dev/audio a stream.
+# Three plays at once, each started a little after the one before; two that
+# clip; the master volume at 50 and a second stream (a 22.05 kHz file, so
+# resampled) turned down to 50 while it plays alone (its id and pid: the
+# last stream line), then paused and its play ended; one at 22050 Hz over
+# one at 44100
+sh 'echo capture on > /dev/model/audio'
+sh 'play -q /sd/mp3/mix/mix-a.wav &; sleep 0.15 ; play -q /sd/mp3/mix/mix-b.wav &; sleep 0.1 ; play -q /sd/mp3/mix/mix-c.wav ; echo mix3-ctl ; cat /dev/audioctl ; sleep 1.5'
+seg mix3
+sh 'echo capture on > /dev/model/audio'
+sh 'play -q /sd/mp3/mix/loud-a.wav &; sleep 0.1 ; play -q /sd/mp3/mix/loud-b.wav ; sleep 1'
+seg clip
+sh 'echo vol 50 > /dev/audioctl ; echo capture on > /dev/model/audio'
+sh 'play -q /sd/mp3/mix/mix-a.wav &; sleep 0.1 ; play -q "/sd/music/A long tone.wav" &; sleep 2 ; for l in $(grep "^stream " /dev/audioctl) { sid = l.split()[1] ; spid = l.split()[3] } ; echo stream $sid vol 50 > /dev/audioctl ; echo vol-ctl ; cat /dev/audioctl ; sleep 0.6 ; echo stream $sid pause > /dev/audioctl ; sleep 0.3 ; echo kill > /proc/$spid/ctl ; sleep 0.5'
+seg vol
+sh 'echo vol 100 > /dev/audioctl ; echo capture on > /dev/model/audio'
+sh 'play -q /sd/mp3/mix/mix-a.wav &; sleep 0.1 ; play -q /sd/music/low-8bit.wav ; sleep 1.5'
+seg resample
 sh 'play /sd/music/bad-24bit.wav; echo play-status $status'
 sh 'play /sd/music/none.wav; echo play-status $status'
 sh 'echo rate 96000 > /dev/audioctl'

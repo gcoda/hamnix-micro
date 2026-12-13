@@ -57,17 +57,20 @@ fi
 . tests/imxrt/t41image.sh
 t41_image || exit 1
 
-# The card: the sound files (tests/imxrt/audio_gen.py) in /sd/music, a FAT
-# image in the QEMU board's RAM disk.
+# The card: the sound files (tests/imxrt/audio_gen.py) in /sd/music (the
+# mixer's in /sd/mp3/mix: not in the Music app's list, nor a new folder in
+# /sd, which the Files test lists), a FAT image in the QEMU board's RAM
+# disk.
 rm -rf $B/music; python3 -I tests/imxrt/audio_gen.py $B/music || exit 1
 rm -f $B/card.img && truncate -s 2M $B/card.img && mformat -i $B/card.img -F -c 1 -v KIT :: && mmd -i $B/card.img ::music || exit 1
-for f in $B/music/*; do mcopy -i $B/card.img "$f" "::music/$(basename "$f")" || exit 1; done
+for f in $B/music/*; do [ -d "$f" ] || mcopy -i $B/card.img "$f" "::music/$(basename "$f")" || exit 1; done
 # MP3s (tests/imxrt/mp3_gen.py): /sd/mp3 for the decoder's tests, /sd/books
 # for the Audiobooks app, one in /sd/music; and their reference decodes by
 # minimp3 itself on the host (tests/imxrt/mp3ref.c)
 rm -rf $B/gen $B/mp3ref; python3 -I tests/imxrt/mp3_gen.py $B/gen || exit 1
 mmd -i $B/card.img ::mp3 ::books "::books/Short Stories" || exit 1
 for f in $B/gen/mp3/*; do mcopy -i $B/card.img "$f" "::mp3/$(basename "$f")" || exit 1; done
+mmd -i $B/card.img ::mp3/mix && for f in $B/music/mix/*; do mcopy -i $B/card.img "$f" "::mp3/mix/$(basename "$f")" || exit 1; done
 for f in "$B/gen/books/Short Stories"/*; do mcopy -i $B/card.img "$f" "::books/Short Stories/$(basename "$f")" || exit 1; done
 mcopy -i $B/card.img "$B/gen/books/One File.mp3" "::books/One File.mp3" || exit 1
 mcopy -i $B/card.img "$B/gen/music/Tone mp3.mp3" "::music/Tone mp3.mp3" || exit 1
