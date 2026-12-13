@@ -239,6 +239,7 @@ ROOT_monitor := init/monitor_main.ad
 KOBJS_monitor := $(B)/switch.o
 ROOT_selftest := demo/main.ad
 ROOT_fstest := tests/flash/fstest_main.ad
+ROOT_hmtest := tests/hmfs/hmtest_main.ad
 KOBJS_hmicro := $(B)/switch.o
 ROOT_ktest := tests/ktest_main.ad
 KOBJS_ktest := $(B)/switch.o $(B)/fptest.o
@@ -456,7 +457,7 @@ $(B)/hmicro.bin: $(B)/hmicro.elf
 # The kernel tests and the shell session on QEMU's Cortex-M4F machine
 # (tests/m4/run_all.sh).
 test-m4:
-	$(MAKE) BOARD=qemu-m4 ADDER=$(ADDER) build/qemu-m4/hmicro.elf build/qemu-m4/ktest.elf build/qemu-m4/sd.img build/qemu-m4/fstest.elf
+	$(MAKE) BOARD=qemu-m4 ADDER=$(ADDER) build/qemu-m4/hmicro.elf build/qemu-m4/ktest.elf build/qemu-m4/sd.img build/qemu-m4/fstest.elf build/qemu-m4/hmtest.elf
 	ADDER=$(ADDER) bash tests/m4/run_all.sh
 
 # The checks of the i.MX RT code that need no board (tests/imxrt/README).
@@ -477,7 +478,7 @@ run: $(B)/hmicro.elf $(B)/sd.img
 size: $(B)/hmicro.elf
 	$(SIZE) $<
 
-test: $(B)/hmicro.elf $(B)/monitor.elf $(B)/ktest.elf $(B)/selftest.elf $(B)/faulttest.elf $(B)/sd.img $(B)/fstest.elf
+test: $(B)/hmicro.elf $(B)/monitor.elf $(B)/ktest.elf $(B)/selftest.elf $(B)/faulttest.elf $(B)/sd.img $(B)/fstest.elf $(B)/hmtest.elf
 	ADDER=$(ADDER) bash tests/run_all.sh
 
 measure: $(HOST_AC)

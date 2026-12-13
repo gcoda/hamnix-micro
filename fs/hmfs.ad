@@ -1,0 +1,2429 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- hmfs: a copy-on-write file system for the card and for
+# NOR flash, safe against a power cut at any moment.
+#
+# The format, the rules and the reasoning are in docs/fs.md; tools/hmfs.py
+# reads, checks and builds the same format on a PC from that description.
+# In short:
+#
+#   * Everything is a tree of blocks below one 64-byte commit record:
+#     the inode file (128-byte inodes), and below each inode the tree of a
+#     file's bytes or of a directory's entries.  Every pointer holds the
+#     CRC-32 of the block it points to.
+#   * A change writes new copies of the blocks it changes and of every
+#     block above them into blocks nothing reaches, then ONE new commit
+#     record into a slot of its own.  That write is the commit.  Mount
+#     takes the newest whole record and writes nothing.
+#   * Free blocks are those the newest record and the open writers do not
+#     reach; a window of up to 8192 blocks is filled by walking the trees
+#     and handed out in order from a cursor that goes round the device.
+#
+# Two kinds of device: NOR flash through drivers/flash/flash.ad (a region
+# of it), and a block device of 512-byte sectors through two functions the
+# caller gives (the card, or a file on the card).  Several volumes may be
+# mounted at once (HmVol); the caller serialises every call into this file
+# (fs/norvfs.ad holds one lock for all of them), so the buffers below are
+# shared.
+#
+# Errors are negative errno values, as fs/norfs.ad's.
+
+from drivers.flash.flash import flash_read, flash_prog, flash_erase, fl_sector, fl_present
+from mm.slab import kmalloc, kfree, kmalloc_data
+from kernel.rt import rt_memcpy, rt_memset
+
+HM_MAGIC: uint32 = 0x53464D48       # "HMFS"
+HM_VERSION: uint32 = 1
+HM_REC: uint32 = 64                 # bytes of a commit record
+HM_INO: uint32 = 128                # bytes of an inode
+HM_K: uint32 = 12                   # top pointers in an inode
+HM_INLINE: uint32 = 96              # bytes of a file kept in its inode
+HM_HMAX: uint32 = 4                 # the tallest tree
+HM_NAME_MAX: uint32 = 255
+HM_HANDLES: uint32 = 8              # = the dimension of hm_h
+HM_PEND: uint32 = 32                # pointers a writer holds before it writes them into its tree
+HM_WIN: uint32 = 8192               # blocks in the allocator's window (1 KB of bitmap)
+HM_VC: uint32 = 16                  # = the dimension of hm_vc_blk: blocks known to match their CRC
+HM_NONE: uint32 = 0xFFFFFFFF
+
+HM_NOR: uint32 = 1                  # device kinds
+HM_BLK: uint32 = 2
+
+HT_FREE: uint32 = 0                 # inode types
+HT_FILE: uint32 = 1
+HT_DIR: uint32 = 2
+
+HM_WR: uint32 = 1                   # hm_open flags (the same values as norfs's)
+HM_CREATE: uint32 = 2
+HM_TRUNC: uint32 = 4
+
+HM_ENOENT: int32 = -2
+HM_EIO: int32 = -5
+HM_EBADF: int32 = -9
+HM_ENOMEM: int32 = -12
+HM_EBUSY: int32 = -16
+HM_EEXIST: int32 = -17
+HM_ENODEV: int32 = -19
+HM_ENOTDIR: int32 = -20
+HM_EISDIR: int32 = -21
+HM_EINVAL: int32 = -22
+HM_ENFILE: int32 = -23
+HM_EFBIG: int32 = -27
+HM_ENOSPC: int32 = -28
+HM_EROFS: int32 = -30
+HM_ENAMETOOLONG: int32 = -36
+HM_ENOTEMPTY: int32 = -39
+
+
+# The part of the state a commit record holds (docs/fs.md section 3).
+class HmRoot:
+    seq: uint32
+    ih: uint32                      # height of the inode file's tree
+    top: Array[8, uint8]            # its top pointer
+    ninodes: uint32
+    iblocks: uint32
+    fblocks: uint32
+
+
+class HmVol:
+    mounted: uint32
+    kind: uint32                    # HM_NOR or HM_BLK
+    io: uint32                      # a device operation failed: nothing more is written until the next mount
+    bshift: uint32
+    B: uint32
+    F: uint32                       # pointers in an index block
+    ipb: uint32                     # inodes in a block
+    nblocks: uint32
+    sshift: uint32                  # log2 of the commit slot
+    nslots: uint32
+    nbase: uint32                   # HM_NOR: where the volume starts in the flash device
+    nsize: uint32                   # ... and its bytes
+    nsect: uint32                   # HM_BLK: sectors of the device
+    rd: Fn[int32, uint32, uint32, Ptr[uint8]]       # HM_BLK: (sector, count, buffer)
+    wr: Fn[int32, uint32, uint32, Ptr[uint8]]
+    c: HmRoot                       # the newest commit record
+    w: HmRoot                       # what the operation under way has made of it
+    cslot: uint32                   # the slot of c
+    nslot: uint32                   # where the next commit goes
+    nerase: uint32                  # 1: its anchor block is erased first (flash)
+    cursor: uint32                  # the allocator: next block to look at
+    wstart: uint32                  # its window: first block, blocks, filled
+    wn: uint32
+    wok: uint32
+    scanned: uint32                 # blocks looked at since everything taken was last reachable
+    win: Ptr[uint8]                 # the window's bitmap (heap)
+    reserve: uint32                 # blocks a write into a file may not take
+    ihint: uint32                   # where the search for a free inode starts
+    opnew: uint32                   # blocks taken by the operation under way
+    n_commit: uint32
+    n_erase: uint32
+    n_alloc: uint32
+    n_walk: uint32
+    why: Ptr[uint8]                 # why the last mount or format refused
+
+
+class HmHandle:
+    used: uint32
+    vol: Ptr[HmVol]
+    ino: uint32
+    wr: uint32                      # open for writing: the fields below are its uncommitted state
+    fail: uint32                    # a write could not be done: the close commits nothing
+    dirty: uint32
+    im: Ptr[uint8]                  # the inode (heap): as committed, or the writer's private one
+    wb: Ptr[uint8]                  # writer (heap): one block, then the list of HM_PEND pointers
+    wbi: uint32                     # which block of the file wb holds (HM_NONE: none)
+    wbd: uint32                     # wb has bytes not yet written to the device
+    npend: uint32
+    taken: uint32                   # blocks this writer took since its last commit
+
+
+class HmStat:
+    ino: uint32
+    typ: uint32
+    size: uint32
+    mtime: uint32
+    mode: uint32
+    uid: uint32
+    gen: uint32
+    nblocks: uint32
+
+
+class HmCheck:
+    problems: uint32
+    files: uint32
+    dirs: uint32
+    blocks: uint32                  # blocks the tree reaches, the anchor included
+    bytes: uint64
+    first: Ptr[uint8]               # the first problem found, or ""
+
+
+hm_time: uint32 = 0                 # the caller's clock, stored as modification times
+hm_uid: uint32 = 1                  # what a file or directory made next belongs to
+hm_fmode: uint32 = 0x1A4            # ... a file's mode (rw-r--r--)
+hm_dmode: uint32 = 0x1ED            # ... a directory's (rwxr-xr-x)
+hm_h: Array[8, HmHandle]
+hm_mem: uint64 = 0                  # the shared buffers (heap, while a volume is mounted)
+hm_nvol: uint32 = 0                 # volumes mounted
+hm_scr: Ptr[uint8]                  # one block (4096)
+hm_sec: Ptr[uint8]                  # a sector of a block device, cached
+hm_cb: Ptr[uint8]                   # 128 bytes for reading a block piecewise
+hm_lv: Ptr[uint8]                   # 7 * 128: the walk's buffers
+hm_sec_vol: uint64 = 0
+hm_sec_lba: uint32 = 0
+hm_vc_vol: Array[16, uint64]
+hm_vc_blk: Array[16, uint32]
+hm_vc_crc: Array[16, uint32]
+hm_vc_next: uint32 = 0
+hm_crc_tab: Array[16, uint32]
+hm_crc_ready: uint32 = 0
+hm_rec: Array[64, uint8]
+hm_nb: Array[260, uint8]            # a name read from a directory
+hm_taken: uint32 = 0                # blocks taken, ever (writers count theirs from it)
+hm_wl: uint32 = 0                   # walk: what it does (HW_*)
+hm_wvol: Ptr[HmVol]
+hm_wdup: uint32 = 0                 # walk: blocks found reached twice
+hm_wmarks: uint32 = 0               # walk: blocks marked in the window
+hm_chk: Ptr[HmCheck]
+hm_seen: Ptr[uint8]                 # fsck: one bit per inode, set when a directory names it
+
+HW_MARK: uint32 = 1
+HW_CHECK: uint32 = 2
+
+hm_n_walk: uint32 = 0
+hm_wwriters: uint32 = 1             # walk: the open writers' private trees too (not in fsck)
+
+
+# ---------------------------------------------------------------- small things
+def _g16(b: Ptr[uint8], o: uint32) -> uint32:
+    return cast[uint32](b[o]) | (cast[uint32](b[o + 1]) << 8)
+
+
+def _g32(b: Ptr[uint8], o: uint32) -> uint32:
+    return cast[uint32](b[o]) | (cast[uint32](b[o + 1]) << 8) | (cast[uint32](b[o + 2]) << 16) | (cast[uint32](b[o + 3]) << 24)
+
+
+def _p16(b: Ptr[uint8], o: uint32, v: uint32):
+    b[o] = cast[uint8](v & 255)
+    b[o + 1] = cast[uint8]((v >> 8) & 255)
+
+
+def _p32(b: Ptr[uint8], o: uint32, v: uint32):
+    b[o] = cast[uint8](v & 255)
+    b[o + 1] = cast[uint8]((v >> 8) & 255)
+    b[o + 2] = cast[uint8]((v >> 16) & 255)
+    b[o + 3] = cast[uint8]((v >> 24) & 255)
+
+
+def _at(p: Ptr[uint8], o: uint32) -> Ptr[uint8]:
+    return cast[Ptr[uint8]](cast[uint64](p) + cast[uint64](o))
+
+
+def _crc_init():
+    i: uint32 = 0
+    while i < 16:
+        c: uint32 = i
+        k: uint32 = 0
+        while k < 4:
+            if (c & 1) != 0:
+                c = (c >> 1) ^ 0xEDB88320
+            else:
+                c = c >> 1
+            k = k + 1
+        hm_crc_tab[i] = c
+        i = i + 1
+    hm_crc_ready = 1
+
+
+def _crc(c: uint32, p: Ptr[uint8], n: uint32) -> uint32:
+    i: uint32 = 0
+    while i < n:
+        c = c ^ cast[uint32](p[i])
+        c = (c >> 4) ^ hm_crc_tab[c & 15]
+        c = (c >> 4) ^ hm_crc_tab[c & 15]
+        i = i + 1
+    return c
+
+
+# CRC-32 as in zlib.
+def hm_crc32(p: Ptr[uint8], n: uint32) -> uint32:
+    if hm_crc_ready == 0:
+        _crc_init()
+    return _crc(0xFFFFFFFF, p, n) ^ 0xFFFFFFFF
+
+
+# ---------------------------------------------------------------- the device
+# Read n bytes at byte address a of the volume.
+def _rd(v: Ptr[HmVol], a: uint64, buf: Ptr[uint8], n: uint32) -> int32:
+    r: int32 = 0
+    if v[0].kind == HM_NOR:
+        if a + cast[uint64](n) > cast[uint64](v[0].nsize):
+            return HM_EIO
+        r = flash_read(v[0].nbase + cast[uint32](a), buf, n)
+        if r < 0:
+            v[0].io = 1
+            return HM_EIO
+        return 0
+    done: uint32 = 0
+    while done < n:
+        lba: uint32 = cast[uint32]((a + cast[uint64](done)) >> 9)
+        off: uint32 = cast[uint32]((a + cast[uint64](done)) & 511)
+        if lba >= v[0].nsect:
+            return HM_EIO
+        if off == 0 and n - done >= 512:
+            cnt: uint32 = (n - done) >> 9
+            if cnt > v[0].nsect - lba:
+                return HM_EIO
+            r = v[0].rd(lba, cnt, _at(buf, done))
+            if r < 0:
+                v[0].io = 1
+                return HM_EIO
+            done = done + (cnt << 9)
+        else:
+            if hm_sec_vol != cast[uint64](v) or hm_sec_lba != lba:
+                hm_sec_vol = 0
+                r = v[0].rd(lba, 1, hm_sec)
+                if r < 0:
+                    v[0].io = 1
+                    return HM_EIO
+                hm_sec_vol = cast[uint64](v)
+                hm_sec_lba = lba
+            c: uint32 = 512 - off
+            if c > n - done:
+                c = n - done
+            rt_memcpy(cast[uint64](buf) + cast[uint64](done), cast[uint64](hm_sec) + cast[uint64](off), cast[uint64](c))
+            done = done + c
+    return 0
+
+
+# Write n bytes at a: on a block device a and n are multiples of 512.
+def _wr(v: Ptr[HmVol], a: uint64, buf: Ptr[uint8], n: uint32) -> int32:
+    r: int32 = 0
+    if v[0].io != 0:
+        return HM_EIO
+    if v[0].kind == HM_NOR:
+        if a + cast[uint64](n) > cast[uint64](v[0].nsize):
+            return HM_EIO
+        r = flash_prog(v[0].nbase + cast[uint32](a), buf, n)
+    else:
+        lba: uint32 = cast[uint32](a >> 9)
+        cnt: uint32 = n >> 9
+        if (a & 511) != 0 or (n & 511) != 0 or lba >= v[0].nsect or cnt > v[0].nsect - lba:
+            return HM_EIO
+        if hm_sec_vol == cast[uint64](v) and hm_sec_lba >= lba and hm_sec_lba < lba + cnt:
+            hm_sec_vol = 0
+        r = v[0].wr(lba, cnt, buf)
+    if r < 0:
+        v[0].io = 1
+        return HM_EIO
+    return 0
+
+
+# Is block b all 0xFF?  (flash)
+def _blank(v: Ptr[HmVol], a: uint64, n: uint32) -> int32:
+    o: uint32 = 0
+    while o < n:
+        c: uint32 = n - o
+        if c > 128:
+            c = 128
+        if _rd(v, a + cast[uint64](o), hm_cb, c) < 0:
+            return HM_EIO
+        i: uint32 = 0
+        while i < c:
+            if hm_cb[i] != 0xFF:
+                return 0
+            i = i + 1
+        o = o + c
+    return 1
+
+
+# Make block b writable: on flash erased unless it is blank already.
+def _prep(v: Ptr[HmVol], b: uint32) -> int32:
+    if v[0].kind != HM_NOR:
+        return 0
+    a: uint64 = cast[uint64](b) << v[0].bshift
+    k: int32 = _blank(v, a, v[0].B)
+    if k < 0:
+        return k
+    if k == 1:
+        return 0
+    if v[0].io != 0:
+        return HM_EIO
+    o: uint32 = 0
+    while o < v[0].B:
+        if flash_erase(v[0].nbase + cast[uint32](a) + o) < 0:
+            v[0].io = 1
+            return HM_EIO
+        o = o + fl_sector
+    v[0].n_erase = v[0].n_erase + 1
+    return 0
+
+
+# ---------------------------------------------------------------- checked blocks
+def _vc_has(v: Ptr[HmVol], b: uint32, crc: uint32) -> uint32:
+    i: uint32 = 0
+    while i < HM_VC:
+        if hm_vc_blk[i] == b and hm_vc_crc[i] == crc and hm_vc_vol[i] == cast[uint64](v):
+            return 1
+        i = i + 1
+    return 0
+
+
+def _vc_add(v: Ptr[HmVol], b: uint32, crc: uint32):
+    hm_vc_vol[hm_vc_next] = cast[uint64](v)
+    hm_vc_blk[hm_vc_next] = b
+    hm_vc_crc[hm_vc_next] = crc
+    hm_vc_next = (hm_vc_next + 1) % HM_VC
+
+
+def _vc_drop(v: Ptr[HmVol]):
+    i: uint32 = 0
+    while i < HM_VC:
+        if hm_vc_vol[i] == cast[uint64](v):
+            hm_vc_vol[i] = 0
+        i = i + 1
+    if hm_sec_vol == cast[uint64](v):
+        hm_sec_vol = 0
+
+
+# The CRC of block b, read piecewise.
+def _bcrc(v: Ptr[HmVol], b: uint32, out: Ptr[uint32]) -> int32:
+    a: uint64 = cast[uint64](b) << v[0].bshift
+    c: uint32 = 0xFFFFFFFF
+    o: uint32 = 0
+    while o < v[0].B:
+        if _rd(v, a + cast[uint64](o), hm_cb, 128) < 0:
+            return HM_EIO
+        c = _crc(c, hm_cb, 128)
+        o = o + 128
+    out[0] = c ^ 0xFFFFFFFF
+    return 0
+
+
+# Does the block a pointer names hold what the pointer says?
+def _verify(v: Ptr[HmVol], b: uint32, crc: uint32) -> int32:
+    if b < 2 or b >= v[0].nblocks:
+        return HM_EIO
+    if _vc_has(v, b, crc) != 0:
+        return 0
+    got: uint32 = 0
+    if _bcrc(v, b, &got) < 0:
+        return HM_EIO
+    if got != crc:
+        return HM_EIO
+    _vc_add(v, b, crc)
+    return 0
+
+
+# The block pointer p (8 bytes) names, whole, into dst (zeros for a hole),
+# checked.
+def _load(v: Ptr[HmVol], p: Ptr[uint8], dst: Ptr[uint8]) -> int32:
+    b: uint32 = _g32(p, 0)
+    if b == 0:
+        rt_memset(cast[uint64](dst), 0, cast[uint64](v[0].B))
+        return 0
+    if b < 2 or b >= v[0].nblocks:
+        return HM_EIO
+    if _rd(v, cast[uint64](b) << v[0].bshift, dst, v[0].B) < 0:
+        return HM_EIO
+    if hm_crc32(dst, v[0].B) != _g32(p, 4):
+        return HM_EIO
+    _vc_add(v, b, _g32(p, 4))
+    return 0
+
+
+# ---------------------------------------------------------------- the allocator
+def _mark(v: Ptr[HmVol], b: uint32):
+    if b < v[0].wstart or b >= v[0].wstart + v[0].wn:
+        return
+    i: uint32 = b - v[0].wstart
+    m: uint8 = cast[uint8](1 << (i & 7))
+    if (v[0].win[i >> 3] & m) != 0:
+        hm_wdup = hm_wdup + 1
+        return
+    v[0].win[i >> 3] = v[0].win[i >> 3] | m
+    hm_wmarks = hm_wmarks + 1
+
+
+# Fill the window that starts at block s: walk what is reachable.
+def _fill(v: Ptr[HmVol], s: uint32) -> int32:
+    v[0].wstart = s
+    n: uint32 = v[0].nblocks - s
+    if n > HM_WIN:
+        n = HM_WIN
+    v[0].wn = n
+    rt_memset(cast[uint64](v[0].win), 0, cast[uint64]((n + 7) >> 3))
+    v[0].wok = 0
+    r: int32 = _walk(v, HW_MARK)
+    if r < 0:
+        return r
+    v[0].wok = 1
+    v[0].n_walk = v[0].n_walk + 1
+    return 0
+
+
+# Everything taken so far is reachable from the commit record or from an
+# open writer: the window may go round again.
+def _ack(v: Ptr[HmVol]):
+    v[0].scanned = 0
+
+
+# A free block, or 0: none (the window went all the way round since the
+# last _ack), or an error reading the device (v.io).
+def _alloc(v: Ptr[HmVol]) -> uint32:
+    while v[0].scanned < v[0].nblocks - 2:
+        if v[0].cursor < 2 or v[0].cursor >= v[0].nblocks:
+            v[0].cursor = 2
+            v[0].wok = 0                # round again: what was freed since the window was filled is free now
+        if v[0].wok == 0 or v[0].cursor < v[0].wstart or v[0].cursor >= v[0].wstart + v[0].wn:
+            if _fill(v, v[0].cursor) < 0:
+                return 0
+        b: uint32 = v[0].cursor
+        v[0].cursor = b + 1
+        v[0].scanned = v[0].scanned + 1
+        i: uint32 = b - v[0].wstart
+        m: uint8 = cast[uint8](1 << (i & 7))
+        if (v[0].win[i >> 3] & m) == 0:
+            v[0].win[i >> 3] = v[0].win[i >> 3] | m
+            v[0].n_alloc = v[0].n_alloc + 1
+            hm_taken = hm_taken + 1
+            v[0].opnew = v[0].opnew + 1
+            return b
+    return 0
+
+
+# Blocks in use as far as is known: the commit record's, and what the
+# open writers and the operation under way took since (counted high).
+def _est_used(v: Ptr[HmVol]) -> uint32:
+    u: uint32 = 2 + v[0].c.iblocks + v[0].c.fblocks + v[0].opnew
+    i: uint32 = 0
+    while i < HM_HANDLES:
+        if hm_h[i].used != 0 and hm_h[i].wr != 0 and hm_h[i].vol == v:
+            u = u + hm_h[i].taken
+        i = i + 1
+    return u
+
+
+# Write block `src` into a new block; the pointer to it into p (8 bytes).
+def _put(v: Ptr[HmVol], src: Ptr[uint8], p: Ptr[uint8]) -> int32:
+    if v[0].io != 0:
+        return HM_EIO
+    b: uint32 = _alloc(v)
+    if b == 0:
+        if v[0].io != 0:
+            return HM_EIO
+        return HM_ENOSPC
+    r: int32 = _prep(v, b)
+    if r < 0:
+        return r
+    r = _wr(v, cast[uint64](b) << v[0].bshift, src, v[0].B)
+    if r < 0:
+        return r
+    crc: uint32 = hm_crc32(src, v[0].B)
+    _p32(p, 0, b)
+    _p32(p, 4, crc)
+    _vc_add(v, b, crc)
+    return 0
+
+
+# ---------------------------------------------------------------- trees
+# A tree: K top pointers at `top` and a height h >= 1 (docs/fs.md).
+def _span(v: Ptr[HmVol], h: uint32) -> uint64:
+    s: uint64 = 1
+    while h > 1:
+        s = s * cast[uint64](v[0].F)
+        h = h - 1
+    return s
+
+
+# The pointer to block i of the tree, into out (8 bytes; zeros: a hole).
+def _t_get(v: Ptr[HmVol], top: Ptr[uint8], K: uint32, h: uint32, i: uint32, out: Ptr[uint8]) -> int32:
+    rt_memset(cast[uint64](out), 0, 8)
+    sp: uint64 = _span(v, h)
+    t: uint64 = cast[uint64](i) / sp
+    if t >= cast[uint64](K):
+        return 0
+    rt_memcpy(cast[uint64](out), cast[uint64](top) + t * 8, 8)
+    x: uint64 = cast[uint64](i) % sp
+    lv: uint32 = h - 1
+    while lv > 0:
+        b: uint32 = _g32(out, 0)
+        if b == 0:
+            return 0
+        if _verify(v, b, _g32(out, 4)) < 0:
+            return HM_EIO
+        sp = sp / cast[uint64](v[0].F)
+        e: uint64 = x / sp
+        x = x % sp
+        if _rd(v, (cast[uint64](b) << v[0].bshift) + e * 8, out, 8) < 0:
+            return HM_EIO
+        lv = lv - 1
+    return 0
+
+
+# Make the tree tall enough for block i.  hp: its height, np: its block count.
+def _t_grow(v: Ptr[HmVol], top: Ptr[uint8], K: uint32, hp: Ptr[uint32], np: Ptr[uint32], i: uint32) -> int32:
+    while cast[uint64](i) >= cast[uint64](K) * _span(v, hp[0]):
+        if hp[0] >= HM_HMAX:
+            return HM_EFBIG
+        any: uint32 = 0
+        j: uint32 = 0
+        while j < K * 8:
+            if top[j] != 0:
+                any = 1
+            j = j + 1
+        if any != 0:
+            rt_memset(cast[uint64](hm_scr), 0, cast[uint64](v[0].B))
+            rt_memcpy(cast[uint64](hm_scr), cast[uint64](top), cast[uint64](K * 8))
+            p: Array[8, uint8]
+            r: int32 = _put(v, hm_scr, &p[0])
+            if r < 0:
+                return r
+            rt_memset(cast[uint64](top), 0, cast[uint64](K * 8))
+            rt_memcpy(cast[uint64](top), cast[uint64](&p[0]), 8)
+            np[0] = np[0] + 1
+        hp[0] = hp[0] + 1
+    return 0
+
+
+# Set block pointers of the tree: n entries of 12 bytes at ents (index,
+# block, crc), sorted by index, all in the same lowest index block (or, at
+# height 1, all below K).  Copy on write up to the top.
+def _t_set(v: Ptr[HmVol], top: Ptr[uint8], K: uint32, hp: Ptr[uint32], np: Ptr[uint32], ents: Ptr[uint8], n: uint32) -> int32:
+    r: int32 = _t_grow(v, top, K, hp, np, _g32(ents, (n - 1) * 12))
+    if r < 0:
+        return r
+    h: uint32 = hp[0]
+    j: uint32 = 0
+    if h == 1:
+        while j < n:
+            e: Ptr[uint8] = _at(ents, j * 12)
+            ti: uint32 = _g32(e, 0)
+            if _g32(top, ti * 8) == 0 and _g32(e, 4) != 0:
+                np[0] = np[0] + 1
+            _p32(top, ti * 8, _g32(e, 4))
+            _p32(top, ti * 8 + 4, _g32(e, 8))
+            j = j + 1
+        return 0
+    # the path from the top to the lowest index block
+    pb: Array[32, uint8]            # the pointer to the index block at each level (1..3)
+    pe: Array[4, uint32]            # the entry taken in it
+    i0: uint32 = _g32(ents, 0)
+    sp: uint64 = _span(v, h)
+    t: uint32 = cast[uint32](cast[uint64](i0) / sp)
+    x: uint64 = cast[uint64](i0) % sp
+    cur: Array[8, uint8]
+    rt_memcpy(cast[uint64](&cur[0]), cast[uint64](top) + cast[uint64](t) * 8, 8)
+    lv: uint32 = h - 1
+    while lv > 0:
+        rt_memcpy(cast[uint64](&pb[0]) + cast[uint64](lv) * 8, cast[uint64](&cur[0]), 8)
+        sp = sp / cast[uint64](v[0].F)
+        pe[lv] = cast[uint32](x / sp)
+        x = x % sp
+        if _g32(&cur[0], 0) != 0:
+            if _verify(v, _g32(&cur[0], 0), _g32(&cur[0], 4)) < 0:
+                return HM_EIO
+            if _rd(v, (cast[uint64](_g32(&cur[0], 0)) << v[0].bshift) + cast[uint64](pe[lv]) * 8, &cur[0], 8) < 0:
+                return HM_EIO
+        lv = lv - 1
+    # the lowest index block: every entry
+    child: Array[8, uint8]
+    r = _load(v, &pb[8], hm_scr)
+    if r < 0:
+        return r
+    if _g32(&pb[8], 0) == 0:
+        np[0] = np[0] + 1
+    j = 0
+    while j < n:
+        e2: Ptr[uint8] = _at(ents, j * 12)
+        o: uint32 = (_g32(e2, 0) % v[0].F) * 8
+        if _g32(hm_scr, o) == 0 and _g32(e2, 4) != 0:
+            np[0] = np[0] + 1
+        _p32(hm_scr, o, _g32(e2, 4))
+        _p32(hm_scr, o + 4, _g32(e2, 8))
+        j = j + 1
+    r = _put(v, hm_scr, &child[0])
+    if r < 0:
+        return r
+    # and the blocks above it
+    lv = 2
+    while lv < h:
+        r = _load(v, &pb[lv * 8], hm_scr)
+        if r < 0:
+            return r
+        if _g32(&pb[lv * 8], 0) == 0:
+            np[0] = np[0] + 1
+        rt_memcpy(cast[uint64](hm_scr) + cast[uint64](pe[lv]) * 8, cast[uint64](&child[0]), 8)
+        r = _put(v, hm_scr, &child[0])
+        if r < 0:
+            return r
+        lv = lv + 1
+    rt_memcpy(cast[uint64](top) + cast[uint64](t) * 8, cast[uint64](&child[0]), 8)
+    return 0
+
+
+def _t_set1(v: Ptr[HmVol], top: Ptr[uint8], K: uint32, hp: Ptr[uint32], np: Ptr[uint32], i: uint32, p: Ptr[uint8]) -> int32:
+    e: Array[12, uint8]
+    _p32(&e[0], 0, i)
+    rt_memcpy(cast[uint64](&e[0]) + 4, cast[uint64](p), 8)
+    return _t_set(v, top, K, hp, np, &e[0], 1)
+
+
+# ---------------------------------------------------------------- inodes
+# Inode fields (docs/fs.md): 0 type, 1 height, 2 mode, 4 uid, 8 size,
+# 12 mtime, 16 nblocks, 20 parent, 24 generation, 32 the tree's top.
+def _ih(m: Ptr[uint8]) -> uint32:
+    return cast[uint32](m[1])
+
+
+def _top(m: Ptr[uint8]) -> Ptr[uint8]:
+    return _at(m, 32)
+
+
+# Inode `ino` as tree r has it, into dst (128 bytes).
+def _iget(v: Ptr[HmVol], r: Ptr[HmRoot], ino: uint32, dst: Ptr[uint8]) -> int32:
+    rt_memset(cast[uint64](dst), 0, cast[uint64](HM_INO))
+    if ino >= r[0].ninodes:
+        return 0
+    p: Array[8, uint8]
+    rc: int32 = _t_get(v, &r[0].top[0], 1, r[0].ih, ino / v[0].ipb, &p[0])
+    if rc < 0:
+        return rc
+    b: uint32 = _g32(&p[0], 0)
+    if b == 0:
+        return 0
+    if _verify(v, b, _g32(&p[0], 4)) < 0:
+        return HM_EIO
+    return _rd(v, (cast[uint64](b) << v[0].bshift) + cast[uint64]((ino % v[0].ipb) * HM_INO), dst, HM_INO)
+
+
+# Write inode `ino` into the working tree.
+def _iput(v: Ptr[HmVol], ino: uint32, src: Ptr[uint8]) -> int32:
+    w: Ptr[HmRoot] = &v[0].w
+    p: Array[8, uint8]
+    bi: uint32 = ino / v[0].ipb
+    rc: int32 = _t_get(v, &w[0].top[0], 1, w[0].ih, bi, &p[0])
+    if rc < 0:
+        return rc
+    rc = _load(v, &p[0], hm_scr)
+    if rc < 0:
+        return rc
+    old: Ptr[uint8] = _at(hm_scr, (ino % v[0].ipb) * HM_INO)
+    if old[0] != 0:
+        w[0].fblocks = w[0].fblocks - _g32(old, 16)
+    if src[0] != 0:
+        w[0].fblocks = w[0].fblocks + _g32(src, 16)
+    rt_memcpy(cast[uint64](old), cast[uint64](src), cast[uint64](HM_INO))
+    rc = _put(v, hm_scr, &p[0])
+    if rc < 0:
+        return rc
+    return _t_set1(v, &w[0].top[0], 1, &w[0].ih, &w[0].iblocks, bi, &p[0])
+
+
+# A free inode slot of the working tree (the inode file grows by a block of
+# holes when there is none).
+def _ialloc(v: Ptr[HmVol], gen: Ptr[uint32]) -> uint32:
+    w: Ptr[HmRoot] = &v[0].w
+    p: Array[8, uint8]
+    t: Array[4, uint8]
+    i: uint32 = v[0].ihint
+    if i < 2:
+        i = 2
+    while i < w[0].ninodes:
+        if _t_get(v, &w[0].top[0], 1, w[0].ih, i / v[0].ipb, &p[0]) < 0:
+            return 0
+        b: uint32 = _g32(&p[0], 0)
+        if b == 0:
+            gen[0] = 1
+            return i
+        if _verify(v, b, _g32(&p[0], 4)) < 0:
+            return 0
+        a: uint64 = cast[uint64](b) << v[0].bshift
+        while True:
+            if _rd(v, a + cast[uint64]((i % v[0].ipb) * HM_INO), &t[0], 1) < 0:
+                return 0
+            if t[0] == 0:
+                if _rd(v, a + cast[uint64]((i % v[0].ipb) * HM_INO) + 24, &t[0], 4) < 0:
+                    return 0
+                gen[0] = _g32(&t[0], 0) + 1
+                return i
+            i = i + 1
+            if (i % v[0].ipb) == 0:
+                break
+    i = w[0].ninodes
+    w[0].ninodes = w[0].ninodes + v[0].ipb
+    gen[0] = 1
+    if i < 2:
+        i = 2
+    return i
+
+
+# ---------------------------------------------------------------- directories
+# Find `name` (nlen bytes) in directory inode d.  1: found (ino, type, and
+# the entry's byte position in the directory), 0: not there.
+def _dfind(v: Ptr[HmVol], d: Ptr[uint8], name: Ptr[uint8], nlen: uint32, ino: Ptr[uint32], typ: Ptr[uint32], pos: Ptr[uint32]) -> int32:
+    p: Array[8, uint8]
+    eh: Array[8, uint8]
+    nb: uint32 = _g32(d, 8) >> v[0].bshift
+    bi: uint32 = 0
+    while bi < nb:
+        rc: int32 = _t_get(v, _top(d), HM_K, _ih(d), bi, &p[0])
+        if rc < 0:
+            return rc
+        b: uint32 = _g32(&p[0], 0)
+        if b != 0:
+            if _verify(v, b, _g32(&p[0], 4)) < 0:
+                return HM_EIO
+            a: uint64 = cast[uint64](b) << v[0].bshift
+            off: uint32 = 0
+            while off < v[0].B:
+                if _rd(v, a + cast[uint64](off), &eh[0], 8) < 0:
+                    return HM_EIO
+                rl: uint32 = _g16(&eh[0], 4)
+                if rl < 8 or (rl & 3) != 0 or off + rl > v[0].B:
+                    return HM_EIO
+                if _g32(&eh[0], 0) != 0 and cast[uint32](eh[6]) == nlen:
+                    if _rd(v, a + cast[uint64](off) + 8, &hm_nb[0], nlen) < 0:
+                        return HM_EIO
+                    k: uint32 = 0
+                    while k < nlen and hm_nb[k] == name[k]:
+                        k = k + 1
+                    if k == nlen:
+                        ino[0] = _g32(&eh[0], 0)
+                        typ[0] = cast[uint32](eh[7])
+                        pos[0] = (bi << v[0].bshift) + off
+                        return 1
+                off = off + rl
+        bi = bi + 1
+    return 0
+
+
+# Rewrite block bi of directory d from hm_scr (which the caller changed).
+def _dput(v: Ptr[HmVol], d: Ptr[uint8], bi: uint32) -> int32:
+    p: Array[8, uint8]
+    rc: int32 = _put(v, hm_scr, &p[0])
+    if rc < 0:
+        return rc
+    h: uint32 = _ih(d)
+    nbk: uint32 = _g32(d, 16)
+    rc = _t_set1(v, _top(d), HM_K, &h, &nbk, bi, &p[0])
+    d[1] = cast[uint8](h)
+    _p32(d, 16, nbk)
+    return rc
+
+
+def _dload(v: Ptr[HmVol], d: Ptr[uint8], bi: uint32) -> int32:
+    p: Array[8, uint8]
+    rc: int32 = _t_get(v, _top(d), HM_K, _ih(d), bi, &p[0])
+    if rc < 0:
+        return rc
+    rc = _load(v, &p[0], hm_scr)
+    if rc < 0:
+        return rc
+    if _g32(&p[0], 0) == 0:
+        _p16(hm_scr, 4, v[0].B)     # a block that was never written: one empty entry
+    return 0
+
+
+def _esize(nlen: uint32) -> uint32:
+    return (8 + nlen + 3) & 0xFFFFFFFC
+
+
+# Add an entry to directory d (changed in memory: its tree, size, blocks).
+def _dadd(v: Ptr[HmVol], d: Ptr[uint8], name: Ptr[uint8], nlen: uint32, ino: uint32, typ: uint32) -> int32:
+    p: Array[8, uint8]
+    eh: Array[8, uint8]
+    need: uint32 = _esize(nlen)
+    nb: uint32 = _g32(d, 8) >> v[0].bshift
+    bi: uint32 = 0
+    fb: uint32 = HM_NONE
+    fo: uint32 = 0
+    while bi < nb and fb == HM_NONE:
+        rc: int32 = _t_get(v, _top(d), HM_K, _ih(d), bi, &p[0])
+        if rc < 0:
+            return rc
+        b: uint32 = _g32(&p[0], 0)
+        if b == 0:
+            fb = bi
+            fo = 0
+            break
+        if _verify(v, b, _g32(&p[0], 4)) < 0:
+            return HM_EIO
+        a: uint64 = cast[uint64](b) << v[0].bshift
+        off: uint32 = 0
+        while off < v[0].B:
+            if _rd(v, a + cast[uint64](off), &eh[0], 8) < 0:
+                return HM_EIO
+            rl: uint32 = _g16(&eh[0], 4)
+            if rl < 8 or (rl & 3) != 0 or off + rl > v[0].B:
+                return HM_EIO
+            own: uint32 = 0
+            if _g32(&eh[0], 0) != 0:
+                own = _esize(cast[uint32](eh[6]))
+            if rl >= own + need:
+                fb = bi
+                fo = off
+                break
+            off = off + rl
+        bi = bi + 1
+    if fb == HM_NONE:
+        fb = nb
+        fo = 0
+        rt_memset(cast[uint64](hm_scr), 0, cast[uint64](v[0].B))
+        _p16(hm_scr, 4, v[0].B)
+        _p32(d, 8, (nb + 1) << v[0].bshift)
+    else:
+        rc2: int32 = _dload(v, d, fb)
+        if rc2 < 0:
+            return rc2
+    # split the entry at fo (or take it whole if it is unused)
+    e: Ptr[uint8] = _at(hm_scr, fo)
+    rl2: uint32 = _g16(e, 4)
+    if _g32(e, 0) != 0:
+        own2: uint32 = _esize(cast[uint32](e[6]))
+        _p16(e, 4, own2)
+        e = _at(hm_scr, fo + own2)
+        rl2 = rl2 - own2
+    rt_memset(cast[uint64](e), 0, cast[uint64](rl2))
+    _p32(e, 0, ino)
+    _p16(e, 4, rl2)
+    e[6] = cast[uint8](nlen)
+    e[7] = cast[uint8](typ)
+    rt_memcpy(cast[uint64](e) + 8, cast[uint64](name), cast[uint64](nlen))
+    return _dput(v, d, fb)
+
+
+# Remove the entry at byte position pos of directory d.
+def _ddel(v: Ptr[HmVol], d: Ptr[uint8], pos: uint32) -> int32:
+    bi: uint32 = pos >> v[0].bshift
+    off: uint32 = pos & (v[0].B - 1)
+    rc: int32 = _dload(v, d, bi)
+    if rc < 0:
+        return rc
+    o: uint32 = 0
+    prev: uint32 = HM_NONE
+    while o < off:
+        rl: uint32 = _g16(hm_scr, o + 4)
+        if rl < 8 or o + rl > v[0].B:
+            return HM_EIO
+        prev = o
+        o = o + rl
+    if o != off:
+        return HM_EIO
+    e: Ptr[uint8] = _at(hm_scr, off)
+    if prev == HM_NONE:
+        _p32(e, 0, 0)
+    else:
+        pe: Ptr[uint8] = _at(hm_scr, prev)
+        _p16(pe, 4, _g16(pe, 4) + _g16(e, 4))
+    return _dput(v, d, bi)
+
+
+# Make the entry at pos name inode ino (a rename onto an existing name).
+def _dset(v: Ptr[HmVol], d: Ptr[uint8], pos: uint32, ino: uint32, typ: uint32) -> int32:
+    bi: uint32 = pos >> v[0].bshift
+    rc: int32 = _dload(v, d, bi)
+    if rc < 0:
+        return rc
+    e: Ptr[uint8] = _at(hm_scr, pos & (v[0].B - 1))
+    _p32(e, 0, ino)
+    e[7] = cast[uint8](typ)
+    return _dput(v, d, bi)
+
+
+# Call: for each entry of directory d.  Used by list and the empty test:
+# mode 0 counts entries (1 at the first), mode 1 appends "NAME\n" to buf.
+def _dscan(v: Ptr[HmVol], d: Ptr[uint8], mode: uint32, buf: Ptr[uint8], cap: uint32, off: Ptr[uint32]) -> int32:
+    p: Array[8, uint8]
+    eh: Array[8, uint8]
+    nb: uint32 = _g32(d, 8) >> v[0].bshift
+    bi: uint32 = 0
+    while bi < nb:
+        rc: int32 = _t_get(v, _top(d), HM_K, _ih(d), bi, &p[0])
+        if rc < 0:
+            return rc
+        b: uint32 = _g32(&p[0], 0)
+        if b != 0:
+            if _verify(v, b, _g32(&p[0], 4)) < 0:
+                return HM_EIO
+            a: uint64 = cast[uint64](b) << v[0].bshift
+            o: uint32 = 0
+            while o < v[0].B:
+                if _rd(v, a + cast[uint64](o), &eh[0], 8) < 0:
+                    return HM_EIO
+                rl: uint32 = _g16(&eh[0], 4)
+                if rl < 8 or (rl & 3) != 0 or o + rl > v[0].B:
+                    return HM_EIO
+                if _g32(&eh[0], 0) != 0:
+                    if mode == 0:
+                        return 1
+                    nl: uint32 = cast[uint32](eh[6])
+                    if off[0] + nl + 1 <= cap:
+                        if _rd(v, a + cast[uint64](o) + 8, _at(buf, off[0]), nl) < 0:
+                            return HM_EIO
+                        buf[off[0] + nl] = 10
+                        off[0] = off[0] + nl + 1
+                o = o + rl
+        bi = bi + 1
+    return 0
+
+
+# ---------------------------------------------------------------- paths
+# Walk `path` (components split by '/', relative to the root) in the
+# committed tree.  1: found, *ino its inode; 0: all but the last component
+# found, *dir is the directory the last one would be in; or an errno.
+# *lo, *ll: where the last component is in path.
+def _walkp(v: Ptr[HmVol], path: Ptr[uint8], ino: Ptr[uint32], dir: Ptr[uint32], lo: Ptr[uint32], ll: Ptr[uint32]) -> int32:
+    d: Array[128, uint8]
+    cur: uint32 = 1
+    ino[0] = 1
+    dir[0] = 0
+    lo[0] = 0
+    ll[0] = 0
+    i: uint32 = 0
+    while True:
+        while path[i] == 47:
+            i = i + 1
+        if path[i] == 0:
+            return 1
+        s: uint32 = i
+        while path[i] != 0 and path[i] != 47:
+            i = i + 1
+        n: uint32 = i - s
+        if n > HM_NAME_MAX:
+            return HM_ENAMETOOLONG
+        k: uint32 = i
+        while path[k] == 47:
+            k = k + 1
+        last: uint32 = cast[uint32](path[k] == 0)
+        rc: int32 = _iget(v, &v[0].c, cur, &d[0])
+        if rc < 0:
+            return rc
+        if d[0] != HT_DIR:
+            return HM_ENOTDIR
+        if n == 1 and path[s] == 46:
+            if last != 0:
+                return HM_EINVAL
+            continue
+        x: uint32 = 0
+        t: uint32 = 0
+        pos: uint32 = 0
+        rc = _dfind(v, &d[0], _at(path, s), n, &x, &t, &pos)
+        if rc < 0:
+            return rc
+        dir[0] = cur
+        lo[0] = s
+        ll[0] = n
+        if rc == 0:
+            if last != 0:
+                return 0
+            return HM_ENOENT
+        cur = x
+        ino[0] = x
+        if last != 0:
+            return 1
+
+
+# The position of the entry naming `ino` in directory `dir` (found again by
+# name: path[lo..lo+ll)).
+def _entry(v: Ptr[HmVol], dir: Ptr[uint8], path: Ptr[uint8], lo: uint32, ll: uint32, pos: Ptr[uint32]) -> int32:
+    x: uint32 = 0
+    t: uint32 = 0
+    rc: int32 = _dfind(v, dir, _at(path, lo), ll, &x, &t, pos)
+    if rc == 0:
+        return HM_EIO
+    return rc
+
+
+# ---------------------------------------------------------------- commits
+def _op_begin(v: Ptr[HmVol]) -> int32:
+    if v[0].mounted == 0:
+        return HM_ENODEV
+    if v[0].io != 0:
+        return HM_EIO
+    rt_memcpy(cast[uint64](&v[0].w), cast[uint64](&v[0].c), cast[uint64](sizeof(HmRoot)))
+    v[0].opnew = 0
+    return 0
+
+
+def _slot_addr(v: Ptr[HmVol], s: uint32) -> uint64:
+    return cast[uint64](s) << v[0].sshift
+
+
+# Write the commit record of the working tree: it becomes the state.
+def _commit(v: Ptr[HmVol]) -> int32:
+    w: Ptr[HmRoot] = &v[0].w
+    r: Ptr[uint8] = &hm_rec[0]
+    rt_memset(cast[uint64](r), 0, cast[uint64](HM_REC))
+    _p32(r, 0, HM_MAGIC)
+    _p32(r, 4, HM_VERSION)
+    _p32(r, 8, v[0].c.seq + 1)
+    r[12] = cast[uint8](v[0].bshift)
+    r[13] = cast[uint8](v[0].sshift)
+    r[14] = cast[uint8](v[0].kind)
+    r[15] = cast[uint8](w[0].ih)
+    _p32(r, 16, v[0].nblocks)
+    rt_memcpy(cast[uint64](r) + 20, cast[uint64](&w[0].top[0]), 8)
+    _p32(r, 28, w[0].ninodes)
+    _p32(r, 32, w[0].iblocks)
+    _p32(r, 36, w[0].fblocks)
+    _p32(r, 40, v[0].cursor)
+    _p32(r, 44, hm_time)
+    _p32(r, 60, hm_crc32(r, 60))
+    s: uint32 = v[0].nslot
+    perblk: uint32 = v[0].nslots / 2
+    rc: int32 = 0
+    if v[0].kind == HM_NOR:
+        if v[0].nerase != 0:
+            o: uint32 = 0
+            ab: uint32 = (s / perblk) << v[0].bshift
+            while o < v[0].B:
+                if flash_erase(v[0].nbase + ab + o) < 0:
+                    v[0].io = 1
+                    return HM_EIO
+                o = o + fl_sector
+            v[0].n_erase = v[0].n_erase + 1
+            v[0].nerase = 0
+        rc = _wr(v, _slot_addr(v, s), r, HM_REC)
+    else:
+        rt_memset(cast[uint64](hm_scr), 0, 512)
+        rt_memcpy(cast[uint64](hm_scr), cast[uint64](r), cast[uint64](HM_REC))
+        rc = _wr(v, _slot_addr(v, s), hm_scr, 1 << v[0].sshift)
+    if rc < 0:
+        return rc
+    w[0].seq = v[0].c.seq + 1
+    rt_memcpy(cast[uint64](&v[0].c), cast[uint64](w), cast[uint64](sizeof(HmRoot)))
+    v[0].cslot = s
+    v[0].n_commit = v[0].n_commit + 1
+    v[0].opnew = 0
+    _ack(v)
+    return _next_slot(v)
+
+
+# Where the commit after the one in slot cslot goes.
+def _next_slot(v: Ptr[HmVol]) -> int32:
+    perblk: uint32 = v[0].nslots / 2
+    s: uint32 = (v[0].cslot + 1) % v[0].nslots
+    v[0].nerase = 0
+    if v[0].kind != HM_NOR:
+        v[0].nslot = s
+        return 0
+    # flash: a blank slot in the same anchor block, else the other block, erased
+    while (s % perblk) != 0:
+        k: int32 = _blank(v, _slot_addr(v, s), HM_REC)
+        if k < 0:
+            return k
+        if k == 1:
+            v[0].nslot = s
+            return 0
+        s = (s + 1) % v[0].nslots
+    v[0].nslot = s
+    v[0].nerase = 1
+    return 0
+
+
+def _op_end(v: Ptr[HmVol], rc: int32) -> int32:
+    if rc >= 0:
+        rc = _commit(v)
+    if rc < 0:
+        rt_memcpy(cast[uint64](&v[0].w), cast[uint64](&v[0].c), cast[uint64](sizeof(HmRoot)))
+        v[0].opnew = 0
+    return rc
+
+
+# ---------------------------------------------------------------- volumes
+def _bufs() -> int32:
+    if hm_mem != 0:
+        return 0
+    m: uint64 = kmalloc_data(4096 + 512 + 128 + 7 * 128)
+    if m == 0:
+        return HM_ENOMEM
+    hm_mem = m
+    hm_scr = cast[Ptr[uint8]](m)
+    hm_sec = cast[Ptr[uint8]](m + 4096)
+    hm_cb = cast[Ptr[uint8]](m + 4608)
+    hm_lv = cast[Ptr[uint8]](m + 4736)
+    hm_sec_vol = 0
+    if hm_crc_ready == 0:
+        _crc_init()
+    return 0
+
+
+def _bufs_drop():
+    if hm_nvol == 0 and hm_mem != 0:
+        kfree(hm_mem)
+        hm_mem = 0
+        hm_sec_vol = 0
+
+
+# Describe a volume on the flash device: bytes [base, base + size).
+def hm_vol_nor(v: Ptr[HmVol], base: uint32, size: uint32):
+    rt_memset(cast[uint64](v), 0, cast[uint64](sizeof(HmVol)))
+    v[0].kind = HM_NOR
+    v[0].nbase = base
+    v[0].nsize = size
+    v[0].why = ""
+
+
+# Describe a volume on a block device of `sectors` sectors of 512 bytes.
+def hm_vol_blk(v: Ptr[HmVol], sectors: uint32, rd: Fn[int32, uint32, uint32, Ptr[uint8]], wr: Fn[int32, uint32, uint32, Ptr[uint8]]):
+    rt_memset(cast[uint64](v), 0, cast[uint64](sizeof(HmVol)))
+    v[0].kind = HM_BLK
+    v[0].nsect = sectors
+    v[0].rd = rd
+    v[0].wr = wr
+    v[0].nsize = 0
+    v[0].why = ""
+
+
+def _geom(v: Ptr[HmVol], bshift: uint32) -> int32:
+    v[0].bshift = bshift
+    v[0].B = 1 << bshift
+    v[0].F = v[0].B / 8
+    v[0].ipb = v[0].B / HM_INO
+    if v[0].kind == HM_NOR:
+        v[0].sshift = 6
+        if fl_present == 0 or fl_sector == 0 or (v[0].B % fl_sector) != 0:
+            v[0].why = "the block size is not a multiple of the flash's erase sector"
+            return HM_EINVAL
+        v[0].nblocks = v[0].nsize >> bshift
+    else:
+        v[0].sshift = 9
+        v[0].nblocks = v[0].nsect >> (bshift - 9)
+    v[0].nslots = 2 * (v[0].B >> v[0].sshift)
+    if v[0].nblocks < 8:
+        v[0].why = "the device is too small (8 blocks at least)"
+        return HM_EINVAL
+    v[0].reserve = v[0].nblocks / 64
+    if v[0].reserve < 4:
+        v[0].reserve = 4
+    if v[0].reserve > 16:
+        v[0].reserve = 16
+    return 0
+
+
+# Is the commit record at r whole?  (Its fields are not yet checked against the device.)
+def _rec_ok(r: Ptr[uint8]) -> uint32:
+    if _g32(r, 0) != HM_MAGIC or _g32(r, 4) != HM_VERSION:
+        return 0
+    return cast[uint32](hm_crc32(r, 60) == _g32(r, 60))
+
+
+# The newest commit record of the device into hm_rec; its slot, or HM_NONE.
+def _find_rec(v: Ptr[HmVol]) -> uint32:
+    best: uint32 = HM_NONE
+    bseq: uint32 = 0
+    t: Array[64, uint8]
+    s: uint32 = 0
+    while s < v[0].nslots:
+        if _rd(v, _slot_addr(v, s), &t[0], HM_REC) < 0:
+            return HM_NONE
+        if _rec_ok(&t[0]) != 0 and cast[uint32](t[12]) == v[0].bshift and cast[uint32](t[13]) == v[0].sshift and _g32(&t[0], 16) == v[0].nblocks and (best == HM_NONE or _g32(&t[0], 8) > bseq):
+            best = s
+            bseq = _g32(&t[0], 8)
+            rt_memcpy(cast[uint64](&hm_rec[0]), cast[uint64](&t[0]), cast[uint64](HM_REC))
+        s = s + 1
+    return best
+
+
+# Look for an hmfs on the device: 1 there is one, 0 not, or an errno.
+# Reads the commit slots for each block size; writes nothing.
+def hm_probe(v: Ptr[HmVol]) -> int32:
+    if v[0].mounted != 0:
+        return 1
+    if _bufs() < 0:
+        return HM_ENOMEM
+    hm_nvol = hm_nvol + 1
+    r: int32 = 0
+    bs: uint32 = 12
+    while bs >= 9 and r == 0:
+        if _geom(v, bs) == 0 and _find_rec(v) != HM_NONE:
+            r = 1
+        if v[0].io != 0:
+            r = HM_EIO
+        bs = bs - 1
+    hm_nvol = hm_nvol - 1
+    _bufs_drop()
+    return r
+
+
+# Mount: the newest whole commit record.  Writes nothing.
+def hm_mount(v: Ptr[HmVol]) -> int32:
+    if v[0].mounted != 0:
+        return 0
+    v[0].io = 0
+    v[0].why = ""
+    rc: int32 = _bufs()
+    if rc < 0:
+        v[0].why = "out of memory"
+        return rc
+    hm_nvol = hm_nvol + 1
+    found: uint32 = 0
+    bs: uint32 = 12
+    while bs >= 9 and found == 0:
+        if _geom(v, bs) == 0:
+            s: uint32 = _find_rec(v)
+            if s != HM_NONE:
+                found = 1
+                v[0].cslot = s
+        bs = bs - 1
+    if found == 0:
+        hm_nvol = hm_nvol - 1
+        _bufs_drop()
+        if v[0].io != 0:
+            v[0].why = "the device could not be read"
+            return HM_EIO
+        v[0].why = "no hmfs on the device"
+        return HM_ENODEV
+    r: Ptr[uint8] = &hm_rec[0]
+    if cast[uint32](r[15]) < 1 or cast[uint32](r[15]) > HM_HMAX:
+        hm_nvol = hm_nvol - 1
+        _bufs_drop()
+        v[0].why = "the commit record does not fit this device (another size?)"
+        return HM_EINVAL
+    c: Ptr[HmRoot] = &v[0].c
+    c[0].seq = _g32(r, 8)
+    c[0].ih = cast[uint32](r[15])
+    rt_memcpy(cast[uint64](&c[0].top[0]), cast[uint64](r) + 20, 8)
+    c[0].ninodes = _g32(r, 28)
+    c[0].iblocks = _g32(r, 32)
+    c[0].fblocks = _g32(r, 36)
+    v[0].cursor = _g32(r, 40)
+    rt_memcpy(cast[uint64](&v[0].w), cast[uint64](c), cast[uint64](sizeof(HmRoot)))
+    v[0].win = cast[Ptr[uint8]](kmalloc((HM_WIN + 7) / 8))
+    if cast[uint64](v[0].win) == 0:
+        hm_nvol = hm_nvol - 1
+        _bufs_drop()
+        v[0].why = "out of memory"
+        return HM_ENOMEM
+    v[0].wok = 0
+    v[0].scanned = 0
+    v[0].ihint = 2
+    _vc_drop(v)
+    # the root directory must be readable
+    d: Array[128, uint8]
+    rc = _iget(v, c, 1, &d[0])
+    if rc < 0 or d[0] != HT_DIR:
+        kfree(cast[uint64](v[0].win))
+        hm_nvol = hm_nvol - 1
+        _bufs_drop()
+        v[0].why = "the root directory is damaged"
+        return HM_EIO
+    rc = _next_slot(v)
+    if rc < 0:
+        kfree(cast[uint64](v[0].win))
+        hm_nvol = hm_nvol - 1
+        _bufs_drop()
+        return rc
+    v[0].mounted = 1
+    return 0
+
+
+# Forget the volume: open handles on it are dropped, nothing is written
+# (hm_sync first to commit what writers hold).
+def hm_unmount(v: Ptr[HmVol]) -> int32:
+    i: uint32 = 0
+    while i < HM_HANDLES:
+        if hm_h[i].used != 0 and hm_h[i].vol == v:
+            _hfree(&hm_h[i])
+        i = i + 1
+    if v[0].mounted == 0:
+        return 0
+    v[0].mounted = 0
+    kfree(cast[uint64](v[0].win))
+    _vc_drop(v)
+    hm_nvol = hm_nvol - 1
+    _bufs_drop()
+    return 0
+
+
+# Make an empty file system with blocks of 1 << bshift bytes.  force 0: only
+# on a device that is blank (flash: all 0xFF; a block device: the anchor
+# all zero or all 0xFF).  The volume is left mounted.
+def hm_format(v: Ptr[HmVol], bshift: uint32, force: uint32) -> int32:
+    if v[0].mounted != 0:
+        if force == 0:
+            v[0].why = "the device holds an hmfs (force erases it)"
+            return HM_EEXIST
+        hm_unmount(v)
+    v[0].io = 0
+    rc: int32 = _bufs()
+    if rc < 0:
+        return rc
+    hm_nvol = hm_nvol + 1
+    rc = _geom(v, bshift)
+    if rc < 0:
+        hm_nvol = hm_nvol - 1
+        _bufs_drop()
+        return rc
+    if force == 0:
+        k: int32 = _format_blank(v)
+        if k <= 0:
+            hm_nvol = hm_nvol - 1
+            _bufs_drop()
+            if k < 0:
+                return k
+            v[0].why = "the device is not blank (force erases it)"
+            return HM_EEXIST
+    # no old commit record may survive: the anchor first
+    a: uint32 = 0
+    while a < 2:
+        if v[0].kind == HM_NOR:
+            o: uint32 = 0
+            while o < v[0].B:
+                if flash_erase(v[0].nbase + (a << bshift) + o) < 0:
+                    v[0].io = 1
+                o = o + fl_sector
+            v[0].n_erase = v[0].n_erase + 1
+        else:
+            rt_memset(cast[uint64](hm_scr), 0, cast[uint64](v[0].B))
+            _wr(v, cast[uint64](a) << bshift, hm_scr, v[0].B)
+        a = a + 1
+    if v[0].io != 0:
+        hm_nvol = hm_nvol - 1
+        _bufs_drop()
+        v[0].why = "the device failed"
+        return HM_EIO
+    v[0].win = cast[Ptr[uint8]](kmalloc((HM_WIN + 7) / 8))
+    if cast[uint64](v[0].win) == 0:
+        hm_nvol = hm_nvol - 1
+        _bufs_drop()
+        return HM_ENOMEM
+    _vc_drop(v)
+    rt_memset(cast[uint64](&v[0].c), 0, cast[uint64](sizeof(HmRoot)))
+    v[0].c.ih = 1
+    v[0].cursor = 2
+    v[0].wok = 0
+    v[0].scanned = 0
+    v[0].ihint = 2
+    v[0].cslot = v[0].nslots - 1
+    v[0].nslot = 0
+    v[0].nerase = 0
+    v[0].mounted = 1
+    rt_memcpy(cast[uint64](&v[0].w), cast[uint64](&v[0].c), cast[uint64](sizeof(HmRoot)))
+    v[0].w.ninodes = v[0].ipb
+    root: Array[128, uint8]
+    rt_memset(cast[uint64](&root[0]), 0, cast[uint64](HM_INO))
+    root[0] = cast[uint8](HT_DIR)
+    root[1] = 1
+    _p16(&root[0], 2, hm_dmode & 0x1FF)
+    _p32(&root[0], 4, hm_uid)
+    _p32(&root[0], 12, hm_time)
+    _p32(&root[0], 20, 1)
+    _p32(&root[0], 24, 1)
+    rc = _iput(v, 1, &root[0])
+    if rc >= 0:
+        rc = _commit(v)
+    if rc < 0:
+        hm_unmount(v)
+        v[0].why = "the device failed"
+        return rc
+    return 0
+
+
+# 1 if the device is blank enough to be formatted without force.
+def _format_blank(v: Ptr[HmVol]) -> int32:
+    if v[0].kind == HM_NOR:
+        return _blank(v, 0, v[0].nsize)
+    # a block device: its anchor all zero or all 0xFF
+    a: uint32 = 0
+    z: uint32 = 1
+    f: uint32 = 1
+    while a < 2 * v[0].B:
+        if _rd(v, cast[uint64](a), hm_cb, 128) < 0:
+            return HM_EIO
+        i: uint32 = 0
+        while i < 128:
+            if hm_cb[i] != 0:
+                z = 0
+            if hm_cb[i] != 0xFF:
+                f = 0
+            i = i + 1
+        a = a + 128
+    return cast[int32](z | f)
+
+
+# ---------------------------------------------------------------- the walk
+# Visit every block the commit record and the open writers reach: mark it
+# in the window (HW_MARK), or check it (HW_CHECK: fsck).  The walk's own
+# buffers: hm_lv + 128 * k, k 0..2 the inode file's index levels 1..3,
+# 3 an inode, 4..6 a file's index levels 1..3.
+def _walk(v: Ptr[HmVol], what: uint32) -> int32:
+    hm_wl = what
+    hm_wvol = v
+    hm_n_walk = hm_n_walk + 1
+    _mark(v, 0)
+    _mark(v, 1)
+    c: Ptr[HmRoot] = &v[0].c
+    rc: int32 = _wtree(v, &c[0].top[0], 1, c[0].ih, 1, 0)
+    if rc < 0:
+        return rc
+    if what == HW_MARK and hm_wwriters != 0:
+        i: uint32 = 0
+        while i < HM_HANDLES:
+            hp: Ptr[HmHandle] = &hm_h[i]
+            if hp[0].used != 0 and hp[0].wr != 0 and hp[0].vol == v:
+                m: Ptr[uint8] = hp[0].im
+                if _ih(m) != 0:
+                    rc = _wtree(v, _top(m), HM_K, _ih(m), 0, 0)
+                    if rc < 0:
+                        return rc
+                j: uint32 = 0
+                while j < hp[0].npend:
+                    _mark(v, _g32(hp[0].wb, v[0].B + j * 12 + 4))
+                    j = j + 1
+            i = i + 1
+    return 0
+
+
+# One tree: K top pointers.  ifile: it is the inode file (its data blocks
+# are inode blocks, whose inodes' trees are walked too).  ino: whose tree
+# (fsck).
+def _wtree(v: Ptr[HmVol], top: Ptr[uint8], K: uint32, h: uint32, ifile: uint32, ino: uint32) -> int32:
+    k: uint32 = 0
+    while k < K:
+        b: uint32 = _g32(top, k * 8)
+        if b != 0:
+            rc: int32 = _wnode(v, b, _g32(top, k * 8 + 4), h - 1, ifile, ino, cast[uint64](k) * _span(v, h))
+            if rc < 0:
+                return rc
+        k = k + 1
+    return 0
+
+
+def _wnode(v: Ptr[HmVol], b: uint32, crc: uint32, lv: uint32, ifile: uint32, ino: uint32, first: uint64) -> int32:
+    if b < 2 or b >= v[0].nblocks:
+        if hm_wl == HW_CHECK:
+            _bad("a pointer names a block outside the device")
+        return 0
+    _mark(v, b)
+    if hm_wl == HW_CHECK:
+        hm_chk[0].blocks = hm_chk[0].blocks + 1
+        got: uint32 = 0
+        if _bcrc(v, b, &got) < 0:
+            return HM_EIO
+        if got != crc:
+            _bad("a block does not match the CRC its pointer holds")
+            return 0
+    if lv == 0:
+        if ifile != 0:
+            return _winodes(v, b, cast[uint32](first))
+        if hm_wl == HW_CHECK and ino != 0:
+            return _wdirblk(v, b, ino)
+        return 0
+    base: uint32 = 0
+    if ifile == 0:
+        base = 4 * 128
+    lb: Ptr[uint8] = _at(hm_lv, base + (lv - 1) * 128)
+    sp: uint64 = _span(v, lv)        # blocks below each entry
+    a: uint64 = cast[uint64](b) << v[0].bshift
+    j: uint32 = 0
+    while j < v[0].F:
+        if (j & 15) == 0:
+            if _rd(v, a + cast[uint64](j) * 8, lb, 128) < 0:
+                return HM_EIO
+        cb: uint32 = _g32(lb, (j & 15) * 8)
+        if cb != 0:
+            rc: int32 = _wnode(v, cb, _g32(lb, (j & 15) * 8 + 4), lv - 1, ifile, ino, first + cast[uint64](j) * sp)
+            if rc < 0:
+                return rc
+        j = j + 1
+    return 0
+
+
+# The inodes of inode block b (the inode file's block number bi).
+def _winodes(v: Ptr[HmVol], b: uint32, bi: uint32) -> int32:
+    m: Ptr[uint8] = _at(hm_lv, 3 * 128)
+    a: uint64 = cast[uint64](b) << v[0].bshift
+    k: uint32 = 0
+    while k < v[0].ipb:
+        ino: uint32 = bi * v[0].ipb + k
+        if _rd(v, a + cast[uint64](k * HM_INO), m, HM_INO) < 0:
+            return HM_EIO
+        if m[0] != 0:
+            if hm_wl == HW_CHECK:
+                rc0: int32 = _chk_inode(v, ino, m)
+                if rc0 < 0:
+                    return rc0
+            if _ih(m) != 0 and _ih(m) <= HM_HMAX:
+                b0: uint32 = hm_chk_blocks()
+                isdir: uint32 = cast[uint32](m[0] == HT_DIR)
+                dino: uint32 = 0
+                if isdir != 0:
+                    dino = ino
+                nbk: uint32 = _g32(m, 16)
+                rc: int32 = _wtree(v, _top(m), HM_K, _ih(m), 0, dino)
+                if rc < 0:
+                    return rc
+                if hm_wl == HW_CHECK:
+                    if hm_chk_blocks() - b0 != nbk:
+                        _bad("an inode's block count is not what its tree holds")
+                    # the inode buffer may have been read over by a directory check
+                    if _rd(v, a + cast[uint64](k * HM_INO), m, HM_INO) < 0:
+                        return HM_EIO
+        k = k + 1
+    return 0
+
+
+# ---------------------------------------------------------------- fsck
+def hm_chk_blocks() -> uint32:
+    if cast[uint64](hm_chk) == 0:
+        return 0
+    return hm_chk[0].blocks
+
+
+def _bad(why: Ptr[uint8]):
+    hm_chk[0].problems = hm_chk[0].problems + 1
+    if hm_chk[0].first[0] == 0:
+        hm_chk[0].first = why
+
+
+def _chk_inode(v: Ptr[HmVol], ino: uint32, m: Ptr[uint8]) -> int32:
+    if ino < 1:
+        _bad("inode 0 is in use")
+        return 0
+    t: uint32 = cast[uint32](m[0])
+    h: uint32 = _ih(m)
+    if t != HT_FILE and t != HT_DIR:
+        _bad("an inode of an unknown type")
+        return 0
+    if h > HM_HMAX or (h == 0 and (t != HT_FILE or _g32(m, 8) > HM_INLINE)):
+        _bad("an inode with a wrong height")
+        return 0
+    if t == HT_DIR:
+        hm_chk[0].dirs = hm_chk[0].dirs + 1
+        if (_g32(m, 8) & (v[0].B - 1)) != 0:
+            _bad("a directory whose size is not whole blocks")
+    else:
+        hm_chk[0].files = hm_chk[0].files + 1
+        hm_chk[0].bytes = hm_chk[0].bytes + cast[uint64](_g32(m, 8))
+    if h != 0 and cast[uint64](_g32(m, 8)) > cast[uint64](HM_K) * _span(v, h) * cast[uint64](v[0].B):
+        _bad("a file larger than its tree")
+    if ino == 1 and t != HT_DIR:
+        _bad("the root is not a directory")
+    return 0
+
+
+# Check one block of directory `dino`'s entries.
+def _wdirblk(v: Ptr[HmVol], b: uint32, dino: uint32) -> int32:
+    eh: Array[8, uint8]
+    cm: Array[128, uint8]
+    a: uint64 = cast[uint64](b) << v[0].bshift
+    o: uint32 = 0
+    while o < v[0].B:
+        if _rd(v, a + cast[uint64](o), &eh[0], 8) < 0:
+            return HM_EIO
+        rl: uint32 = _g16(&eh[0], 4)
+        if rl < 8 or (rl & 3) != 0 or o + rl > v[0].B:
+            _bad("a directory entry with a wrong length")
+            return 0
+        x: uint32 = _g32(&eh[0], 0)
+        if x != 0:
+            nl: uint32 = cast[uint32](eh[6])
+            if nl == 0 or _esize(nl) > rl:
+                _bad("a directory entry with a wrong name length")
+            if _rd(v, a + cast[uint64](o) + 8, &hm_nb[0], nl) < 0:
+                return HM_EIO
+            k: uint32 = 0
+            while k < nl:
+                if hm_nb[k] == 47 or hm_nb[k] == 0:
+                    _bad("a name with a '/' or a NUL in it")
+                k = k + 1
+            if x < 2 or x >= v[0].c.ninodes:
+                _bad("a directory entry names an inode that does not exist")
+            else:
+                if cast[uint64](hm_seen) != 0:
+                    bit: uint8 = cast[uint8](1 << (x & 7))
+                    if (hm_seen[x >> 3] & bit) != 0:
+                        _bad("an inode is named by two directory entries")
+                    hm_seen[x >> 3] = hm_seen[x >> 3] | bit
+                if _iget(v, &v[0].c, x, &cm[0]) < 0:
+                    return HM_EIO
+                if cm[0] == 0:
+                    _bad("a directory entry names a free inode")
+                elif cast[uint32](cm[0]) != cast[uint32](eh[7]):
+                    _bad("a directory entry's type is not its inode's")
+                elif _g32(&cm[0], 20) != dino:
+                    _bad("an inode's parent is not the directory that names it")
+        o = o + rl
+    return 0
+
+
+# Check the whole volume: every block's CRC, every inode, every directory
+# entry, the counts in the commit record, and that no block is reached
+# twice.  The number of problems (0: none), or an errno if the device could
+# not be read.
+def hm_fsck(v: Ptr[HmVol], out: Ptr[HmCheck]) -> int32:
+    out[0].problems = 0
+    out[0].files = 0
+    out[0].dirs = 0
+    out[0].blocks = 2
+    out[0].bytes = 0
+    out[0].first = ""
+    if v[0].mounted == 0:
+        return HM_ENODEV
+    hm_chk = out
+    hm_seen = cast[Ptr[uint8]](kmalloc(cast[uint64]((v[0].c.ninodes + 7) / 8)))
+    if cast[uint64](hm_seen) != 0:
+        rt_memset(cast[uint64](hm_seen), 0, cast[uint64]((v[0].c.ninodes + 7) / 8))
+    # pass 1: the trees, with the window over the first blocks (blocks reached twice there)
+    hm_wdup = 0
+    v[0].wstart = 0
+    v[0].wn = v[0].nblocks
+    if v[0].wn > HM_WIN:
+        v[0].wn = HM_WIN
+    rt_memset(cast[uint64](v[0].win), 0, cast[uint64]((v[0].wn + 7) >> 3))
+    v[0].wok = 0
+    hm_wwriters = 0
+    rc: int32 = _walk(v, HW_CHECK)
+    if rc >= 0:
+        # the rest of the device, a window at a time (marks only)
+        s: uint32 = v[0].wn
+        while s < v[0].nblocks and rc >= 0:
+            v[0].wstart = s
+            n: uint32 = v[0].nblocks - s
+            if n > HM_WIN:
+                n = HM_WIN
+            v[0].wn = n
+            rt_memset(cast[uint64](v[0].win), 0, cast[uint64]((n + 7) >> 3))
+            rc = _walk(v, HW_MARK)
+            s = s + n
+    hm_wwriters = 1
+    v[0].wok = 0
+    if rc < 0:
+        if cast[uint64](hm_seen) != 0:
+            kfree(cast[uint64](hm_seen))
+        hm_seen = cast[Ptr[uint8]](0)
+        hm_chk = cast[Ptr[HmCheck]](0)
+        return rc
+    if hm_wdup != 0:
+        _bad("a block is reached twice")
+    if out[0].blocks != 2 + v[0].c.iblocks + v[0].c.fblocks:
+        _bad("the commit record's block count is not what the trees hold")
+    # every inode in use is named once (the root by none)
+    if cast[uint64](hm_seen) != 0:
+        m: Array[128, uint8]
+        i: uint32 = 2
+        while i < v[0].c.ninodes:
+            if _iget(v, &v[0].c, i, &m[0]) < 0:
+                break
+            seen: uint32 = cast[uint32]((hm_seen[i >> 3] & cast[uint8](1 << (i & 7))) != 0)
+            if m[0] != 0 and seen == 0:
+                _bad("an inode in use is in no directory")
+            i = i + 1
+        kfree(cast[uint64](hm_seen))
+    hm_seen = cast[Ptr[uint8]](0)
+    root: Array[128, uint8]
+    if _iget(v, &v[0].c, 1, &root[0]) < 0 or root[0] != HT_DIR:
+        _bad("the root directory is damaged")
+    hm_chk = cast[Ptr[HmCheck]](0)
+    return cast[int32](out[0].problems)
+
+
+# ---------------------------------------------------------------- the operations
+def _hfree(h: Ptr[HmHandle]):
+    if cast[uint64](h[0].im) != 0:
+        kfree(cast[uint64](h[0].im))
+    if cast[uint64](h[0].wb) != 0:
+        kfree(cast[uint64](h[0].wb))
+    h[0].im = cast[Ptr[uint8]](0)
+    h[0].wb = cast[Ptr[uint8]](0)
+    h[0].used = 0
+    h[0].wr = 0
+
+
+def _open_on(v: Ptr[HmVol], ino: uint32, wr: uint32) -> uint32:
+    i: uint32 = 0
+    while i < HM_HANDLES:
+        if hm_h[i].used != 0 and hm_h[i].vol == v and hm_h[i].ino == ino and (wr == 0 or hm_h[i].wr != 0):
+            return 1
+        i = i + 1
+    return 0
+
+
+def hm_stat(v: Ptr[HmVol], path: Ptr[uint8], st: Ptr[HmStat]) -> int32:
+    m: Array[128, uint8]
+    ino: uint32 = 0
+    dir: uint32 = 0
+    lo: uint32 = 0
+    ll: uint32 = 0
+    if v[0].mounted == 0:
+        return HM_ENODEV
+    k: int32 = _walkp(v, path, &ino, &dir, &lo, &ll)
+    if k < 0:
+        return k
+    if k == 0:
+        return HM_ENOENT
+    rc: int32 = _iget(v, &v[0].c, ino, &m[0])
+    if rc < 0:
+        return rc
+    st[0].ino = ino
+    st[0].typ = cast[uint32](m[0])
+    st[0].size = _g32(&m[0], 8)
+    st[0].mtime = _g32(&m[0], 12)
+    st[0].mode = _g16(&m[0], 2)
+    st[0].uid = _g32(&m[0], 4)
+    st[0].gen = _g32(&m[0], 24)
+    st[0].nblocks = _g32(&m[0], 16)
+    if m[0] == HT_DIR:
+        return 2
+    return 1
+
+
+# Append the names in directory `path` to buf[0..off) as "NAME\n" lines.
+# The new length (unchanged if `path` is not a directory).
+def hm_list(v: Ptr[HmVol], path: Ptr[uint8], buf: Ptr[uint8], cap: uint32, off: uint32) -> uint32:
+    m: Array[128, uint8]
+    ino: uint32 = 0
+    dir: uint32 = 0
+    lo: uint32 = 0
+    ll: uint32 = 0
+    if v[0].mounted == 0:
+        return off
+    if _walkp(v, path, &ino, &dir, &lo, &ll) != 1:
+        return off
+    if _iget(v, &v[0].c, ino, &m[0]) < 0 or m[0] != HT_DIR:
+        return off
+    o: uint32 = off
+    _dscan(v, &m[0], 1, buf, cap, &o)
+    return o
+
+
+# Make a file or directory at path[lo..lo+ll) in directory `dir`; its inode.
+def _make(v: Ptr[HmVol], dir: uint32, path: Ptr[uint8], lo: uint32, ll: uint32, typ: uint32, ino: Ptr[uint32]) -> int32:
+    d: Array[128, uint8]
+    m: Array[128, uint8]
+    if ll == 0:
+        return HM_EINVAL
+    rc: int32 = _op_begin(v)
+    if rc < 0:
+        return rc
+    gen: uint32 = 0
+    x: uint32 = _ialloc(v, &gen)
+    if x == 0:
+        return _op_end(v, HM_EIO)
+    rt_memset(cast[uint64](&m[0]), 0, cast[uint64](HM_INO))
+    m[0] = cast[uint8](typ)
+    if typ == HT_DIR:
+        m[1] = 1
+        _p16(&m[0], 2, hm_dmode & 0x1FF)
+    else:
+        _p16(&m[0], 2, hm_fmode & 0x1FF)
+    _p32(&m[0], 4, hm_uid)
+    _p32(&m[0], 12, hm_time)
+    _p32(&m[0], 20, dir)
+    _p32(&m[0], 24, gen)
+    rc = _iput(v, x, &m[0])
+    if rc >= 0:
+        rc = _iget(v, &v[0].w, dir, &d[0])
+    if rc >= 0:
+        rc = _dadd(v, &d[0], _at(path, lo), ll, x, typ)
+    if rc >= 0:
+        _p32(&d[0], 12, hm_time)
+        rc = _iput(v, dir, &d[0])
+    rc = _op_end(v, rc)
+    if rc < 0:
+        return rc
+    v[0].ihint = x + 1
+    ino[0] = x
+    return 0
+
+
+def hm_mkdir(v: Ptr[HmVol], path: Ptr[uint8]) -> int32:
+    ino: uint32 = 0
+    dir: uint32 = 0
+    lo: uint32 = 0
+    ll: uint32 = 0
+    if v[0].mounted == 0:
+        return HM_ENODEV
+    k: int32 = _walkp(v, path, &ino, &dir, &lo, &ll)
+    if k < 0:
+        return k
+    if k == 1:
+        return HM_EEXIST
+    return _make(v, dir, path, lo, ll, HT_DIR, &ino)
+
+
+def hm_chmod(v: Ptr[HmVol], path: Ptr[uint8], mode: uint32) -> int32:
+    m: Array[128, uint8]
+    ino: uint32 = 0
+    dir: uint32 = 0
+    lo: uint32 = 0
+    ll: uint32 = 0
+    if v[0].mounted == 0:
+        return HM_ENODEV
+    k: int32 = _walkp(v, path, &ino, &dir, &lo, &ll)
+    if k < 0:
+        return k
+    if k == 0:
+        return HM_ENOENT
+    rc: int32 = _op_begin(v)
+    if rc < 0:
+        return rc
+    rc = _iget(v, &v[0].w, ino, &m[0])
+    if rc >= 0:
+        _p16(&m[0], 2, mode & 0x1FF)
+        rc = _iput(v, ino, &m[0])
+    rc = _op_end(v, rc)
+    if rc >= 0:
+        i: uint32 = 0
+        while i < HM_HANDLES:
+            if hm_h[i].used != 0 and hm_h[i].vol == v and hm_h[i].ino == ino:
+                _p16(hm_h[i].im, 2, mode & 0x1FF)
+            i = i + 1
+    return rc
+
+
+def hm_unlink(v: Ptr[HmVol], path: Ptr[uint8]) -> int32:
+    m: Array[128, uint8]
+    d: Array[128, uint8]
+    ino: uint32 = 0
+    dir: uint32 = 0
+    lo: uint32 = 0
+    ll: uint32 = 0
+    pos: uint32 = 0
+    if v[0].mounted == 0:
+        return HM_ENODEV
+    k: int32 = _walkp(v, path, &ino, &dir, &lo, &ll)
+    if k < 0:
+        return k
+    if k == 0:
+        return HM_ENOENT
+    if ino == 1:
+        return HM_EBUSY
+    rc: int32 = _iget(v, &v[0].c, ino, &m[0])
+    if rc < 0:
+        return rc
+    if m[0] == HT_DIR:
+        o: uint32 = 0
+        e: int32 = _dscan(v, &m[0], 0, cast[Ptr[uint8]](0), 0, &o)
+        if e < 0:
+            return e
+        if e != 0:
+            return HM_ENOTEMPTY
+    if _open_on(v, ino, 0) != 0:
+        return HM_EBUSY
+    rc = _op_begin(v)
+    if rc < 0:
+        return rc
+    rc = _iget(v, &v[0].w, dir, &d[0])
+    if rc >= 0:
+        rc = _entry(v, &d[0], path, lo, ll, &pos)
+    if rc >= 0:
+        rc = _ddel(v, &d[0], pos)
+    if rc >= 0:
+        _p32(&d[0], 12, hm_time)
+        rc = _iput(v, dir, &d[0])
+    if rc >= 0:
+        gen: uint32 = _g32(&m[0], 24)
+        rt_memset(cast[uint64](&m[0]), 0, cast[uint64](HM_INO))
+        _p32(&m[0], 24, gen)
+        rc = _iput(v, ino, &m[0])
+    rc = _op_end(v, rc)
+    if rc >= 0 and ino < v[0].ihint:
+        v[0].ihint = ino
+    return rc
+
+
+def hm_rename(v: Ptr[HmVol], a: Ptr[uint8], b: Ptr[uint8]) -> int32:
+    ma: Array[128, uint8]
+    mb: Array[128, uint8]
+    d: Array[128, uint8]
+    ia: uint32 = 0
+    da: uint32 = 0
+    la: uint32 = 0
+    lla: uint32 = 0
+    ib: uint32 = 0
+    db: uint32 = 0
+    lb: uint32 = 0
+    llb: uint32 = 0
+    pos: uint32 = 0
+    if v[0].mounted == 0:
+        return HM_ENODEV
+    ka: int32 = _walkp(v, a, &ia, &da, &la, &lla)
+    if ka < 0:
+        return ka
+    if ka == 0:
+        return HM_ENOENT
+    if ia == 1:
+        return HM_EBUSY
+    kb: int32 = _walkp(v, b, &ib, &db, &lb, &llb)
+    if kb < 0:
+        return kb
+    if kb == 1 and ib == 1:
+        return HM_EBUSY
+    rc: int32 = _iget(v, &v[0].c, ia, &ma[0])
+    if rc < 0:
+        return rc
+    if kb == 1:
+        if ib == ia:
+            return 0
+        rc = _iget(v, &v[0].c, ib, &mb[0])
+        if rc < 0:
+            return rc
+        if ma[0] == HT_DIR and mb[0] != HT_DIR:
+            return HM_ENOTDIR
+        if ma[0] != HT_DIR and mb[0] == HT_DIR:
+            return HM_EISDIR
+        if mb[0] == HT_DIR:
+            o: uint32 = 0
+            e: int32 = _dscan(v, &mb[0], 0, cast[Ptr[uint8]](0), 0, &o)
+            if e < 0:
+                return e
+            if e != 0:
+                return HM_ENOTEMPTY
+        if _open_on(v, ib, 0) != 0:
+            return HM_EBUSY
+    # a directory may not go into itself or below itself
+    if ma[0] == HT_DIR:
+        x: uint32 = db
+        n: uint32 = 0
+        while x != 1 and n < 4096:
+            if x == ia:
+                return HM_EINVAL
+            if _iget(v, &v[0].c, x, &d[0]) < 0:
+                return HM_EIO
+            x = _g32(&d[0], 20)
+            n = n + 1
+    rc = _op_begin(v)
+    if rc < 0:
+        return rc
+    # out of the old directory
+    rc = _iget(v, &v[0].w, da, &d[0])
+    if rc >= 0:
+        rc = _entry(v, &d[0], a, la, lla, &pos)
+    if rc >= 0:
+        rc = _ddel(v, &d[0], pos)
+    if rc >= 0:
+        _p32(&d[0], 12, hm_time)
+        rc = _iput(v, da, &d[0])
+    # into the new one
+    if rc >= 0:
+        rc = _iget(v, &v[0].w, db, &d[0])
+    if rc >= 0:
+        if kb == 1:
+            rc = _entry(v, &d[0], b, lb, llb, &pos)
+            if rc >= 0:
+                rc = _dset(v, &d[0], pos, ia, cast[uint32](ma[0]))
+        else:
+            rc = _dadd(v, &d[0], _at(b, lb), llb, ia, cast[uint32](ma[0]))
+    if rc >= 0:
+        _p32(&d[0], 12, hm_time)
+        rc = _iput(v, db, &d[0])
+    if rc >= 0:
+        rc = _iget(v, &v[0].w, ia, &ma[0])
+    if rc >= 0:
+        _p32(&ma[0], 20, db)
+        rc = _iput(v, ia, &ma[0])
+    if rc >= 0 and kb == 1:
+        gen: uint32 = _g32(&mb[0], 24)
+        rt_memset(cast[uint64](&mb[0]), 0, cast[uint64](HM_INO))
+        _p32(&mb[0], 24, gen)
+        rc = _iput(v, ib, &mb[0])
+    rc = _op_end(v, rc)
+    if rc >= 0 and kb == 1 and ib < v[0].ihint:
+        v[0].ihint = ib
+    return rc
+
+
+def _hp(hi: int32) -> Ptr[HmHandle]:
+    if hi < 0 or hi >= cast[int32](HM_HANDLES) or hm_h[hi].used == 0:
+        return cast[Ptr[HmHandle]](0)
+    return &hm_h[hi]
+
+
+# Open a file: flags HM_WR, HM_CREATE, HM_TRUNC.  A handle, or an errno.
+def hm_open(v: Ptr[HmVol], path: Ptr[uint8], flags: uint32) -> int32:
+    ino: uint32 = 0
+    dir: uint32 = 0
+    lo: uint32 = 0
+    ll: uint32 = 0
+    if v[0].mounted == 0:
+        return HM_ENODEV
+    hi: uint32 = 0
+    while hi < HM_HANDLES and hm_h[hi].used != 0:
+        hi = hi + 1
+    if hi == HM_HANDLES:
+        return HM_ENFILE
+    if (flags & HM_WR) != 0 and v[0].io != 0:
+        return HM_EIO
+    k: int32 = _walkp(v, path, &ino, &dir, &lo, &ll)
+    if k < 0:
+        return k
+    if k == 1 and ino == 1:
+        return HM_EISDIR
+    h: Ptr[HmHandle] = &hm_h[hi]
+    if k == 1 and (flags & HM_WR) != 0 and _open_on(v, ino, 1) != 0:
+        return HM_EBUSY
+    im: uint64 = kmalloc(cast[uint64](HM_INO))
+    if im == 0:
+        return HM_ENOMEM
+    wb: uint64 = 0
+    if (flags & HM_WR) != 0:
+        wb = kmalloc_data(cast[uint64](v[0].B + HM_PEND * 12))
+        if wb == 0:
+            kfree(im)
+            return HM_ENOMEM
+    rc: int32 = 0
+    if k == 0:
+        if (flags & HM_CREATE) == 0:
+            rc = HM_ENOENT
+        else:
+            rc = _make(v, dir, path, lo, ll, HT_FILE, &ino)
+    if rc >= 0:
+        rc = _iget(v, &v[0].c, ino, cast[Ptr[uint8]](im))
+        if rc >= 0 and cast[Ptr[uint8]](im)[0] == HT_DIR:
+            rc = HM_EISDIR
+    if rc < 0:
+        kfree(im)
+        if wb != 0:
+            kfree(wb)
+        return rc
+    h[0].vol = v
+    h[0].ino = ino
+    h[0].im = cast[Ptr[uint8]](im)
+    h[0].wb = cast[Ptr[uint8]](wb)
+    h[0].wbi = HM_NONE
+    h[0].wbd = 0
+    h[0].npend = 0
+    h[0].taken = 0
+    h[0].fail = 0
+    h[0].dirty = 0
+    h[0].wr = 0
+    if (flags & HM_WR) != 0:
+        h[0].wr = 1
+        if (flags & HM_TRUNC) != 0 and (_g32(h[0].im, 8) != 0 or _ih(h[0].im) != 0):
+            m: Ptr[uint8] = h[0].im
+            m[1] = 0
+            _p32(m, 8, 0)
+            _p32(m, 16, 0)
+            rt_memset(cast[uint64](m) + 32, 0, cast[uint64](HM_INLINE))
+            h[0].dirty = 1
+    h[0].used = 1
+    return cast[int32](hi)
+
+
+def hm_size(hi: int32) -> uint32:
+    h: Ptr[HmHandle] = _hp(hi)
+    if h == cast[Ptr[HmHandle]](0):
+        return 0
+    return _g32(h[0].im, 8)
+
+
+def hm_ino(hi: int32) -> uint32:
+    h: Ptr[HmHandle] = _hp(hi)
+    if h == cast[Ptr[HmHandle]](0):
+        return 0
+    return h[0].ino
+
+
+# The pointer to block bi of the file as this handle sees it (a writer: its
+# list first, then its private tree).
+def _fblk(h: Ptr[HmHandle], bi: uint32, out: Ptr[uint8]) -> int32:
+    v: Ptr[HmVol] = h[0].vol
+    if h[0].wr != 0:
+        j: uint32 = h[0].npend
+        while j > 0:
+            j = j - 1
+            e: Ptr[uint8] = _at(h[0].wb, v[0].B + j * 12)
+            if _g32(e, 0) == bi:
+                rt_memcpy(cast[uint64](out), cast[uint64](e) + 4, 8)
+                return 0
+    return _t_get(v, _top(h[0].im), HM_K, _ih(h[0].im), bi, out)
+
+
+def hm_read(hi: int32, pos: uint32, buf: Ptr[uint8], n: uint32) -> int32:
+    h: Ptr[HmHandle] = _hp(hi)
+    p: Array[8, uint8]
+    if h == cast[Ptr[HmHandle]](0):
+        return HM_EBADF
+    v: Ptr[HmVol] = h[0].vol
+    if v[0].mounted == 0:
+        return HM_ENODEV
+    m: Ptr[uint8] = h[0].im
+    size: uint32 = _g32(m, 8)
+    if pos >= size:
+        return 0
+    if n > size - pos:
+        n = size - pos
+    if _ih(m) == 0:
+        rt_memcpy(cast[uint64](buf), cast[uint64](m) + 32 + cast[uint64](pos), cast[uint64](n))
+        return cast[int32](n)
+    done: uint32 = 0
+    while done < n:
+        at: uint32 = pos + done
+        bi: uint32 = at >> v[0].bshift
+        off: uint32 = at & (v[0].B - 1)
+        c: uint32 = v[0].B - off
+        if c > n - done:
+            c = n - done
+        dst: Ptr[uint8] = _at(buf, done)
+        if h[0].wr != 0 and h[0].wbi == bi:
+            rt_memcpy(cast[uint64](dst), cast[uint64](h[0].wb) + cast[uint64](off), cast[uint64](c))
+        else:
+            rc: int32 = _fblk(h, bi, &p[0])
+            if rc < 0:
+                return rc
+            b: uint32 = _g32(&p[0], 0)
+            if b == 0:
+                rt_memset(cast[uint64](dst), 0, cast[uint64](c))
+            elif c == v[0].B:
+                # a whole block straight into the caller's buffer, checked there
+                if b >= v[0].nblocks or _rd(v, cast[uint64](b) << v[0].bshift, dst, c) < 0:
+                    return HM_EIO
+                if hm_crc32(dst, c) != _g32(&p[0], 4):
+                    return HM_EIO
+                _vc_add(v, b, _g32(&p[0], 4))
+            else:
+                if _verify(v, b, _g32(&p[0], 4)) < 0:
+                    return HM_EIO
+                if _rd(v, (cast[uint64](b) << v[0].bshift) + cast[uint64](off), dst, c) < 0:
+                    return HM_EIO
+        done = done + c
+    return cast[int32](n)
+
+
+# Sort a writer's list by block index (insertion sort; HM_PEND entries).
+def _psort(e: Ptr[uint8], n: uint32):
+    t: Array[12, uint8]
+    i: uint32 = 1
+    while i < n:
+        rt_memcpy(cast[uint64](&t[0]), cast[uint64](e) + cast[uint64](i * 12), 12)
+        j: uint32 = i
+        while j > 0 and _g32(e, (j - 1) * 12) > _g32(&t[0], 0):
+            rt_memcpy(cast[uint64](e) + cast[uint64](j * 12), cast[uint64](e) + cast[uint64]((j - 1) * 12), 12)
+            j = j - 1
+        rt_memcpy(cast[uint64](e) + cast[uint64](j * 12), cast[uint64](&t[0]), 12)
+        i = i + 1
+
+
+# Write a writer's list into its private tree.
+def _apply(h: Ptr[HmHandle]) -> int32:
+    v: Ptr[HmVol] = h[0].vol
+    n: uint32 = h[0].npend
+    if n == 0:
+        return 0
+    e: Ptr[uint8] = _at(h[0].wb, v[0].B)
+    _psort(e, n)
+    m: Ptr[uint8] = h[0].im
+    hh: uint32 = _ih(m)
+    nbk: uint32 = _g32(m, 16)
+    t0: uint32 = hm_taken
+    rc: int32 = _t_grow(v, _top(m), HM_K, &hh, &nbk, _g32(e, (n - 1) * 12))
+    m[1] = cast[uint8](hh)          # at once: a walk during the next allocation reads the tree
+    _p32(m, 16, nbk)
+    i: uint32 = 0
+    while rc >= 0 and i < n:
+        j: uint32 = i + 1
+        if hh > 1:
+            while j < n and _g32(e, j * 12) / v[0].F == _g32(e, i * 12) / v[0].F:
+                j = j + 1
+        else:
+            j = n
+        rc = _t_set(v, _top(m), HM_K, &hh, &nbk, _at(e, i * 12), j - i)
+        i = j
+    h[0].taken = h[0].taken + (hm_taken - t0)
+    v[0].opnew = 0
+    if rc < 0:
+        return rc
+    m[1] = cast[uint8](hh)
+    _p32(m, 16, nbk)
+    h[0].npend = 0
+    _ack(v)
+    return 0
+
+
+# Write the block a writer holds into a new block of the device.
+def _flush(h: Ptr[HmHandle]) -> int32:
+    v: Ptr[HmVol] = h[0].vol
+    if h[0].wbd == 0:
+        return 0
+    if _est_used(v) + v[0].reserve + 1 > v[0].nblocks:
+        return HM_ENOSPC
+    p: Array[8, uint8]
+    t0: uint32 = hm_taken
+    v[0].opnew = 0
+    rc: int32 = _put(v, h[0].wb, &p[0])
+    v[0].opnew = 0
+    h[0].taken = h[0].taken + (hm_taken - t0)
+    if rc < 0:
+        return rc
+    e: Ptr[uint8] = _at(h[0].wb, v[0].B)
+    j: uint32 = 0
+    while j < h[0].npend and _g32(e, j * 12) != h[0].wbi:
+        j = j + 1
+    if j == h[0].npend:
+        h[0].npend = h[0].npend + 1
+    _p32(e, j * 12, h[0].wbi)
+    rt_memcpy(cast[uint64](e) + cast[uint64](j * 12 + 4), cast[uint64](&p[0]), 8)
+    h[0].wbd = 0
+    _ack(v)
+    if h[0].npend == HM_PEND:
+        return _apply(h)
+    return 0
+
+
+def hm_write(hi: int32, pos: uint32, buf: Ptr[uint8], n: uint32) -> int32:
+    h: Ptr[HmHandle] = _hp(hi)
+    p: Array[8, uint8]
+    if h == cast[Ptr[HmHandle]](0) or h[0].wr == 0:
+        return HM_EBADF
+    v: Ptr[HmVol] = h[0].vol
+    if v[0].mounted == 0:
+        return HM_ENODEV
+    if h[0].fail != 0:
+        return HM_ENOSPC
+    if v[0].io != 0:
+        return HM_EIO
+    if n == 0:
+        return 0
+    if cast[uint64](pos) + cast[uint64](n) > 0xFFFFFFFF:
+        return HM_EFBIG
+    m: Ptr[uint8] = h[0].im
+    end: uint32 = pos + n
+    size: uint32 = _g32(m, 8)
+    if _ih(m) == 0:
+        if end <= HM_INLINE:
+            rt_memcpy(cast[uint64](m) + 32 + cast[uint64](pos), cast[uint64](buf), cast[uint64](n))
+            if end > size:
+                _p32(m, 8, end)
+            h[0].dirty = 1
+            return cast[int32](n)
+        # the bytes move from the inode to block 0
+        rt_memset(cast[uint64](h[0].wb), 0, cast[uint64](v[0].B))
+        rt_memcpy(cast[uint64](h[0].wb), cast[uint64](m) + 32, cast[uint64](size))
+        rt_memset(cast[uint64](m) + 32, 0, cast[uint64](HM_INLINE))
+        m[1] = 1
+        _p32(m, 16, 0)
+        h[0].wbi = 0
+        h[0].wbd = cast[uint32](size != 0)
+        h[0].dirty = 1
+    done: uint32 = 0
+    while done < n:
+        at: uint32 = pos + done
+        bi: uint32 = at >> v[0].bshift
+        off: uint32 = at & (v[0].B - 1)
+        c: uint32 = v[0].B - off
+        if c > n - done:
+            c = n - done
+        if h[0].wbi != bi:
+            rc: int32 = _flush(h)
+            if rc < 0:
+                h[0].fail = 1
+                return rc
+            # what the block holds now (nothing to read if it is written whole or lies past the end)
+            if c == v[0].B or (bi << v[0].bshift) >= _g32(m, 8):
+                rt_memset(cast[uint64](h[0].wb), 0, cast[uint64](v[0].B))
+            else:
+                rc = _fblk(h, bi, &p[0])
+                if rc >= 0:
+                    rc = _load(v, &p[0], h[0].wb)
+                if rc < 0:
+                    h[0].wbi = HM_NONE
+                    return rc
+            h[0].wbi = bi
+        rt_memcpy(cast[uint64](h[0].wb) + cast[uint64](off), cast[uint64](buf) + cast[uint64](done), cast[uint64](c))
+        h[0].wbd = 1
+        done = done + c
+        if pos + done > _g32(m, 8):
+            _p32(m, 8, pos + done)
+    h[0].dirty = 1
+    return cast[int32](n)
+
+
+# Commit what was written through the handle: the file's new content
+# becomes THE content, for every reader and for good.
+def hm_commit(hi: int32) -> int32:
+    h: Ptr[HmHandle] = _hp(hi)
+    cur: Array[128, uint8]
+    if h == cast[Ptr[HmHandle]](0) or h[0].wr == 0:
+        return HM_EBADF
+    v: Ptr[HmVol] = h[0].vol
+    if h[0].fail != 0:
+        return HM_ENOSPC
+    if h[0].dirty == 0:
+        return 0
+    rc: int32 = _flush(h)
+    if rc >= 0:
+        rc = _apply(h)
+    if rc < 0:
+        h[0].fail = 1
+        return rc
+    rc = _op_begin(v)
+    if rc < 0:
+        return rc
+    m: Ptr[uint8] = h[0].im
+    rc = _iget(v, &v[0].w, h[0].ino, &cur[0])
+    if rc >= 0 and cur[0] != HT_FILE:
+        rc = HM_EIO
+    if rc >= 0:
+        cur[1] = m[1]
+        _p32(&cur[0], 8, _g32(m, 8))
+        _p32(&cur[0], 12, hm_time)
+        _p32(&cur[0], 16, _g32(m, 16))
+        rt_memcpy(cast[uint64](&cur[0]) + 32, cast[uint64](m) + 32, cast[uint64](HM_INLINE))
+        rc = _iput(v, h[0].ino, &cur[0])
+    rc = _op_end(v, rc)
+    if rc < 0:
+        h[0].fail = 1
+        return rc
+    i: uint32 = 0
+    while i < HM_HANDLES:
+        if hm_h[i].used != 0 and hm_h[i].vol == v and hm_h[i].ino == h[0].ino:
+            rt_memcpy(cast[uint64](hm_h[i].im), cast[uint64](&cur[0]), cast[uint64](HM_INO))
+        i = i + 1
+    h[0].dirty = 0
+    h[0].taken = 0
+    return 0
+
+
+# Close.  A file open for writing is committed; if that fails the file
+# keeps the content it had and the errno is returned.
+def hm_close(hi: int32) -> int32:
+    h: Ptr[HmHandle] = _hp(hi)
+    if h == cast[Ptr[HmHandle]](0):
+        return HM_EBADF
+    rc: int32 = 0
+    if h[0].wr != 0 and h[0].vol[0].mounted != 0:
+        rc = hm_commit(hi)
+    _hfree(h)
+    return rc
+
+
+# Commit every file open for writing on the volume.
+def hm_sync(v: Ptr[HmVol]) -> int32:
+    rc: int32 = 0
+    if v[0].mounted == 0:
+        return 0
+    i: uint32 = 0
+    while i < HM_HANDLES:
+        if hm_h[i].used != 0 and hm_h[i].wr != 0 and hm_h[i].vol == v:
+            r: int32 = hm_commit(cast[int32](i))
+            if r < 0:
+                rc = r
+        i = i + 1
+    return rc
+
+
+# Forget every handle and every volume's state, as after a reset (the tests).
+def hm_reset():
+    i: uint32 = 0
+    while i < HM_HANDLES:
+        if hm_h[i].used != 0:
+            _hfree(&hm_h[i])
+        i = i + 1
+
+
+# Blocks in use, by the commit record; and what a new file could take.
+def hm_used(v: Ptr[HmVol]) -> uint32:
+    if v[0].mounted == 0:
+        return 0
+    return 2 + v[0].c.iblocks + v[0].c.fblocks
+
+
+def hm_avail(v: Ptr[HmVol]) -> uint64:
+    if v[0].mounted == 0:
+        return 0
+    u: uint32 = _est_used(v) + v[0].reserve
+    if u >= v[0].nblocks:
+        return 0
+    return cast[uint64](v[0].nblocks - u) << v[0].bshift

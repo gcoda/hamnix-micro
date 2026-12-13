@@ -19,6 +19,7 @@
 #      (tests/9p/net9p_test.py)
 #  10. out of memory: / filled until refusal, a burst of background jobs
 #  11. flash: the file system's own tests over a chip model (power cuts),
+#      hmfs's over the chip model and a card model (power cuts),
 #      then the system across emulator restarts with the chip's content kept
 #  13. the hamsh language engine (lib/py) on the PC: the compatibility corpus
 #  14. Hamnix Micro on the PC: tools/hamnix started as a user starts it
@@ -1592,6 +1593,11 @@ echo "[test] === 11. flash: the file system over a NOR chip model, power cuts; t
 bash tests/flash/run.sh $B $MACHINE > $B/fstest.log 2>&1; frc=$?
 grep -E '^(INFO|FAIL|--)' $B/fstest.txt | sed 's/^/[test] flash: /'
 [ $frc -eq 0 ] && ok "flash: norfs over the chip model: $(grep -c '^PASS ' $B/fstest.txt) checks, among them $(sed -n 's/^INFO   power cuts: //p' $B/fstest.txt) power cuts" || { bad "flash: the file system test"; tail -5 $B/fstest.log; }
+# hmfs, the copy-on-write file system for the card and the flash, over the
+# chip model and a card model: power cuts in every write (tests/hmfs/run.sh).
+bash tests/hmfs/run.sh $B $MACHINE > $B/hmtest.log 2>&1; frc=$?
+grep -E '^(INFO|FAIL|--)' $B/hmtest.txt | sed 's/^/[test] hmfs: /'
+[ $frc -eq 0 ] && ok "hmfs: over the flash and card models: $(grep -c '^PASS ' $B/hmtest.txt) checks, among them $(sed -n 's/^INFO   power cuts: //p' $B/hmtest.txt | awk '{s+=$1} END{print s}') power cuts" || { bad "hmfs: the file system test"; tail -5 $B/hmtest.log; }
 # The shell, 9P and tools/norfs.py, with the chip's content carried from
 # one emulator run to the next (tests/flash/session.py).
 python3 -I tests/flash/session.py $B $MACHINE > $B/flash-session.txt 2>&1; frc=$?
@@ -1695,7 +1701,7 @@ if [ "$MACHINE" = mps2-an500 ]; then
 # the differences that are meant are listed in tests/shell/diff/intended.
 bash tests/shell/diff/run.sh check $B/hmicro.elf $B/shelldiff > $B/shelldiff.log 2>&1; drc=$?
 grep '^\[shelldiff\]' $B/shelldiff.log
-nsame="$(sed -n 's/^\[shelldiff\] [a-z]*: [0-9]* commands, \([0-9]*\) the same.*/\1/p' $B/shelldiff.log | paste -sd+ | bc)"
+nsame="$(sed -n 's/^\[shelldiff\] [a-z]*: [0-9]* commands, \([0-9]*\) the same.*/\1/p' $B/shelldiff.log | awk '{s+=$1} END{print s}')"
 [ $drc -eq 0 ] && ok "as 0.8: ${nsame:-?} commands answered exactly as 0.8 answered them, the rest are the listed intended differences" \
     || { bad "as 0.8: a command is answered differently ($B/shelldiff.log)"; grep -A12 '^compare: #' $B/shelldiff.log | head -60; }
 # Every limit (words of a command, variables, functions, depth ...) at a
