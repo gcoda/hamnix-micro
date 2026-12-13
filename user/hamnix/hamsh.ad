@@ -3769,6 +3769,14 @@ def errstr_set(s: Ptr[uint8]):
     errstr_buf[i] = 0
 
 
+# A redirection's file could not be opened because the user may not (the
+# kernel's "permission denied", docs/users.md): 1.  The shell then says so
+# (2026-12-12; until then every refusal was "cannot open output file").
+def _redir_denied() -> int32:
+    errstr_pull_kernel()
+    return cstr_eq(&errstr_buf[0], cast[Ptr[uint8]]("permission denied"))
+
+
 def errstr_pull_kernel():
     # Read the kernel's per-process errstr into our mirror. The Plan 9
     # swap semantics: passing an empty buffer reads without installing.
@@ -7702,7 +7710,10 @@ def _wire_redirects_self(cmdnode: int32, ctx: Ptr[int32]) -> int32:
     if nd_b[nu] != 0:
         rfd: int32 = _open_redirect_target_read(nd_b[nu])
         if rfd < 0:
-            errstr_set("redirect: cannot open input file")
+            if _redir_denied() != 0:
+                errstr_set("redirect: cannot open input file: permission denied")
+            else:
+                errstr_set("redirect: cannot open input file")
             rc_overall = -1
         else:
             saved0: int32 = sys_dup(0)
@@ -7722,6 +7733,8 @@ def _wire_redirects_self(cmdnode: int32, ctx: Ptr[int32]) -> int32:
             errstr_pull_kernel()
             if errstr_buf[0] == 109 and errstr_buf[8] == 100 and errstr_buf[18] == 102:
                 errstr_set("redirect: cannot open output file: mounted directory forbids creation (union has no -c member)")
+            elif cstr_eq(&errstr_buf[0], cast[Ptr[uint8]]("permission denied")) != 0:
+                errstr_set("redirect: cannot open output file: permission denied")
             else:
                 errstr_set("redirect: cannot open output file")
             rc_overall = -1
@@ -7736,7 +7749,10 @@ def _wire_redirects_self(cmdnode: int32, ctx: Ptr[int32]) -> int32:
         efd: int32 = _open_redirect_target_write(
             cmdnode, cast[int32](nd_i[nu]), 0)
         if efd < 0:
-            errstr_set("redirect: cannot open stderr file")
+            if _redir_denied() != 0:
+                errstr_set("redirect: cannot open stderr file: permission denied")
+            else:
+                errstr_set("redirect: cannot open stderr file")
             rc_overall = -1
         else:
             saved2: int32 = sys_dup(2)

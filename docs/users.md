@@ -233,10 +233,13 @@ Every path known not to be covered:
 ## Tests
 
 `tests/users/users_test.py` (`make test` and `make test-m4`, section 11i;
-62 checks):
+65 checks):
 the owner's listings (true modes), then a shell that becomes `none` at
 the console tries each forbidden thing and is refused with "permission
-denied" (or the call's own refusal), while what it may do works; `usertest`
+denied" (or the call's own refusal), while what it may do works (a
+redirection the shell cannot open says "redirect: cannot open output
+file: permission denied", `ls` "ls: /sd: permission denied": 2026-12-12,
+until then "cannot open output file" and "listdir failed"); `usertest`
 (a program in `/bin`) tries the system calls a shell cannot: halt,
 suspend, the supervisor, setpgid, `/proc/PID/*`, a memory file opened for
 reading and written through an `/fd` name, every device number bound at an

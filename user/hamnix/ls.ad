@@ -34,6 +34,7 @@ extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_close(fd: int32) -> int32
 extern def sys_stat_p9(path: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64) -> int64
 extern def hmicro_getenv(name: Ptr[uint8]) -> Ptr[uint8]
+extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
 from lib.tz import TzInfo, tz_parse, tz_offset, tz_civil
 from lib.p9 import (
     p9_listdir, p9_chan_dir_mode, p9_dir_decode_at,
@@ -247,6 +248,29 @@ def ls_date(mtime: uint32):
         write_dec(1, cast[uint64](c[0]))
 
 
+# A directory that could not be listed: "ls: PATH: permission denied" when
+# that is the kernel's reason (the user may not read it, docs/users.md),
+# else the line before it ("ls: WHAT: PATH").  2026-12-12: the user none's
+# `ls /sd` said "ls: listdir failed: /sd".
+def ls_fail(what: Ptr[uint8], target: Ptr[char]):
+    e: Array[64, uint8]
+    e[0] = 0
+    sys_errstr(&e[0], 64)
+    d: Ptr[uint8] = "permission denied"
+    i: uint32 = 0
+    while d[i] != 0 and e[i] == d[i]:
+        i = i + 1
+    if d[i] == 0 and e[i] == 0:
+        write_str(2, "ls: ")
+        write_str(2, cast[Ptr[uint8]](target))
+        write_str(2, ": permission denied\n")
+        return
+    write_str(2, "ls: ")
+    write_str(2, what)
+    write_str(2, cast[Ptr[uint8]](target))
+    write_str(2, "\n")
+
+
 def ls_long(target: Ptr[char]) -> int32:
     # F10-6 followup: open the directory, flip into Dir-record mode,
     # read records back via sys_read. The dir-fd's read backing carries
@@ -254,9 +278,7 @@ def ls_long(target: Ptr[char]) -> int32:
     # all records; we then walk them with p9_dir_decode_at.
     fd: int32 = sys_open(target)
     if fd < 0:
-        write_str(2, "ls: open failed: ")
-        write_str(2, cast[Ptr[uint8]](target))
-        write_str(2, "\n")
+        ls_fail("open failed: ", target)
         return 1
     if p9_chan_dir_mode(fd, 1, target) != 0:
         # Backing doesn't support Dir-record mode yet.
@@ -266,7 +288,7 @@ def ls_long(target: Ptr[char]) -> int32:
         sys_close(fd)
         n_fb: int64 = ls_listdir(target)
         if n_fb < 0:
-            write_str(2, "ls: listdir failed\n")
+            ls_fail("listdir failed: ", target)
             return 1
         pl: uint64 = 0
         while target[pl] != 0 and pl < 250:
@@ -406,9 +428,7 @@ def ls_dir(target: Ptr[char], long_mode: int32) -> int32:
     # Plain ls: line-stream path, unchanged.
     n: int64 = ls_listdir(target)
     if n < 0:
-        write_str(2, "ls: listdir failed: ")
-        write_str(2, cast[Ptr[uint8]](target))
-        write_str(2, "\n")
+        ls_fail("listdir failed: ", target)
         return 1
     if ls_all == 0:
         # names that start with a dot are left out (the lines moved down

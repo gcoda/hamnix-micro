@@ -147,10 +147,11 @@ def main():
 
     def refused(cmd, what, word=DENIED):
         o = sh(cmd + " ; echo st-$status")
-        # (a redirection the shell could not open says so in the shell's
-        # own words; the kernel's reason is checked by usertest)
+        # (a redirection the shell could not open says "redirect: cannot
+        # open output file: permission denied", ls "ls: PATH: permission
+        # denied": 2026-12-12, until then the shell's and ls's own words)
         t = "\n".join(o)
-        ok = bool(o) and o[-1] != "st-0" and o[-1].startswith("st-") and (word in t or (word == DENIED and "redirect: cannot open" in t))
+        ok = bool(o) and o[-1] != "st-0" and o[-1].startswith("st-") and word in t
         check(ok, "none: %s: refused (%r)" % (what, o[-3:]))
         return ok
 
@@ -187,7 +188,10 @@ def main():
     refused("cat /proc/%s/fd" % opid, "the owner's process's descriptors")
     refused("trace -p %s" % opid, "tracing the owner's process", "")
     refused("halt", "halt", "only the host owner")
-    refused("ls /sd", "listing the card", "")
+    refused("ls /sd", "listing the card: ls: /sd: permission denied", "ls: /sd: " + DENIED)
+    refused("ls -l /sd", "a long listing of the card", "ls: /sd: " + DENIED)
+    refused("echo x > /dev/flashctl", "writing the flash's control file: the shell says why", "echo: redirect: cannot open output file: " + DENIED)
+    refused("cat < /dev/flash", "a redirection from the flash chip", "cannot open /dev/flash for reading: " + DENIED)
     refused("cat /sd/DOCS/HELLO", "reading a file of the card")
     refused("echo x > /sd/n.txt", "making a file on the card")
     refused("mount /srv/t9 /n/x", "mounting the name the owner posted in /srv", "")

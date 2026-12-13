@@ -1672,7 +1672,7 @@ echo "[test] --- 11i. users and permissions: the host owner and none (tests/user
 python3 -I tests/users/users_test.py $B $MACHINE > $B/users-test.txt 2>&1; usrc=$?
 cat $B/users-test.txt
 nus="$(grep -c '^\[users\] ok: ' $B/users-test.txt)"
-[ $usrc -eq 0 ] && [ "$nus" = 62 ] && ok "users and permissions: $nus checks" || bad "users and permissions: status $usrc, $nus of 62 checks ok"
+[ $usrc -eq 0 ] && [ "$nus" = 65 ] && ok "users and permissions: $nus checks" || bad "users and permissions: status $usrc, $nus of 65 checks ok"
 # Moving files and talking to the web (tests/net/web_test.py; docs/net.md
 # 2b): hget against a server of the test's own, httpd read from this PC
 # through a forwarded port (no escape from its directory), and, where the
