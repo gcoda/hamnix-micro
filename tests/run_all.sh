@@ -510,7 +510,10 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'grep kmesg-test /dev/kmesg | tr a-z A-Z'
     # /proc/N/syscall through trace (started stopped with "hang", then
     # "start"), a process may not trace itself, /proc/self/mem
-    sh 'trace hello traced'
+    # (trace's records go to a file: on the console they share the screen
+    # with hello's own output, and on a loaded host hello's "traced" came
+    # before the exec line, which then did not start a line)
+    sh 'trace hello traced 2> /tmp/trc ; cat /tmp/trc ; rm /tmp/trc'
     sh 'trace seq 1 60 > /dev/null 2> /tmp/tr'
     sh 'echo trace-lines ; wc -l < /tmp/tr ; grep -v lost /tmp/tr | wc -l ; rm /tmp/tr'
     sh 'cat /proc/self/syscall'
