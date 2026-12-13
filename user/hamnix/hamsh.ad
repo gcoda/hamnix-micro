@@ -14858,6 +14858,20 @@ def _phys_starts_brace(b: Ptr[uint8], n: uint64) -> int32:
 
 def _phys_opens_block(b: Ptr[uint8], n: uint64) -> int32:
     # a line that starts with a compound statement's keyword and has no `{`
+    i: uint64 = _phys_kw_end(b, n, cast[Ptr[uint8]]("if elif else for while def class try except finally with"))
+    if i == 0:
+        return 0
+    j: uint64 = i
+    while j < n:
+        if b[j] == 123:
+            return 0
+        j = j + 1
+    return 1
+
+
+# Where the word of the list kws a line starts with ends, or 0 when it
+# starts with none of them.
+def _phys_kw_end(b: Ptr[uint8], n: uint64, kws: Ptr[uint8]) -> uint64:
     i: uint64 = 0
     while i < n and (b[i] == 32 or b[i] == 9):
         i = i + 1
@@ -14872,14 +14886,9 @@ def _phys_opens_block(b: Ptr[uint8], n: uint64) -> int32:
         w[k] = b[s + k]
         k = k + 1
     w[k] = 0
-    if _word_in_list("if elif else for while def class try except finally with", &w[0]) == 0:
+    if _word_in_list(kws, &w[0]) == 0:
         return 0
-    j: uint64 = i
-    while j < n:
-        if b[j] == 123:
-            return 0
-        j = j + 1
-    return 1
+    return i
 
 
 def _is_rc_path(p: Ptr[uint8]) -> int32:
@@ -15362,9 +15371,14 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 # whole, past LINE_MAX bytes of one input, is not saved.)
                 if kept != 0 and j == cast[uint64](el):
                     hist_file_append(&line_buf[total - cast[uint64](el) - 1], cast[uint64](el) + 1)
-            # A physical line that opens a Python-style suite (ends with
-            # ':') switches this logical input into indentation mode.
-            if hd_open == 0 and _phys_ends_with_colon(&ed_buf[0], cast[uint64](el)) != 0:
+            # A physical line that opens a Python-style suite (':' last, and
+            # first a compound statement's keyword or one of the commands
+            # that take a block, as the language has them: lib/py/parse.ad
+            # _ns_line) switches this logical input into indentation mode.
+            # Any other command whose last argument ends with ':' is not one
+            # (2026-12-12: `echo Note:` waited for a block, behind a "> "
+            # prompt, until a blank line).
+            if hd_open == 0 and _phys_ends_with_colon(&ed_buf[0], cast[uint64](el)) != 0 and _phys_kw_end(&ed_buf[0], cast[uint64](el), cast[Ptr[uint8]]("if elif else for while def class try except finally with ns enter spawn")) != 0:
                 indent_mode = 1
             # (the colon is optional: `for f in files` alone opens a block too)
             if hd_open == 0 and hpy_have() != 0 and _phys_opens_block(&ed_buf[0], cast[uint64](el)) != 0:

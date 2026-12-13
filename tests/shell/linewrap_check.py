@@ -27,6 +27,10 @@ console do), of exactly that width, and the terminal's screen is looked at:
   7  Ctrl-R (the reverse history search) finding a three-row line: the
      search line painted in rows as well, never more rows than it needs
      (2026-12-12: it was one row, painted again a row lower for every key)
+  8  `echo Note:` runs at once: a line that ends with ':' opens a block only
+     when it starts with a compound statement's keyword or ns, enter, spawn
+     (2026-12-12: it waited behind a "> " prompt for a blank line); `if 1:`
+     still opens one
   0  (first) without $COLUMNS the editor prints what it always did: CR, the
      prompt, the text, ESC [ K, CR, ESC [ n C; no cursor-up or line feed
 
@@ -242,6 +246,12 @@ def main():
     check(scr[:len(rows)] == rows and scr[len(rows)] == ("h" * 90)[:W] and scr[len(rows) + 3].startswith("hamsh$"),
           "Ctrl-R and four keys of a query: the search line and its three-row match painted in %d rows of 39 from the line's first row, "
           "no row painted twice; Enter runs the match below it (%r)" % (len(rows), scr[len(rows) - 1:len(rows) + 1]))
+
+    # a trailing colon after a command's argument is not a block
+    scr, raw = run(b"echo Note:", W)
+    scr2, raw2 = run([b"if 1:\r", b"    echo blk-ok\r"], W)
+    check(scr[:2] == ["hamsh$ echo Note:", "Note:"] and scr[2].startswith("hamsh$ echo end") and "blk-ok" in scr2 and any(l.startswith("> ") for l in scr2),
+          "`echo Note:` runs at once (no block, no \"> \" prompt) (%r); `if 1:` still opens a block, ended by a blank line (%r)" % (scr[:2], [l for l in scr2 if l][:4]))
 
     r.end()
     return 1 if fails else 0

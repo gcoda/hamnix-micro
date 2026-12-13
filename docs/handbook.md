@@ -1593,7 +1593,12 @@ so a program can feed it and read the answers. An indented block (`for x
 in y:` and lines under it) has no line that ends it; it runs when the next
 line that starts at the left margin has come, or the input ends, and empty
 lines inside it belong to it as in a script (at a prompt an empty line
-ends the block). `/etc/hamsh.rc` is still run first, as by every shell
+ends the block). A line opens such a block when it ends with a colon and starts with a
+compound statement's keyword (`if`, `elif`, `else`, `for`, `while`, `def`,
+`class`, `try`, `except`, `finally`, `with`) or a command that takes a block
+(`ns`, `enter`, `spawn`); any other command whose last word ends with a
+colon, `echo Note:`, runs at once (2026-12-12; until then it waited for a
+block behind the `> ` prompt). `/etc/hamsh.rc` is still run first, as by every shell
 that was given no script.
 
 How a shell knows, since flick's terminal and an ssh login feed their
