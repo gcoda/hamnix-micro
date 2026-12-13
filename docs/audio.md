@@ -214,7 +214,7 @@ decode.
 | `kitsys` MP3 | four MP3s captured from the SAI3 model (MPEG-1 44.1 kHz joint stereo 128 kbps with an ID3 tag, MPEG-1 48 kHz plain stereo 160 kbps, MPEG-2 22.05 kHz mono VBR with a Xing header, MPEG-2.5 8 kHz mono) **bit for bit against minimp3 itself** compiled on the host (`tests/imxrt/mp3ref.c`, the same two macros, started where play starts), from the end of the output's fade-in to the end of the file, and play's frame count equal to the reference's; `play -t 1000` the same against the reference from 1 s on (so the start is to the sample); the rate from the clock registers; `play -i` (tags, chapters). The pass mark is bit-exact or at least 90 dB SNR; it is bit-exact. The MP3s are encoded in the test by the host's ffmpeg with libmp3lame (`tests/imxrt/mp3_gen.py`) or, without it, taken from `tests/imxrt/mp3vec/` (80 KB, synthetic, made the same way) |
 | `kitsys` play -s | `play -s 150` on the 44.1 kHz stereo MP3: two thirds of the frames (within 2 %), the left tone still 1000 Hz and the right 441 Hz (WSOLA keeps the pitch) |
 | `kitsys` Audiobooks | 37 checks: [`flick-micro.md`](flick-micro.md), 6c |
-| `kitsys` mixer (A.11) | three streams (`play`s of 44.1 kHz noise) started one after another: every captured frame their exact sum, through one, two, three, two and one streams; two loud ones: the sum clipped to 16 bits; master `vol 50` and `stream ID vol 50` on a resampled 22.05 kHz stream while it plays, then `stream ID pause`: each at its gain exactly, then silence; a 22.05 kHz `play` over a 44.1 kHz one: the frames equal to the interpolation computed in Python; no underrun added; `/dev/audioctl`'s stream lines |
+| `kitsys` mixer (A.11) | three streams (`play`s of 44.1 kHz noise) started one after another: every captured frame their exact sum, through one, two, three, two and one streams; two loud ones: the sum clipped to 16 bits; master `vol 50` and `stream ID vol 50` on a resampled 22.05 kHz stream while it plays, then `stream ID pause`: each at its gain exactly, then silence; a 22.05 kHz `play` over a 44.1 kHz one: the frames equal to the interpolation computed in Python; no underrun added; `/dev/audioctl`'s stream lines; flick's notification chime over Music (part `notify`: its two notes over the music's tone) |
 | `tests/imxrt/audioload.sh` | the costs below, under `-icount` |
 
 The data paths that matter (DMA half buffers, the ring's wrap, the
@@ -418,6 +418,15 @@ has ended and its ring has played out.
   moment). Volume, pause, resume and flush without a stream number are
   the device's: flick's Music and Audiobooks write them from flick's
   process. `stream ID ...` is one stream, for a mixer program or the shell.
+- **flick** (`lib/flick/media.ad`): Music and Audiobooks take their time
+  and their "played out" from their own play process's stream line (its
+  `played` and `rate`), so a notification's sound mixed in does not move a
+  book's place or make Music wait. A line sent to the plumber's `notify`
+  port (`echo notify Backup done > /mnt/plumb/send`) is posted as a
+  notification with a chime: two notes, 880 Hz and 1320 Hz, 60 ms each,
+  about -12 dB, made by flick (`md_chime`, no file) and written to
+  `/dev/audio`, where it mixes over whatever plays. flick's own messages
+  ("Now playing", "hamsh started") stay silent.
 - **Tests** (kitsys, `tests/imxrt/audio_check.py`): three `play`s of
   44.1 kHz noise (`/sd/mp3/mix`) started one after another, every captured
   frame their exact sum through one, two, three, two and one streams; two
@@ -426,7 +435,9 @@ has ended and its ring has played out.
   block where the gain moves), then paused (silent within 4 blocks); a
   22.05 kHz `play` over a 44.1 kHz one, the frames equal to the
   interpolation computed in Python; no underrun counted in any of them;
-  `/dev/audioctl`'s stream lines; the underrun test writes both halves through one open
+  `/dev/audioctl`'s stream lines;
+  flick's chime over Music (its two notes found in the capture over the
+  music's tone); the underrun test writes both halves through one open
   file (two `cat`s are two streams now).
 - **CPU** (`tests/imxrt/audioload.sh`, A.7, under `-icount`: instructions,
   not the chip): one stream as before (6,169 instructions a block at gain

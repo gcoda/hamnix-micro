@@ -2246,7 +2246,7 @@ plumber (`drivers/plumb.ad`, `lib/plumb.ad`, `user/progs/plumb.ad`):
 |--|--|
 | `/mnt/plumb/rules` | the rules, a text anybody may read and replace (1 KB at most; a write at offset 0 starts a new text, as `cp myrules /mnt/plumb/rules` or one `printf ... >` does, and the shell's `>>` starts at 0 too on a device file: to add a rule, copy the rules to a file, edit it, copy it back). A line is `PATTERN PORT [COMMAND]`: `dir` (a directory), `exec` (a file with an execute bit) or a name with `*` for any run of characters, matched against the whole path; the first line that matches decides |
 | `/mnt/plumb/send` | `PORT TEXT` written here becomes the port's message. Refused with the reason when no application has read the port in the last two seconds, or when the port's last message was not taken yet |
-| `/mnt/plumb/edit`, `music`, `run`, `files` | the ports: a read gives the waiting message (the path) and a newline, or nothing. An application polls its ports, and that is how the plumber knows it is there |
+| `/mnt/plumb/edit`, `music`, `run`, `files`, `notify` | the ports: a read gives the waiting message (the path; for `notify` a line of text) and a newline, or nothing. An application polls its ports, and that is how the plumber knows it is there. flick posts a `notify` message as a notification with a chime mixed over what plays (`echo notify Backup done > /mnt/plumb/send`; since 2026-12-13) |
 
 ```
 hamsh$ cat /mnt/plumb/rules

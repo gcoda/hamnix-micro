@@ -358,8 +358,16 @@ the card; the next file.)
   above the notifications with play/pause and next; "Now playing: NAME"
   is posted at each file, "Music: cannot play NAME" for a file play
   refuses (it is skipped).
+- **A notification from another program**: a line sent to the plumber's
+  `notify` port (`echo notify Backup done > /mnt/plumb/send`) is posted
+  with a short chime (two notes, `md_chime` in `lib/flick/media.ad`),
+  which `/dev/audio` mixes over Music or a book (2026-12-13, emulator
+  only; [`audio.md`](audio.md), A.11). flick's own notifications are
+  silent.
 - **The end of a file**: when play has fed the whole file (it exits) and
-  `/dev/audioctl` says `idle` or `off`, the next file starts; after the last
+  its stream has played out (its line in `/dev/audioctl` gone or nothing
+  queued: a notification's sound playing at that moment does not hold the
+  next file back), the next file starts; after the last
   it stops. Closing Music (swipe down from the top, F4) stops the sound and
   flushes the ring.
 - **Keys** in the app: up/down choose a file, Enter plays it, space pauses
@@ -458,9 +466,12 @@ with the place; the book opened there.)
   now-playing card in the notifications (the book and chapter, -30 s,
   play/pause, +30 s) and the bar's icon (a book while the book has the
   sound).
-- **Music and books** share `/dev/audio` through `lib/flick/media.ad`:
+- **Music and books** share the sound through `lib/flick/media.ad`:
   `md_claim` before a play process starts; the one that had the sound
-  pauses at its place.
+  pauses at its place (the device would mix them, but nobody wants both).
+  The place is the play process's start plus its own stream's frames
+  played (its line in `/dev/audioctl`), so a notification's sound mixed in
+  does not move it.
 - **Seeking**: through the MP3's frame index (`lib/mp3/seek.ad`), written
   beside it on the first seek into a file (`/sd/books/XXXXXXXX.idx`). A
   seek in a chapter of 40 s costs 7 M instructions, 11 M the first time.

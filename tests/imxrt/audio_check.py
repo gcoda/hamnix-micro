@@ -316,6 +316,32 @@ def mix_part(name, seg, txt, want):
         return
 
 
+def tone(xs, rate, f):
+    """The amplitude of the f Hz component of xs (a correlation)."""
+    c = sum(x * math.cos(2 * math.pi * f * i / rate) for i, x in enumerate(xs))
+    s_ = sum(x * math.sin(2 * math.pi * f * i / rate) for i, x in enumerate(xs))
+    return 2 * math.hypot(c, s_) / max(1, len(xs))
+
+
+def notify_part(seg, fs):
+    """A notification (flick, /mnt/plumb/notify) while Music plays "Ab
+    tone" (440 Hz at 16000 Hz): the chime's two notes, 880 Hz and then
+    1320 Hz, mixed over the tone, which goes on."""
+    W = 1024
+    win = [[f[0] for f in seg[i:i + W]] for i in range(0, len(seg) - W, W // 2)]
+    a880 = [tone(w, fs, 880) for w in win]
+    a1320 = [tone(w, fs, 1320) for w in win]
+    a330 = [tone(w, fs, 440) for w in win]
+    i880 = max(range(len(win)), key=lambda i: a880[i]) if win else -1
+    i1320 = max(range(len(win)), key=lambda i: a1320[i]) if win else -1
+    music = min(a330) if win else 0
+    if win and a880[i880] > 400 and a1320[i1320] > 400 and i1320 > i880 and a880[0] < 100 and a880[-1] < 100 and music > 2000:
+        ok('notify: the chime over the music: 880 Hz (amplitude %.0f) at %.0f ms, then 1320 Hz (%.0f) at %.0f ms, none before or after; the 440 Hz tone throughout (at least %.0f)'
+           % (a880[i880], i880 * W / 2 * 1000.0 / fs, a1320[i1320], i1320 * W / 2 * 1000.0 / fs, music))
+    else:
+        bad('notify: chime not found as expected (880 Hz %s, 1320 Hz %s, 440 Hz min %.0f)' % ([round(x) for x in a880], [round(x) for x in a1320], music))
+
+
 def main(argv):
     global MP3REF
     MP3REF = argv[3] if len(argv) > 3 else None
@@ -341,6 +367,9 @@ def main(argv):
             bad(info + ': model errors: FIFO empty %s, unserved %s, overflow %s, bad set-up %s, FIFO errors %s, DMA errors %s' % (empty, unserved, overflow, badcfg, fifoerr, dmaerr))
         else:
             ok(info + ': the FIFO never ran empty, every DMA request served (%s DMA interrupts so far)' % dmairqs)
+        if name == 'notify':
+            notify_part(seg, fs)
+            continue
         if name in ('mix3', 'clip', 'resample', 'vol'):
             mix_part(name, seg, txt, want)
             continue

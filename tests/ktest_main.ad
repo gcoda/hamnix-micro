@@ -2824,7 +2824,7 @@ def test_plumb():
     check(cast[uint32](ns_put("/dev/wctl", "size 53 35\n") == 0 and ns_is("/dev/wctl", "53 35\n") == 1), "wctl: 'size COLS ROWS' says the size of the writer's terminal; its group reads it back")
     check(cast[uint32](ns_put("/dev/wctl", "size 0 5") == -22 and ns_put("/dev/wctl", "hide") == -22 and ns_is("/dev/wctl", "53 35\n") == 1), "wctl: a size of 0 and rio's window words are refused, the size stays")
     ns_win[0] = 0
-    check(cast[uint32](ns_is("/mnt/plumb", "rules\nsend\nedit\nmusic\nrun\nfiles\n") == 1 and ns_is("#c/plumb", "rules\nsend\nedit\nmusic\nrun\nfiles\n") == 1 and ns_is("/mnt", "plumb\n") == 1), "plumb: the plumber's files are #c/plumb, bound at /mnt/plumb in the boot namespace (Plan 9's name)")
+    check(cast[uint32](ns_is("/mnt/plumb", "rules\nsend\nedit\nmusic\nrun\nfiles\nnotify\n") == 1 and ns_is("#c/plumb", "rules\nsend\nedit\nmusic\nrun\nfiles\nnotify\n") == 1 and ns_is("/mnt", "plumb\n") == 1), "plumb: the plumber's files are #c/plumb, bound at /mnt/plumb in the boot namespace (Plan 9's name)")
     check(cast[uint32](ns_put("/mnt/plumb/send", "edit /tmp/note.txt\n") == -2 and ns_err_is("plumb: no application reads that port") == 1), "plumb: a message for a port nobody reads is refused, with the reason")
     check(cast[uint32](ns_is("/mnt/plumb/edit", "") == 1 and ns_put("/mnt/plumb/send", "edit /tmp/note.txt\n") == 0 and ns_put("/mnt/plumb/send", "edit /tmp/other") == -16), "plumb: once the port was read (an application is there) a message is taken; a second one waits its turn (EBUSY)")
     check(cast[uint32](ns_is("/mnt/plumb/edit", "/tmp/note.txt\n") == 1 and ns_is("/mnt/plumb/edit", "") == 1 and ns_is("/mnt/plumb/music", "") == 1), "plumb: the port's reader gets the message, once; the other ports have none")
@@ -2841,7 +2841,7 @@ def test_devfiles():
     # fs/hvfs.ad, since 2026-12-12), a board with a card its
     # sd/data and sd/ctl (fs/hvfs.ad); the emulated sensor and pins are
     # what the QEMU boards' system image adds (board.devices)
-    check(cast[uint32](n0 == 21 and ns_is("/dev", "console\nnull\nzero\nuser\nhostowner\nsd\nkmesg\nticks\nconsctl\npower\ni2c\nmux\nwctl\nplumb\ntime\ntimezone\n") == 1 and ns_is("/dev/i2c", "0\n") == 1 and ns_is("/dev/i2c/0", "ctl\ndata\n") == 1), "devtree: /dev lists the built-in devices and the drivers' directories; directories exist because files lie below them")
+    check(cast[uint32](n0 == 22 and ns_is("/dev", "console\nnull\nzero\nuser\nhostowner\nsd\nkmesg\nticks\nconsctl\npower\ni2c\nmux\nwctl\nplumb\ntime\ntimezone\n") == 1 and ns_is("/dev/i2c", "0\n") == 1 and ns_is("/dev/i2c/0", "ctl\ndata\n") == 1), "devtree: /dev lists the built-in devices and the drivers' directories; directories exist because files lie below them")
     sht4x_model_attach()
     sht4xfs_init()
     gpio_model_attach()

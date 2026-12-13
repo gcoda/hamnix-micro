@@ -1059,7 +1059,7 @@ expect "wctl: the size belongs to the namespace group: said inside ns { }, it is
 expect "wctl: ... and the shell's own is as it was" $S '^wctl-after-ns 100 30$'
 expect "wctl: Python reads it: os.get_terminal_size()" $S '^wctl-python 100 30$'
 expect "wctl: rio's window words are refused" $S '^wctl-hide 1$'
-expect "plumb: /mnt/plumb has the rules, send and the four ports" $S '^plumb-ls 6 1 1$'
+expect "plumb: /mnt/plumb has the rules, send and the five ports" $S '^plumb-ls 7 1 1$'
 expect "plumb: the built-in rules send sound files to Music" $S '^\*\.mp3 music play \$file$'
 expect "plumb: the rules can be replaced" $S '^\*\.txt edit echo plumbed-by-rule \$file$'
 expect "plumb: no application reads the port: plumb runs the rule's command, \$file the path" $S '^plumbed-by-rule /tmp/pl\.txt$'

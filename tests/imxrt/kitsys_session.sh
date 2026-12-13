@@ -319,15 +319,19 @@ touch_ tap 248 59                       # its pause button
 sh 'sleep 1'
 frame music-paused
 sh 'echo music-3; cat /dev/audioctl'
-touch_ tap 248 59                       # play again
-touch_ swipe 316 240 100 240            # back home
-touch_ tap 160 172                      # Music: to the front
-touch_ tap 42 290                       # volume down
-sh 'echo music-4; cat /dev/audioctl'
-touch_ tap 246 228                      # next: Ab tone
-sh 'sleep 1'
-frame music-next
+# play again, back home, Music to the front, volume down, next: one line,
+# so that the guest's time between them is its own (SETTLE each), not the
+# host's typing: "A long tone" (8 s) has under 3 s left, and on a loaded
+# host five round trips took longer, it ended and Music went on by itself
+# (2026-12-13: "Ab tone playing" failed with adpcm playing)
+sh "echo tap 248 59 > /dev/model/touch; sleep $SETTLE; echo swipe 316 240 100 240 > /dev/model/touch; sleep $SETTLE; echo tap 160 172 > /dev/model/touch; sleep $SETTLE; echo tap 42 290 > /dev/model/touch; sleep $SETTLE; echo music-4; cat /dev/audioctl; echo tap 246 228 > /dev/model/touch; sleep 1; echo frame music-next > /dev/model/panel"
 sh 'echo music-5; cat /dev/audioctl'
+# a notification from another program (/mnt/plumb/notify): posted, with its
+# sound mixed over the music, "Ab tone" (tests/imxrt/audio_check.py, part
+# notify)
+sh 'echo capture on > /dev/model/audio'
+sh 'echo notify Backup done > /mnt/plumb/send ; sleep 1'
+seg notify
 # next again: adpcm (1 s); 5 s later adpcm has ended, bad-24bit was
 # skipped, and the rest play on (high-96k, low-8bit, sine-marker: 5.9 s)
 tapsh 246 228 'sleep 5; echo music-6; cat /dev/audioctl'

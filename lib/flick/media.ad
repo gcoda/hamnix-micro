@@ -1,19 +1,25 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
 # Hamnix Micro -- what flick's sound apps share (lib/flick/music.ad,
-# lib/flick/books.ad): one /dev/audio, so one of them has the sound at a
-# time, and the plumbing around /bin/play.
+# lib/flick/books.ad): one of them has the sound at a time (the device
+# mixes several players, drivers/audio/audio.ad, but Music and a book at
+# once is not what anybody wants), the plumbing around /bin/play, and the
+# notifications' sound.
 #
 #   md_claim(who)       before an app starts a play process: the other one
 #                       (if it has the sound) pauses first (its md_yield_*
 #                       function, set by flick: it keeps its place)
 #   md_src              who has the sound now: 0 nobody, MD_MUSIC, MD_BOOKS
-#   md_readctl()        /dev/audioctl into md_dev (its state word), md_vol,
-#                       md_rate, md_played; 0, or -1
+#   md_readctl(pid)     /dev/audioctl into md_dev (its state word), md_vol,
+#                       md_rate, md_played (the device's), and the stream
+#                       play process pid writes: md_sfound, md_srate,
+#                       md_splayed (its frames played), md_sidle; 0, or -1
+#   md_drained()        after md_readctl: that stream has played out
 #   md_ctl(cmd)         one command to /dev/audioctl
 #   md_play(path, ms, pct)  spawn `play -q [-t MS] [-s PCT] PATH`; its pid, or -1
 #   md_kill(pid)        end a play process (reaped later by md_reap)
 #   md_probe(path)      the length (and tags) of an MP3 or WAV file: md_pr
+#   md_chime()          a notification's sound, mixed over what plays
 
 from lib.flick.sb import put_u, put_s, slen
 from lib.mp3.probe import Mp3Probe, mp3_probe
@@ -39,7 +45,11 @@ md_dev: Array[16, uint8]
 md_vol: uint32 = 60
 md_rate: uint32 = 44100
 md_played: uint64 = 0
-md_buf: Array[512, uint8]
+md_sfound: uint32 = 0
+md_srate: uint32 = 0
+md_splayed: uint64 = 0
+md_sidle: uint32 = 0
+md_buf: Array[768, uint8]               # (with four streams audioctl is about 600 bytes)
 md_argv: Array[8, uint64]
 md_targ: Array[24, uint8]
 md_sarg: Array[8, uint8]
@@ -84,11 +94,11 @@ def md_num_after(buf: Ptr[uint8], key: Ptr[uint8]) -> uint64:
     return 0
 
 
-def md_readctl() -> int32:
+def md_readctl(pid: int32) -> int32:
     fd: int32 = sys_open(cast[Ptr[char]]("/dev/audioctl"))
     if fd < 0:
         return -1
-    n: int64 = sys_read(fd, &md_buf[0], 511)
+    n: int64 = sys_read(fd, &md_buf[0], 767)
     sys_close(fd)
     if n <= 6:
         return -1
@@ -101,12 +111,90 @@ def md_readctl() -> int32:
     md_vol = cast[uint32](md_num_after(&md_buf[0], "vol "))
     md_rate = cast[uint32](md_num_after(&md_buf[0], "rate "))
     md_played = md_num_after(&md_buf[0], "played ")
+    md_sfound = 0
+    i: uint32 = 0
+    while pid > 0 and md_buf[i] != 0:
+        # a line "stream ID pid PID rate R vol V state S queued Q low L played F ..."
+        if (i == 0 or md_buf[i - 1] == 10) and md_buf[i] == 115 and md_buf[i + 1] == 116 and md_buf[i + 5] == 109 and md_buf[i + 6] == 32:
+            if md_num_in(&md_buf[i], " pid ") == cast[uint64](pid):
+                md_sfound = 1
+                md_srate = cast[uint32](md_num_in(&md_buf[i], " rate "))
+                md_splayed = md_num_in(&md_buf[i], " played ")
+                md_sidle = cast[uint32](md_num_in(&md_buf[i], " queued ") == 0)
+        i = i + 1
     return 0
 
 
-# 1 when the device has played out what it was given (idle or off).
+# The number after `key` in the line at p (to its end), or 0.
+def md_num_in(p: Ptr[uint8], key: Ptr[uint8]) -> uint64:
+    kl: uint32 = slen(key)
+    i: uint32 = 0
+    while p[i] != 0 and p[i] != 10:
+        j: uint32 = 0
+        while j < kl and p[i + j] == key[j]:
+            j = j + 1
+        if j == kl:
+            v: uint64 = 0
+            q: uint32 = i + kl
+            while p[q] >= 48 and p[q] <= 57:
+                v = v * 10 + cast[uint64](p[q] - 48)
+                q = q + 1
+            return v
+        i = i + 1
+    return 0
+
+
+# After md_readctl(pid): the stream of play process pid has played out (it
+# is gone, or nothing of it is queued).
 def md_drained() -> uint32:
-    return cast[uint32](md_dev[0] == 105 or md_dev[0] == 111)
+    return cast[uint32](md_sfound == 0 or md_sidle != 0)
+
+
+# A notification's sound: two short notes, 880 Hz then 1320 Hz, 60 ms
+# each (2 ms up, a decay, 2 ms down), about -12 dB, made here and written
+# to /dev/audio, which mixes it over Music or a book (its own stream at
+# 44100 Hz; 5292 frames fit a stream's ring, so the write does not wait).
+md_cbuf: Array[256, uint32]             # 256 frames at a time
+
+
+def md_chime():
+    md_ctl("rate 44100")
+    fd: int32 = sys_open_mode("/dev/audio", 1)
+    if fd < 0:
+        return
+    note: uint32 = 0
+    while note < 2:
+        f: float32 = 880.0
+        if note == 1:
+            f = 1320.0
+        # a sine by its recurrence: s(n) = 2 cos(w) s(n-1) - s(n-2)
+        w: float32 = 6.2831853 * f / 44100.0
+        c2: float32 = 2.0 * (1.0 - w * w / 2.0 + w * w * w * w / 24.0)
+        s1: float32 = 0.0
+        s0: float32 = w - w * w * w / 6.0 + w * w * w * w * w / 120.0     # sin(w)
+        env: float32 = 0.0
+        rel: float32 = 0.0
+        n: uint32 = 0
+        while n < 2646:
+            k: uint32 = 0
+            while k < 256 and n < 2646:
+                if n < 88:
+                    env = env + 8000.0 / 88.0   # 2 ms up
+                elif n < 2558:
+                    env = env * 0.9993          # a decay, to about a fifth
+                    rel = env / 88.0
+                else:
+                    env = env - rel             # 2 ms down to nothing
+                v: int32 = cast[int32](s1 * env)
+                md_cbuf[k] = (cast[uint32](v) & 0xFFFF) | (cast[uint32](v) << 16)
+                s2: float32 = c2 * s0 - s1
+                s1 = s0
+                s0 = s2
+                k = k + 1
+                n = n + 1
+            sys_write(fd, cast[Ptr[uint8]](&md_cbuf[0]), cast[uint64](k) * 4)
+        note = note + 1
+    sys_close(fd)
 
 
 def md_reap():

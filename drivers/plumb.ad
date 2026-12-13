@@ -37,9 +37,10 @@
 #                      port in the last two seconds (ENOENT: nobody is
 #                      there to take it), or when the port's last message
 #                      was not taken yet (EBUSY)
-#   /mnt/plumb/edit, music, run, files
+#   /mnt/plumb/edit, music, run, files, notify
 #                      the ports (a text or control file, a sound file, a
-#                      program, a directory).  A read gives the waiting message and a
+#                      program, a directory; a line of text to show as a
+#                      notification, with a sound: flick).  A read gives the waiting message and a
 #                      newline, or nothing (end of file) when there is
 #                      none: an application polls its ports (flick does,
 #                      every turn of its loop) and so says it is there.
@@ -53,17 +54,17 @@ from kernel.rt import rt_memcpy
 from mm.slab import kmalloc, kfree
 from fs.ns import ns_add, NS_BIND
 
-PL_PORTS: uint32 = 4
+PL_PORTS: uint32 = 5
 PL_MSG: uint32 = 160                # longest message (a path), with its end
 PL_RULES_MAX: uint32 = 1024
 PL_ALIVE_MS: uint64 = 2000          # a port read this long ago has no reader
 
-pl_buf: Array[4, uint32]            # address of the port's waiting message, 0 = none (from the
+pl_buf: Array[5, uint32]            # address of the port's waiting message, 0 = none (from the
                                     # kernel heap from send until it is read: the kernel's RAM
                                     # is the heap's, and the kit has none to spare for buffers
                                     # that mostly wait empty)
-pl_len: Array[4, uint32]            # bytes waiting, 0 = none
-pl_read: Array[4, uint64]           # when the port was last read, + 1 (0: never)
+pl_len: Array[5, uint32]            # bytes waiting, 0 = none
+pl_read: Array[5, uint64]           # when the port was last read, + 1 (0: never)
 pl_rules: uint32 = 0                # the text written to rules, 0 = the built-in one
 pl_rules_len: uint32 = 0
 pl_sent: uint32 = 0                 # messages carried (the tests look)
@@ -109,7 +110,9 @@ def _port_name(i: uint32) -> Ptr[uint8]:
         return "music"
     if i == 2:
         return "run"
-    return "files"
+    if i == 3:
+        return "files"
+    return "notify"
 
 
 def _send_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
@@ -121,7 +124,7 @@ def _send_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     while p < PL_PORTS and dt_word(&s, _port_name(p)) == 0:
         p = p + 1
     if p == PL_PORTS:
-        return dt_fail(-22, "plumb: send PORT TEXT; the ports are edit, music, run, files")
+        return dt_fail(-22, "plumb: send PORT TEXT; the ports are edit, music, run, files, notify")
     dt_end(&s)                          # (the blanks before the text)
     a: uint64 = s.i
     e: uint64 = n
@@ -166,4 +169,5 @@ def plumb_init():
     devtree_add("plumb/music", cast[uint64](&_port_rd), 0, 1)
     devtree_add("plumb/run", cast[uint64](&_port_rd), 0, 2)
     devtree_add("plumb/files", cast[uint64](&_port_rd), 0, 3)
+    devtree_add("plumb/notify", cast[uint64](&_port_rd), 0, 4)
     ns_add(0, "/mnt/plumb", "#c/plumb", 0, NS_BIND)    # Plan 9's name for it, in the boot namespace

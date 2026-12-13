@@ -30,7 +30,7 @@
 # mu_note (mu_note_new notifications to post, 48 bytes each).
 
 from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_text, op_textn, op_textc, op_big, op_icon, put_u, put_s, slen
-from lib.flick.media import md_claim, md_probe, md_play, MD_MUSIC
+from lib.flick.media import md_claim, md_probe, md_play, md_readctl, md_drained, md_dev, md_vol, md_sfound, md_srate, md_splayed, MD_MUSIC
 
 extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
@@ -61,8 +61,8 @@ mu_state: uint32 = 0                 # 0 stopped, 1 playing, 2 paused
 mu_dev: Array[16, uint8]             # audioctl's state word
 mu_vol: uint32 = 60
 mu_rate: uint32 = 44100
-mu_played: uint64 = 0                # audioctl's played counter
-mu_base: uint64 = 0                  # ... when the file started
+mu_played: uint64 = 0                # the frames the play process's stream has played (audioctl's line for it)
+mu_spid: int32 = -1                  # that process (still, once it has ended and its stream plays out)
 mu_secs: uint32 = 0                  # the file's length, seconds
 mu_el: uint32 = 0                    # how far it is, seconds
 mu_fed: uint32 = 0                   # play has ended (the whole file is in the ring)
@@ -194,24 +194,19 @@ def _num_after(buf: Ptr[uint8], key: Ptr[uint8]) -> uint64:
     return 0
 
 
-# /dev/audioctl into mu_dev, mu_vol, mu_rate, mu_played.  0, or -1.
+# /dev/audioctl into mu_dev, mu_vol, and (from the line of the play
+# process's stream, once there is one) mu_rate, mu_played.  0, or -1.
 def _readctl() -> int32:
-    fd: int32 = sys_open(cast[Ptr[char]]("/dev/audioctl"))
-    if fd < 0:
+    if md_readctl(mu_spid) != 0:
         return -1
-    n: int64 = sys_read(fd, &mu_buf[0], 511)
-    sys_close(fd)
-    if n <= 6:
-        return -1
-    mu_buf[n] = 0
     k: uint32 = 0
-    while k < 15 and mu_buf[6 + k] != 10 and mu_buf[6 + k] != 0:
-        mu_dev[k] = mu_buf[6 + k]       # "state WORD"
+    while k < 16:
+        mu_dev[k] = md_dev[k]
         k = k + 1
-    mu_dev[k] = 0
-    mu_vol = cast[uint32](_num_after(&mu_buf[0], "vol "))
-    mu_rate = cast[uint32](_num_after(&mu_buf[0], "rate "))
-    mu_played = _num_after(&mu_buf[0], "played ")
+    mu_vol = md_vol
+    if md_sfound != 0:
+        mu_rate = md_srate
+        mu_played = md_splayed
     return 0
 
 
@@ -276,8 +271,9 @@ def mu_play_at(i: int32, ms: uint32) -> int32:
     _kill()
     _ctl("flush")
     _ctl("resume")
-    _readctl()
-    mu_base = mu_played
+    mu_spid = -1
+    mu_played = 0
+    mu_rate = 0
     pid: int32 = md_play(_path(cast[uint32](i)), cast[uint64](ms), 100)
     if pid <= 0:
         mu_state = 0
@@ -285,6 +281,7 @@ def mu_play_at(i: int32, ms: uint32) -> int32:
         _note2("Music: cannot start play", "")
         return -1
     mu_pid = pid
+    mu_spid = pid
     mu_cur = i
     mu_sel = i
     mu_state = 1
@@ -310,8 +307,8 @@ def mu_yield() -> int32:
         return 0
     if mu_pid > 0 or mu_fed != 0:
         _readctl()
-        if mu_rate != 0 and mu_played >= mu_base:
-            mu_resume = mu_start + cast[uint32]((mu_played - mu_base) * 1000 / cast[uint64](mu_rate))
+        if mu_rate != 0:
+            mu_resume = mu_start + cast[uint32](mu_played * 1000 / cast[uint64](mu_rate))
     _kill()
     mu_fed = 0
     mu_state = 2
@@ -405,9 +402,9 @@ def mu_refresh() -> uint32:
     if mu_pid <= 0 and mu_fed == 0:
         return cast[uint32](old != mu_el + mu_state * 100000)     # paused by the other app
     _readctl()
-    if mu_rate != 0 and mu_played >= mu_base:
-        mu_el = (mu_start + cast[uint32]((mu_played - mu_base) * 1000 / cast[uint64](mu_rate))) / 1000
-    if mu_fed != 0 and mu_state == 1 and (mu_dev[0] == 105 or mu_dev[0] == 111):     # idle, off: played out
+    if mu_rate != 0:
+        mu_el = (mu_start + cast[uint32](mu_played * 1000 / cast[uint64](mu_rate))) / 1000
+    if mu_fed != 0 and mu_state == 1 and md_drained() != 0:     # its stream played out
         if mu_cur + 1 < cast[int32](mu_n):
             mu_play(mu_cur + 1)
         else:

@@ -35,12 +35,13 @@
 # pauses Music and starting Music pauses the book (lib/flick/media.ad).
 # Seeking is play's -t (frame-accurate, through an index cached beside the
 # MP3: lib/mp3/seek.ad); while a file plays, the place is the start of the
-# play process plus /dev/audioctl's frames played since.
+# play process plus the frames its stream has played (/dev/audioctl's line
+# for that process: a notification's sound mixed in does not move it).
 # At a speed other than 1.0 the place moves by the frames played times the
 # speed (WSOLA takes its input at that pace, give or take 8 ms).
 
 from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textn, op_textc, op_big, op_icon, put_u, put_s, slen
-from lib.flick.media import md_claim, md_ctl, md_readctl, md_drained, md_reap, md_kill, md_play, md_probe, md_time, md_pr, md_dev, md_vol, md_rate, md_played, md_src, MD_BOOKS
+from lib.flick.media import md_claim, md_ctl, md_readctl, md_drained, md_reap, md_kill, md_play, md_probe, md_time, md_pr, md_dev, md_vol, md_sfound, md_srate, md_splayed, md_src, MD_BOOKS
 from lib.mp3.probe import MP3_CHTXT
 
 extern def sys_open(path: Ptr[char]) -> int32
@@ -100,7 +101,7 @@ bk_state: uint32 = 0                 # 0 stopped, 1 playing, 2 paused
 bk_pid: int32 = -1
 bk_file: uint32 = 0                  # the file playing
 bk_fstart: uint32 = 0                # ms into it where the play process started
-bk_base: uint64 = 0                  # /dev/audioctl's played then
+bk_spid: int32 = -1                  # the play process whose stream has the place (/dev/audioctl's line for it)
 bk_rate: uint32 = 0
 bk_fed: uint32 = 0                   # play has ended (its file is in the ring)
 bk_pos: uint32 = 0                   # ms into bk_file now
@@ -611,8 +612,8 @@ def _chapter_of(f: uint32, ms: uint32) -> uint32:
 # Where the file playing is now (bk_pos, bk_ch), from /dev/audioctl.
 def _update_pos():
     if bk_pid > 0 or bk_fed != 0:
-        if md_readctl() == 0 and md_rate != 0 and md_played >= bk_base:
-            p: uint64 = cast[uint64](bk_fstart) + (md_played - bk_base) * 10 * cast[uint64](bk_speed) / cast[uint64](md_rate)
+        if md_readctl(bk_spid) == 0 and md_sfound != 0 and md_srate != 0:
+            p: uint64 = cast[uint64](bk_fstart) + md_splayed * 10 * cast[uint64](bk_speed) / cast[uint64](md_srate)
             if p > cast[uint64](fl_ms[bk_file]) and fl_ms[bk_file] != 0:
                 p = cast[uint64](fl_ms[bk_file])
             bk_pos = cast[uint32](p)
@@ -657,8 +658,7 @@ def _start_at(f: uint32, ms: uint32) -> int32:
         put_u(&t[0], &o[0], cast[uint64](bk_fade_vol), 1)
         md_ctl(&t[0])
         bk_fade_vol = 0
-    md_readctl()
-    bk_base = md_played
+    bk_spid = -1
     bk_file = f
     bk_fstart = ms
     bk_pos = ms
@@ -674,6 +674,7 @@ def _start_at(f: uint32, ms: uint32) -> int32:
         _note("Audiobooks: cannot start play", "")
         return -1
     bk_pid = pid
+    bk_spid = pid
     bk_fed = 0
     bk_state = 1
     return 0
@@ -789,7 +790,7 @@ def bk_next():
 
 
 def bk_vol(d: int32):
-    md_readctl()
+    md_readctl(bk_spid)
     v: int32 = cast[int32](md_vol) + d
     if v < 0:
         v = 0
@@ -917,7 +918,7 @@ def bk_refresh() -> uint32:
                 left = 0
             if left < fade:
                 if bk_fade_vol == 0:
-                    md_readctl()
+                    md_readctl(bk_spid)
                     bk_fade_vol = md_vol
                     if bk_fade_vol == 0:
                         bk_fade_vol = 1
@@ -1205,7 +1206,7 @@ def _draw_player(x0: int32, y0: int32):
         spc = BC_OK
     _pill(x0, y0, BT_SPEED, "gauge16", &t[0], spc)
     # the volume
-    md_readctl()
+    md_readctl(bk_spid)
     _round_btn(x0, y0, BT_VDN, "minus", 32, BC_SURF)
     _round_btn(x0, y0, BT_VUP, "plus", 32, BC_SURF)
     op_icon(x0 + 64, y0 + 420, "volume-216", BC_DIM)
