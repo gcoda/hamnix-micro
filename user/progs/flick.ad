@@ -28,9 +28,11 @@
 # /bin/play; Files, lib/flick/files.ad, and the editor, lib/flick/edit.ad,
 # keep their tables and text in flick's heap, lib/flick/fheap.ad).
 #
-#   flick [-d DIM] [-o OFF] [-m MS] &   (from the console's shell; seconds,
-#                                  default 30 and 60; 0: never.  -m: the
-#                                  sleep timer's minute in ms, for tests)
+#   flick [-d DIM] [-o OFF] [-m MS] [-r N] &   (from the console's shell;
+#                                  seconds, default 30 and 60; 0: never.
+#                                  -m: the sleep timer's minute in ms, -r:
+#                                  the first N screens spoilt so that
+#                                  /dev/draw refuses them; both for tests)
 
 from lib.flick.sb import sb_reset, sb_buf, sb_n, sb_full, sb_xform, sb_sc, op_clip, op_fill, op_filla, op_rfill, op_rfilla, op_stroke, op_line, op_text, op_textn, op_textc, op_big, op_bigc, op_icon, put_u, put_s, put_hms, slen
 from lib.flick.term import term_rows, term_start, term_poll, term_key, term_draw, term_stop, term_reap, term_running, term_lastline, term_feeds, term_type, tm_ofd, tm_status, tm_dirty, tm_pid, tm_req, tm_req_new, term_init, term_use, term_free, term_running_at, TM_MAX
@@ -51,6 +53,7 @@ extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
 extern def sys_close(fd: int32) -> int32
 extern def sys_get_jiffies() -> uint64
 extern def sys_sleep_ms(ms: uint64) -> int32
+extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
 
 # Flick's palette
 C_BG: uint32 = 0x0a0a0f
@@ -117,6 +120,9 @@ sw_pos: int32 = 0
 sw_pos0: int32 = 0                  # sw_pos when the finger went down
 sw_drag: uint32 = 0                 # the finger is scrolling the cards
 sw_lite: uint32 = 0                 # 1: a preview in the middle card only, 2: none (render)
+cm_bad: uint32 = 0                  # /dev/draw refused the last list (render): said once, shown
+cm_err: Array[64, uint8]            # what it said
+cm_test: uint32 = 0                 # -r N: lists still to be spoilt on purpose (tests)
 # Flick a card up to close it (2026-12-12, David: "there should be some
 # amount of animation so you can tell that it's going to be closed"): the
 # card follows the finger up, smaller and darker the further it goes;
@@ -1037,11 +1043,56 @@ def render():
     while sb_full != 0 and scr == SCR_APPS and run_n > 0 and sw_lite < 2:
         sw_lite = sw_lite + 1
         build()
-    sys_lseek(fd_scene, 0, 0)
-    sys_write(fd_scene, &sb_buf[0], cast[uint64](sb_n))
-    ctl("commit")
+    if cm_test > 0:
+        cm_test = cm_test - 1           # (tests: a line /dev/draw does not know)
+        sb_text("refuse-me 1 2\n")
+    if commit() < 0:
+        refused()
+    else:
+        cm_bad = 0
     frames = frames + 1
     dirty = 0
+
+
+# The list written and committed: what the commit answered (< 0: refused).
+def commit() -> int64:
+    sys_lseek(fd_scene, 0, 0)
+    sys_write(fd_scene, &sb_buf[0], cast[uint64](sb_n))
+    return sys_write(fd_ctl, "commit", 6)
+
+
+# /dev/draw refused the list (it says why: a line that is not an op, more
+# than 256 ops, no memory) and the screen would stay as it was, as the open
+# apps did until 2026-12-12 with no word said.  Now it is said on flick's
+# error output once (until a list is taken again), and a screen of its own
+# is committed in its place: the bar and the reason; the next input or the
+# clock's next second builds the screen again.
+def refused():
+    cm_err[0] = 0
+    sys_errstr(&cm_err[0], 64)
+    cm_err[63] = 0
+    if cm_bad == 0:
+        wr(2, "flick: /dev/draw refused the screen: ")
+        wr(2, &cm_err[0])
+        wr(2, "\n")
+    cm_bad = 1
+    sb_reset()
+    op_fill(0, 0, W, H, C_BG)
+    draw_bar()
+    op_rfill(10, 180, 300, 96, 10, C_SURF)
+    op_textc(10, 300, 194, "The screen could not be drawn:", C_ACC)
+    op_textc(10, 300, 216, &cm_err[0], C_TXT)
+    op_textc(10, 300, 246, "a touch or a key draws it again", C_DIM)
+    commit()
+
+
+# Bytes put at the end of the list as they are (tests: -r).
+def sb_text(t: Ptr[uint8]):
+    i: uint32 = 0
+    while t[i] != 0 and sb_n + 1 < 8000:
+        sb_buf[sb_n] = t[i]
+        sb_n = sb_n + 1
+        i = i + 1
 
 
 def build():
@@ -1911,12 +1962,14 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             bk_minute = arg_secs(cast[Ptr[uint8]](argv[ai + 1])) / 1000
             if bk_minute == 0:
                 bk_minute = 60000
+        elif a[0] == 45 and a[1] == 114 and a[2] == 0:          # -r
+            cm_test = cast[uint32](arg_secs(cast[Ptr[uint8]](argv[ai + 1])) / 1000)
         else:
-            wr(2, "usage: flick [-d DIM_SECONDS] [-o OFF_SECONDS] [-m MINUTE_MS]\n")
+            wr(2, "usage: flick [-d DIM_SECONDS] [-o OFF_SECONDS] [-m MINUTE_MS] [-r N]\n")
             return 2
         ai = ai + 2
     if ai < argc:
-        wr(2, "usage: flick [-d DIM_SECONDS] [-o OFF_SECONDS] [-m MINUTE_MS]\n")
+        wr(2, "usage: flick [-d DIM_SECONDS] [-o OFF_SECONDS] [-m MINUTE_MS] [-r N]\n")
         return 2
     apps_init()
     term_init()

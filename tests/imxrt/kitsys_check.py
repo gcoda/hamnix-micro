@@ -471,6 +471,21 @@ def main(fdir, font, shell):
         texts = [read_cells(f, 62, 32 + i * 62 + 12, 40, SURF) for i in range(6)]
         check('Terminal closed' in texts and 'Terminal: hamsh started' in texts, f'F2: notifications: {texts[:4]}')
 
+    # a screen /dev/draw refuses (flick -r 5): said once, the reason shown
+    f = need('all-refused')
+    if f:
+        reads = [read_cells(f, 10 + off, 216, 49, SURF).strip() for off in (0, 3)]      # centred: on either half-cell
+        why = next((r for r in reads if re.fullmatch(r'draw: line \d+ is not an op', r)), reads[0])
+        check(text_at(f, textc_x(10, 300, 'The screen could not be drawn:'), 194, 'The screen could not be drawn:', ACC)
+              and re.fullmatch(r'draw: line \d+ is not an op', why) is not None,
+              f'a screen /dev/draw refuses: flick shows why ("{why}") instead of leaving the last picture (until 2026-12-12 it said nothing)')
+    # (flick's line may come after the shell's prompt on the same row)
+    said = [l[l.index('flick: /dev/draw'):] for l in open(shell, errors='replace').read().splitlines() if 'flick: /dev/draw refused the screen: ' in l]
+    check(len(said) == 1 and re.fullmatch(r'flick: /dev/draw refused the screen: draw: line \d+ is not an op', said[0]) is not None,
+          f'... and says it on the console once for the five refused screens ({said})')
+    f = need('all-home')
+    if f:
+        check(title(f, 'Home') and dots(f, 1), 'the next screen taken: home as ever')
     # every app open, and two terminals (kitsys_session.sh, after the screen's power)
     f = need('all-term2')
     if f:

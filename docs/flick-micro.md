@@ -122,6 +122,15 @@ one `/dev/draw` takes; when the open apps still do not fit, flick builds
 the list again with a preview in the middle card only, and then with none
 (the app's icon in its place), rather than lose the middle card's.
 
+When `/dev/draw` refuses a list all the same (a line that is not an op,
+more than 256 ops, no memory for its band), flick says so once on its error
+output ("flick: /dev/draw refused the screen: draw: line 31 is not an op")
+and commits a screen of its own in its place: the bar and the reason; the
+next input or the clock's next second builds the screen again (2026-12-12;
+until then a refused list was silent, which is how the open apps' bug went
+unseen). `flick -r N` spoils its first N screens on purpose, for the kit
+test.
+
 ## 3. Frame buffer or bands
 
 | | Bytes | Where it could live |

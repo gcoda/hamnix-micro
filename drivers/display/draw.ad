@@ -163,6 +163,7 @@ dr_bands: uint64 = 0
 dr_last_px: uint64 = 0              # pixels the last commit sent
 dr_last_rects: uint32 = 0
 dr_err_line: uint32 = 0
+dr_err_many: uint32 = 0             # ... it is an op past DRAW_OPS
 dr_errmsg: Array[48, uint8]         # dt_fail keeps a pointer: not on the stack
 dr_dmg: Array[4, Box]
 dr_ndmg: uint32 = 0
@@ -491,12 +492,14 @@ def _parse(txt: Ptr[uint8], n: uint32, ops: Ptr[DrawOp]) -> int32:
         while b < n and txt[b] != 10:
             b = b + 1
         r: int32 = 0
+        dr_err_many = 0
         if k < DRAW_OPS:
             r = _line(txt, a, b, _op(ops, k))
         else:
             r = _line(txt, a, b, &spare)
             if r == 1:
                 r = -1                  # one op too many
+                dr_err_many = 1
         if r < 0:
             dr_err_line = line
             return -1
@@ -1025,9 +1028,15 @@ def draw_commit() -> int64:
             o.p = &dr_errmsg[0]
             o.n = 0
             o.cap = 47
-            dt_s(&o, "draw: line ")
-            dt_u(&o, cast[uint64](dr_err_line))
-            dt_s(&o, " is not an op")
+            if dr_err_many != 0:
+                # (said "is not an op" until 2026-12-12, which it was)
+                dt_s(&o, "draw: more than 256 ops (line ")
+                dt_u(&o, cast[uint64](dr_err_line))
+                dt_s(&o, ")")
+            else:
+                dt_s(&o, "draw: line ")
+                dt_u(&o, cast[uint64](dr_err_line))
+                dt_s(&o, " is not an op")
             dr_errmsg[o.n] = 0
             return dt_fail(-22, &dr_errmsg[0])
         un = cast[uint32](n)

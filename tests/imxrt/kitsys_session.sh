@@ -477,8 +477,14 @@ sh 'echo pw-end; cat /dev/draw/ctl'
 # Then a card lifted with the finger (it follows, smaller and darker; past
 # 80 pixels the hint says it will close), let go: it flies off and the row
 # closes up; lifted short of that it springs back; and all closed by flicks.
-bg 'flick -d 0 -o 0 &'; flickpid4=$BGPID
+# (-r 5: its first five screens get a line /dev/draw refuses; flick says
+# so on the console once and shows the reason instead, 2026-12-12: a refused
+# screen was silent, which is how the open apps' bug stayed hidden)
+bg 'flick -d 0 -o 0 -r 5 &'; flickpid4=$BGPID
 sh 'sleep 1'
+frame all-refused
+sh 'sleep 6'
+frame all-home
 for t in "54 68" "160 68" "266 68" "54 172" "160 172" "266 172" "54 276" "160 276" "54 68"; do
     touch_ tap $t                       # Terminal, System, Clock, Calculator, Music, Audiobooks, Files, Editor, Terminal again
     sh 'sleep 1'
