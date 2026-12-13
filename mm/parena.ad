@@ -190,6 +190,65 @@ def parena_alloc_in(size: uint64, align: uint64, where: uint32) -> uint64:
     return p
 
 
+# `size` bytes at a multiple of `align` where the block can also grow to
+# `reach` bytes in place: the first such address (outside every other
+# block's reserve) in the range `where` names first, then in the other.
+# 0 when neither has one; that is no failure (pa_n_fail is not counted):
+# the caller then takes what parena_alloc_in finds.  Until 2026-12-12 a
+# growing program was given the first gap at its alignment that held its
+# first size: on the Teensy with netd at 0x20220000 a second shell got the
+# 128 KB in front of it, 512 KB aligned and a dead end, and its first
+# brk (160 KB) failed ("hamsh: out of memory"), though the PSRAM had room
+# to spare (kernel/proc.ad _block_alloc).
+def parena_alloc_reach(size: uint64, align: uint64, reach: uint64, where: uint32) -> uint64:
+    need: uint64 = reach
+    if need < size:
+        need = size
+    if EXT_RAM == 0 or pa2_end == 0:
+        return _pa_fit_in(size, align, need, cast[uint64](pa_start), cast[uint64](pa_end))
+    p: uint64 = 0
+    if where == PA_EXT:
+        p = _pa_fit_in(size, align, need, cast[uint64](pa2_start), cast[uint64](pa2_end))
+    if p == 0:
+        p = _pa_fit_in(size, align, need, cast[uint64](pa_start), cast[uint64](pa_end))
+    if p == 0 and where == PA_FAST:
+        p = _pa_fit_in(size, align, need, cast[uint64](pa2_start), cast[uint64](pa2_end))
+    return p
+
+
+# The first-fit pass of _pa_alloc_in, with `need` bytes (>= size) free from
+# the address on, up to the next block and inside [lo, hi).
+def _pa_fit_in(size: uint64, align: uint64, need: uint64, lo: uint64, hi: uint64) -> uint64:
+    al: uint64 = align
+    if al < 16:
+        al = 16
+    sz: uint64 = (size + 15) & 0xFFFFFFF0
+    if sz == 0:
+        sz = 16
+    if need < sz:
+        need = sz
+    irq: uint32 = cpu_irq_save()
+    if pa_n >= PARENA_MAX:
+        cpu_irq_restore(irq)
+        return 0
+    cand: uint64 = _pa_up(lo, al)
+    i: uint32 = 0
+    while i < pa_n:
+        b: uint64 = cast[uint64](pa_base[i])
+        if cand + need <= b:
+            break                           # it and its room fit before block i
+        e: uint64 = _pa_reach(i)
+        if e > cand:
+            cand = _pa_up(e, al)
+        i = i + 1
+    if cand + need <= hi:
+        _pa_insert(i, cand, sz)
+        cpu_irq_restore(irq)
+        return cand
+    cpu_irq_restore(irq)
+    return 0
+
+
 def parena_alloc(size: uint64, align: uint64) -> uint64:
     return parena_alloc_in(size, align, PA_FAST)
 

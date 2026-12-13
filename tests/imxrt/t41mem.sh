@@ -221,8 +221,10 @@ if [ "$PS" != 0 ]; then
         "more than 64 MB refused" "freed" "gone from /proc/blocks"; do
         expect "second segment: $l" $S "^seg: $l\$"
     done
-    expect "a second shell's Python heap of over 1 MB runs (in its second segment)" $S '^big 300000 2100000$'
-    expect "... which is in PSRAM" $S '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram hamsh \(seg\)$'
+    expect "a second shell's Python heap of over 1 MB runs" $S '^big 300000 2100000$'
+    # (in its second segment until 2026-12-12; the second shell is now in
+    # PSRAM itself, kernel/proc.ad _block_alloc, and its block grows there)
+    expect "... which is in PSRAM: the shell's block grown past 1 MB there, or its second segment" $S '^ +[0-9]+ 60[2-7][0-9a-f]{5} +(1[0-9]{6}|[2-9][0-9]{6}) psram hamsh|^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram hamsh \(seg\)$'
     expect "/proc/prof lists the waits of 20 ms or more: sleep 0.3, its timer (no wait queue), ended by the time-out" $S '^wait (29[5-9]|30[0-9]) tid [0-9]+ wq 00000000 reason 1$'
     expect "/proc/prof: a Python loop sampled at every tick" $S '^prof samples [1-9][0-9]+ in_handlers [0-9]+ lost 0 running 0$'
     top="$(sed -n '/^prof samples/,/^0 0 0$/p' $S | python3 -I tools/prof.py $B/hmicro.elf $T/user/hamsh.elf 2>&1 | sed -n 3p)"
@@ -235,7 +237,10 @@ if [ "$PS" != 0 ]; then
     expect "psram: sort (may grow to 256 KB) is placed in PSRAM" $S '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram sort$'
     expect "psram: cat (small) in on-chip RAM" $S '^ +[0-9]+ 60[89a][0-9a-f]{5} +[0-9]+ ram +cat$'
     expect "psram: the shell in on-chip RAM (FASTMEM), at the arena's start" $S '^ +[0-9]+ 60800000 +[0-9]+ ram +hamsh$'
-    expect "psram: a second shell (FASTMEM) in on-chip RAM too, where a 512 KB slot is left" $S '^ +[0-9]+ 60880000 +[0-9]+ ram +hamsh$'
+    # (until 2026-12-12 it went to the 512 KB slot at the arena's top, where
+    # it could grow to 192 KB and no further: a shell is placed where it can
+    # grow to its 448 KB first, kernel/proc.ad _block_alloc)
+    expect "psram: a second shell (FASTMEM) where it can grow to its 448 KB: the PSRAM, on-chip RAM having no such place beside the first" $S '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram hamsh$'
 else
     expect "no psram: no Ext lines in /proc/meminfo" $S '^ProgArena: +704 kB$'
     grep -q '^ExtRAM:' $S && bad "no psram: an ExtRAM line" || ok "no psram: /proc/meminfo has no ExtRAM line"

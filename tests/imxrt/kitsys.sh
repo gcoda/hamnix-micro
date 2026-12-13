@@ -140,7 +140,10 @@ python3 -I tests/imxrt/audio_check.py $B/audio.bin $B/shell.txt $B/mp3ref && ok 
 # PSRAM (the stand-in): where the programs' memory went (/proc/blocks)
 grep -qE '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram flick$' $B/shell.txt && ok "psram: flick's block is in PSRAM (EXTMEM_flick)" || bad "psram: flick's block is not in PSRAM"
 grep -qE '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram play$' $B/shell.txt && ok "psram: play's block is in PSRAM (EXTMEM_play), and it played from there (the sound checks)" || bad "psram: play's block is not in PSRAM"
-[ "$(grep -cE '^ +[0-9]+ 60[89a][0-9a-f]{5} +[0-9]+ ram +hamsh$' $B/shell.txt)" -ge 2 ] && ok "psram: both shells (the console's and the terminal's) in on-chip RAM (FASTMEM_hamsh)" || bad "psram: the shells are not both in on-chip RAM"
+# (the terminal's shell was on-chip too until 2026-12-12, in the slot at
+# the arena's top where it could not grow past 192 KB: a shell goes where it
+# can grow to its 448 KB first, kernel/proc.ad _block_alloc)
+grep -qE '^ +[0-9]+ 60800000 +[0-9]+ ram +hamsh$' $B/shell.txt && grep -qE '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram hamsh$' $B/shell.txt && ok "psram: the console's shell in on-chip RAM (FASTMEM_hamsh, at the arena's start, room to grow), the terminal's in PSRAM, where it can grow too" || bad "psram: the console's shell not at the arena's start, or the terminal's not in PSRAM"
 grep -qE '^ +[0-9]+ +0 +[a-z]+ +5 +kern .* display$' $B/shell.txt && ok "the panel console's display thread runs below the processes (priority 5): a full redraw (about 0.2 s of the processor on the board) does not take a running program's time" || bad "display thread priority: $(grep ' display$' $B/shell.txt | head -1)"
 grep -q '^ticks: ok$' $B/shell.txt && ok "system call 531 (the clock in microseconds) on the Teensy's image: no error, 50 ms slept reads 45-90 ms, readings within the millisecond (ptest ticks)" || bad "ptest ticks: $(grep '^ticks:' $B/shell.txt | head -2)"
 grep -q '^plumb-kit 0$' $B/shell.txt && grep -q '^plumb-taken xx$' $B/shell.txt && ok "plumb: a line sent to the port run from the PC's shell is taken by flick (Files' taps go through the same ports)" || bad "plumb: flick did not take the message: $(grep '^plumb-' $B/shell.txt | tr '\n' ' ')"

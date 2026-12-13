@@ -30,7 +30,7 @@ from tests.kt_user import stress_mix, u_stress, u_fphold, u_syscalls, u_child, f
 from tests.kt_cinterop import ci_scalars, ci_callback, ci_structs, ci_sht_serial, ci_sht_measure, ci_sht_negative, ci_sht_errors, ci_dt, ci_t, ci_rh, fk_writes, fk_reads
 from drivers.i2c.sensirion_hal import hal_calls
 from kernel.proc import proc_spawn, proc_waitpid, proc_waitpid_jc, proc_spawned, proc_execs, proc_last_block, proc_last_image, proc_last_stack, proc_last_relocs
-from mm.parena import parena_live, parena_check, parena_init, parena_add_range, parena_alloc_in, parena_free, parena_resize, parena_reserve, parena_is_ext, parena_used_ext, parena_largest_free, parena_largest_free_ext, pa_start, pa_end, pa_n, pa_used, PA_FAST, PA_EXT
+from mm.parena import parena_live, parena_check, parena_init, parena_add_range, parena_alloc_in, parena_alloc_reach, pa_n_fail, parena_free, parena_resize, parena_reserve, parena_is_ext, parena_used_ext, parena_largest_free, parena_largest_free_ext, pa_start, pa_end, pa_n, pa_used, PA_FAST, PA_EXT
 from kernel.pipe import pipe_alloc_chan, pipe_inc_reader, pipe_inc_writer, pipe_close_reader, pipe_close_writer, pipe_read, pipe_write, pipe_live
 from fs.tmpfs import TmpfsEntry
 from fs.p9c import p9c_connect, p9c_get, p9c_put, p9c_walk, p9c_open, p9c_read, p9c_clunk, p9c_conn, P9Conn, P9C_PIPES, P9C_NOFID
@@ -338,6 +338,43 @@ def _pa2_case(fast: uint64, ext: uint64, label: Ptr[uint8]) -> uint32:
     return r
 
 
+# The Teensy's arena as it was on the board on 2026-12-12 (704 KB on-chip,
+# PSRAM beside it): `usb boot` (32 KB, gone again), netd (96 KB in a 128 KB
+# region, at +128 KB), then a shell: 96 KB that grows to 448 KB (a 512 KB
+# region).  The first gap at 512 KB alignment that holds 96 KB is the one
+# in front of netd, where the shell's first brk (160 KB) cannot be had;
+# parena_alloc_reach gives it a place where it can grow: the PSRAM.
+def _pa_reach_case(fast: uint64, ext: uint64) -> uint32:
+    r: uint32 = 0
+    parena_init(fast, fast + 0xB0000)
+    parena_add_range(ext, ext + 0x200000)
+    u: uint64 = parena_alloc_in(0x8000, 0x8000, PA_FAST)
+    n: uint64 = parena_alloc_in(0x18000, 0x20000, PA_FAST)
+    parena_free(u)
+    if u == fast and n == fast + 0x20000:
+        r = r | 1
+    old: uint64 = parena_alloc_in(0x18000, 0x80000, PA_FAST)
+    if old == fast and parena_resize(old, 0x28000) != 0:
+        r = r | 2                   # the trap: 512 KB aligned, a dead end
+    parena_free(old)
+    f0: uint64 = pa_n_fail
+    h: uint64 = parena_alloc_reach(0x18000, 0x80000, 0x70000, PA_FAST)
+    if h == ext and parena_resize(h, 0x28000) == 0 and parena_resize(h, 0x70000) == 0:
+        r = r | 4
+    parena_free(h)
+    none: uint64 = parena_alloc_reach(0x18000, 0x80000, 0x400000, PA_FAST)
+    if none == 0 and pa_n_fail == f0:
+        r = r | 8                   # nowhere to grow that far: 0, not counted as a failure
+    parena_free(n)
+    h2: uint64 = parena_alloc_reach(0x18000, 0x80000, 0x70000, PA_FAST)
+    if h2 == fast:
+        r = r | 16                  # with room on-chip, on-chip (FASTMEM)
+    parena_free(h2)
+    if pa_n == 0 and parena_check() == 0:
+        r = r | 32
+    return r
+
+
 def test_parena2():
     printk0("-- 2a. the program arena with a second range (PSRAM)\n")
     s0: uint64 = cast[uint64](pa_start)
@@ -359,6 +396,16 @@ def test_parena2():
     check(cast[uint32]((r1 & r2 & 64) != 0), "parena2: the last block of the first range stops at the first range's end, whatever lies behind it")
     check(cast[uint32]((r1 & r2 & 128) != 0), "parena2: a reserve in the second range is kept free while there is other room")
     check(cast[uint32]((r1 & r2 & 256) != 0), "parena2: everything given back")
+    q1: uint32 = 0
+    q2: uint32 = 0
+    if pa_n == 0 and e0 - s0 >= 0x800000:
+        q1 = _pa_reach_case(top, top + 0x400000)
+        q2 = _pa_reach_case(top + 0x400000, top)
+    check(cast[uint32]((q1 & q2 & 3) == 3), "parena2: the Teensy's arena with netd at +128 KB: the first gap at 512 KB alignment that holds a shell's 96 KB is a dead end in front of netd (2026-12-12)")
+    check(cast[uint32]((q1 & q2 & 4) != 0), "parena2: a place where the shell can grow to 448 KB is given instead: the PSRAM, and it grows there")
+    check(cast[uint32]((q1 & q2 & 8) != 0), "parena2: no place anywhere to grow that far: 0, not counted as a refusal (the caller falls back)")
+    check(cast[uint32]((q1 & q2 & 16) != 0), "parena2: with the room on-chip the shell stays on-chip")
+    check(cast[uint32]((q1 & q2 & 32) != 0), "parena2: everything given back (reach)")
     parena_add_range(0, 0)
     parena_init(s0, e0)
     check(cast[uint32](cast[uint64](pa_start) == s0 and cast[uint64](pa_end) == e0 and parena_is_ext(top) == 0), "parena2: the arena as it was, no second range")

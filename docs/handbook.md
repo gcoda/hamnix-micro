@@ -467,6 +467,19 @@ RAM would need a second MPU region and changes to the context switch and
 to the kernel's checks of user addresses, while threads in a process are
 being added: not done). `cat /proc/blocks` shows where each process is.
 
+A program that may grow (a `GROW_<name>`) is first put where it can grow
+that far in place: aligned to the region of its largest size, with that
+much room behind it, in the range it goes to first or else in the other
+(`parena_alloc_reach`); only when neither range has such a place, the
+first gap at that alignment that holds it, as before (2026-12-12: on the
+Teensy with netd started at boot, at 0x20220000, the shell was given the
+128 KB in front of netd, 512 KB aligned and a dead end, and its first
+`brk` failed: "hamsh: out of memory" for the boot shell and for Flick's
+terminal, with 24 MB of PSRAM free). So a second shell beside the first
+goes to the PSRAM, where it can grow to its 448 KB, not to the slot at the
+top of OCRAM where it could not pass 192 KB; and with netd at boot the
+boot shell goes there too.
+
 ### 5.3a A second segment
 
 A block grows only where it lies, and only as far as the memory behind it

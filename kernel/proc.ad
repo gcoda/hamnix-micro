@@ -55,7 +55,7 @@ from board.board import board_code_loaded, board_xip_lo, board_xip_hi, BOARD_TAG
 from board.config import PROC_ARG_MAX, PROC_EXT_MIN
 from kernel.mpu import mpu_proc_rasr, mpu_proc_rbar, mpu_seg_rasr, mpu_seg_rbar, mpu_seg_rn
 from kernel.sched.core import Thread, thr, threads, current_thread, sched_current, sched_mpu_apply, thread_create_proc, thread_start, thread_set_name, thread_by_tid, thread_wait, thread_exit, set_current_errstr, wq_wait, wq_wake_all, thread_killed, thread_dying, note_reset, T_UNUSED, T_ZOMBIE, THREAD_MAX, TF_PROC, TF_THREAD, TF_DETACHED, PF_VFORK, PF_HELD, PF_VFDONE, PF_WAITING, PF_HANG, PF_STOPPED, WAIT_FOREVER
-from mm.slab import kmalloc, kfree, palloc_in, pfree, presize, preserve
+from mm.slab import kmalloc, kfree, palloc_in, palloc_reach, pfree, presize, preserve
 from mm.parena import PA_FAST, PA_EXT, PA_FAST_ONLY, parena_is_ext
 from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_lseek, vfs_fstat, vfs_rom_addr, vfs_ns_split, vfs_ns_prepare, vfs_ns_adopt, vfs_ns_discard, OREAD, ENOMEM, EFAULT, EINVAL, ENOSYS
 from kernel.ustat import ustat_brk
@@ -268,6 +268,15 @@ proc_ext_loads: uint64 = 0          # loads that went to the external RAM's rang
 # place (proc_brk), and a block must be aligned to the region that covers
 # it, so a growing program is put where the alignment allows the most, and
 # the room behind it is asked to be kept free (mm/parena.ad).
+#
+# First a place where it can grow as far as it may (GROW), or as far as the
+# alignment allows, in either range (mm/parena.ad parena_alloc_reach: the
+# range _place names first); only when there is none anywhere, the first
+# gap at that alignment that holds the block, as before 2026-12-12.  (Then
+# on the Teensy with netd at 0x20220000 a shell, 96 KB to start and growing
+# to 448 KB, was put in the 128 KB at 0x20200000, 512 KB aligned but with
+# netd behind it: its first brk failed and it ended "out of memory", the
+# boot shell seven times over, Flick's terminal every time.)
 def _block_alloc(bsize: uint32, rsize: uint32, grow: uint32, flags: uint32) -> uint64:
     where: uint32 = _place(bsize, grow, flags)
     base: uint64 = 0
@@ -275,12 +284,21 @@ def _block_alloc(bsize: uint32, rsize: uint32, grow: uint32, flags: uint32) -> u
         k: uint32 = 0
         al: uint32 = _region_for(grow, &k)
         while al > rsize and base == 0:
+            reach: uint32 = grow
+            if reach > al:
+                reach = al
+            base = palloc_reach(cast[uint64](bsize), cast[uint64](al), cast[uint64](reach), where)
+            if base != 0:
+                preserve(base, cast[uint64](reach))
+            al = al >> 1
+        al = _region_for(grow, &k)
+        while al > rsize and base == 0:
             base = palloc_in(cast[uint64](bsize), cast[uint64](al), where)
             if base != 0:
-                reach: uint32 = grow
-                if reach > al:
-                    reach = al
-                preserve(base, cast[uint64](reach))
+                part: uint32 = grow
+                if part > al:
+                    part = al
+                preserve(base, cast[uint64](part))
             al = al >> 1
     if base == 0:
         base = palloc_in(cast[uint64](bsize), cast[uint64](rsize), where)
