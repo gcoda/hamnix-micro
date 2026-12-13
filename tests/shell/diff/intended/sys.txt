@@ -363,10 +363,10 @@ N N N
 hamsh$ ps | grep sleep | wc
 0 0 0
 --- status 0
-@ 186 | a redirection's target is a whole word since 2026-12-11: `> /proc/$p/ctl` is the process's file; 0.8 cut the target at the `$` and tried to open the directory /proc/. The write reaches the ctl file, which refuses the text
+@ 186 | a redirection's target is a whole word since 2026-12-11: `> /proc/$p/ctl` is the process's file; 0.8 cut the target at the `$` and tried to open the directory /proc/. The write reaches the ctl file, which refuses the text, saying what it takes (2026-12-12: until then one sentence for every /proc file, cut off at the 64 bytes of an error string)
 === echo bogus > /proc/$p/ctl
 hamsh$ echo bogus > /proc/$p/ctl
-echo: write: not understood (ctl: kill, stop, start; a note: any text
+echo: ctl: not understood (kill, stop, start, hang)
 --- status 1
 @ 188 | a redirection's target is a whole word since 2026-12-11: `> /proc/$p/ctl` is the process's file; 0.8 cut the target at the `$` and tried to open the directory /proc/. Both sleeps were ended (a note, a kill): no jobs
 === jobs

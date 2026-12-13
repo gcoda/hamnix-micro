@@ -2778,22 +2778,30 @@ def vfs_write_nb(fd: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int
             if prc < 0:
                 return cast[int64](_err(EINVAL, "prof: start or stop"))
             return cast[int64](n)
+        # what each file takes, in words that fit the 64 bytes of an error
+        # string (until 2026-12-12 one sentence for all of them, cut off
+        # after "a note: any text")
+        bad: Ptr[uint8] = "note: an empty note"
         if pslot == -3:
             prc = proc_keys(buf, n)
+            bad = "keys: not understood"
             if prc == -19:
                 return cast[int64](_err(EINVAL, "keys: no emulated keyboard on this board"))
         elif pslot == -2:
             prc = power_ctl(buf, n)
+            bad = "power: not understood (tickless 0|1, cpu auto|MHZ, ...)"
         elif pslot < 0:
             prc = proc_set_time(buf, n)
+            bad = "realtime: not understood (seconds since 1970)"
         elif (cast[uint32](pslot) & PROCW_CTL) != 0:
             prc = proc_ctl(cast[uint32](pslot) & (PROCW_CTL - 1), buf, n)
+            bad = "ctl: not understood (kill, stop, start, hang)"
         else:
             prc = proc_note(cast[uint32](pslot), buf, n)
         if prc == -3:
             return cast[int64](_err(ESRCH, "note: no such process"))
         if prc < 0:
-            return cast[int64](_err(EINVAL, "write: not understood (ctl: kill, stop, start; a note: any text; realtime: seconds since 1970)"))
+            return cast[int64](_err(EINVAL, bad))
         return cast[int64](n)
     if f[0].kind == OF_FATW:
         if _fat_file_live(f) == 0:
