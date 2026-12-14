@@ -517,6 +517,37 @@ def main(fdir, font, shell):
         pv = Preview(card_box(8, 8 * SW_SP))
         got = card_term_lines(f, pv, ['hamsh - Hamnix shell. Type \'help\'.'])
         check(got == ['hamsh - Hamnix shell. Type \'help\'.'], f'all nine open: the first terminal\'s card, its lines read from the small font ({got})')
+    # swiping through the cards: which card is in the middle (and at rest)
+    def mid(f, names):
+        for k, name in enumerate(names):
+            if card_title(f, k, k * SW_SP, name) and text_at(f, 64, 26, 'tap to switch, flick up to close', DIM):
+                return k
+        return None
+    f = need('fl-step')
+    if f:
+        k = mid(f, order)
+        check(k == 7, f'a 20-pixel swipe to the right: one card back, System in the middle (card {k})')
+    f = need('fl-slow')
+    if f:
+        k = mid(f, order)
+        check(k == 6, f'a slow 60-pixel swipe (100 pixels a second): one card back, Clock in the middle (card {k})')
+    kf = None
+    f = need('fl-fast')
+    if f:
+        kf = mid(f, order)
+        check(kf is not None and kf <= 4, f'a fast 60-pixel swipe (45 ms, about 1000 pixels a second): flung back two cards or more (three at 1000), from Clock (6) to card {kf}'
+              + (f' ({order[kf]})' if kf is not None else ''))
+    f = need('fl-tap')
+    if f and kf is not None:
+        check(title(f, order[kf]), f'after the fling, a tap on the middle card opens it: {order[kf]}')
+    f = need('fl-back')
+    if f and kf is not None:
+        check(title(f, order[kf]), f'from the left edge in the open apps, a short swipe: back to the app ({order[kf]})')
+    f = need('fl-end')
+    if f and kf is not None:
+        o2 = [order[kf]] + [n for n in order if n != order[kf]]
+        k = mid(f, o2)
+        check(k == 8 and o2[8] == 'Terminal', f'a 200-pixel fling in 40 ms to the left: to the end of the row, Terminal in the middle (card {k})')
     f = need('all-lift40')
     if f:
         x, y, w, h, sc = card_box(8, 8 * SW_SP, 40)
@@ -881,6 +912,7 @@ def main(fdir, font, shell):
     step('osk-preshift', 'osk-shift', 'shift tapped (the letter labels change, the keys do not)', 24000)
     step('step-a', 'step-b', 'one scroll step of the switcher (the card band, 320 x 389)', 320 * 400)
     step('lift-a', 'lift-b', 'one step of a card lifted by the finger (the card\'s band)', 320 * 440)
+    step('fling-a', 'fling-b', 'a fast 60-pixel swipe: the row following the finger, then flung on over two cards or more and slowing to rest (at most 3 frames)', 320 * 400)
     step('close-a', 'close-b', 'a card let go past the threshold: it flies off (2 frames), the row closes up (2 frames), at rest', 320 * 440)
     k = next((i for i, l in enumerate(sl) if l.strip() == 'after-terms'), None)
     procs = []

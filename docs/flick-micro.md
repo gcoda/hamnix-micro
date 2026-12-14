@@ -32,12 +32,29 @@ The panel is used in **portrait**, 320 x 480. An edge swipe starts within
 | swipe up, from the bottom edge, a short swipe (60 to 199 px) | an app that takes text (the terminal, the editor, Files while a name is typed) | **the on-screen keyboard** comes up (as in Flick; David, 2026-12-02); the pill turns blue at 60 px and green at 200 px, so the finger can tell which it will get | |
 | the opposite swipe | notifications, open apps | back where it came from | Esc (in an area) |
 | swipe right, from the left edge, far (160 px or more: half the screen) | open apps | **home**, the grid of apps, wherever the open apps were entered from (David, 2026-12-11); a shorter one (60 to 159 px) is the opposite swipe above: back to the app it came from. The pill turns blue at 60 px and green at 160 px | F1 |
-| drag sideways | open apps | scroll the row of cards; on lifting they come to rest with the nearest in the middle | left, right |
+| swipe sideways | open apps | the row of cards follows the finger; let go after **20 px** or more and it moves on at least one card (as many as the finger went, to the nearest); let go **fast** (over 500 px a second) and it is flung on a card for every 300 px a second (1,000 px/s: three cards), to the end of the row at most, slowing to rest in at most three frames; under 20 px it goes back. A swipe that starts at the right edge moves the cards here too (David on the board, 2026-12-13: "you have to swipe way too much to switch between the cards"; until then the row followed the finger and came to rest with the nearest card in the middle, so a card took 45 px). Below | left, right |
 | tap a card | open apps | switch to that app (its ✕: close it) | Enter |
 | drag a card up | open apps | the card follows the finger, smaller and darker the further it goes; past 80 px its frame turns red and "let go to close" shows below it. Let go there: it flies off the top (two frames), the app closes and the cards beside it move into the gap (two frames); let go short of 80 px: it springs back (David, 2026-12-12: "there should be some amount of animation so you can tell that it's going to be closed"). Its ✕ and Del close it with the same flight | Del |
 | tap a notification | notifications | dismiss it; "Clear all" dismisses all | Del, Enter |
 | tap the keyboard key in the status bar | the terminal | show or hide the on-screen keyboard (section 6) | (typing on the CardKB hides it) |
 | (none) | anywhere | F10 gives the screen back to the console and ends flick | F10 |
+
+**Swiping through the cards.** The first 14 pixels of a touch in the open
+apps decide what it is (the tap distance): sideways, the cards follow the
+finger; upwards, the card under it is lifted (closing it); less, it is a
+tap. At the lift flick takes the finger's speed from the touch events' own
+times (`/dev/draw/event`, the time of the touch panel's poll that saw each:
+flick draws only 7-9 frames a second while the cards move, so its own clock
+at the read would be up to a frame late): from its place 40 ms or more
+before the last move to that move; a lift that comes more than 40 ms (two
+polls) after the last move means the finger stopped first, and that time
+counts, so a drag that stops and lets go moves by its distance only. The
+touch panel's polling thread runs above the programs (priority 3, programs
+4): below them it was not run while flick drew, and the end of a quick
+swipe was seen a frame late, the lift at a place the finger had already
+left (found in the emulator, 2026-12-13). Constants in `user/progs/flick.ad`:
+`SW_STEP` 20, `SW_FLING_V` 500, `SW_CARD_V` 300, `SW_VEL_MS` 40 (emulator
+only; to be tuned on the glass).
 
 In an app every key goes to the app (the terminal needs Esc, the arrows and
 Ctrl, which the CardKB makes as Fn + a letter), so the shell's own keys are
@@ -172,7 +189,8 @@ section 1.2) carries through:
 
 - **`/dev/draw`** (kernel, `drivers/display/draw.ad`) is the screen: a
   display list in text (`scene`), `commit` in `ctl`, and `event`, one
-  blocking file of input lines (`k BYTE` keys, `t X Y 1|0` touch); while a
+  blocking file of input lines (`k BYTE` keys, `t X Y 1|0 MS` touch, MS
+  the time of the poll that saw it, ms since boot; 2026-12-13); while a
   scene is shown the board sends the keyboard's bytes there instead of to
   the console (`draw_keyin`, `boards/teensy41/devices.ad`). New for the shell:
   `ctl` takes `portrait` / `landscape`; ops `rfill` (rounded), `line`,
@@ -685,7 +703,9 @@ drivers). Model files under `/dev/model/`:
 
 - `touch`: `tap X Y`, `swipe X0 Y0 X1 Y1 [STEPS [MS]]`, `down X Y`,
   `move X Y`, `up`: a finger on the touch model, moved by a kernel thread
-  at the given pace, read by the real driver's 20 ms poll;
+  at the given pace, read by the real driver's 20 ms poll (so the touch
+  events' times, and a fling's speed, are the pace given: `swipe 100 240
+  160 240 3 15` is 60 px in 45 ms, about 1,000 px a second);
 - `cardkb`: `type TEXT`, `code N`: keys queued in the keyboard model;
 - `panel`: `frame NAME` sends the panel's picture over the second UART
   (to a file), and reading it gives the model's counters.
@@ -738,6 +758,7 @@ What a step sends to the panel (`/dev/draw/ctl`'s pixel counter; SPI time at
 | an app to open apps: the animation and the switcher | about 163,000 | 174 ms |
 | open apps: one step of a card dragged up (the card's band: its old and new place) | 99,176 | 106 ms |
 | open apps: a card let go past 80 px: two frames of flight, two of the row closing up, at rest (7 commits with the bar's clock) | 442,505 | 472 ms |
+| open apps: a fast 60 px swipe, three cards flung: two steps following the finger, two frames of the fling (9/16 and 14/16 of the way), at rest (5 commits, about 98,000 each) | 491,426 | 524 ms (315 ms after the lift) |
 
 So the shell is idle-cheap and every gesture's feedback is a few
 milliseconds; switching screens costs most of a full frame, about 0.13 s at
@@ -750,6 +771,12 @@ at 15 MHz: the card follows the finger in visible steps); letting it go is
 five frames, about half a second: two frames of flight show which way the
 card went and two of the row show where the gap closed; each frame more
 would add about 0.1 s to every close (not yet seen on the board).
+A swipe through the cards is a step to the next card or a fling over
+several, not a scroll the finger has to finish: let go after 20 px, the row
+takes one frame half way and the last (about 0.2 s); a fling, two frames
+slowing down and the last (about 0.3 s), whatever its length, since a frame
+of the row costs the same at any distance (2026-12-13; pictures of a fling,
+frame by frame, were made by slowing flick down in a copy, not in the test).
 Scrolling the terminal is the case hardware scrolling would fix (section 3).
 
 ## 8a. The screen's power

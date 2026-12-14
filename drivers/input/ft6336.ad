@@ -36,7 +36,10 @@
 #
 # Events wait in a ring of FT_RING; moves while a reader is away are merged
 # into the last queued move (a reader gets where the finger is now), and a
-# full ring drops the oldest event (counted).
+# full ring drops the oldest event (counted).  Each event keeps the time of
+# the poll that saw it (ms, the scheduler's clock; a merged move the latest):
+# /dev/draw's event file passes it on, so a program that draws slowly still
+# knows how fast the finger went (flick's fling in the open apps).
 #
 # The counters of /dev/touchctl:
 #   events   presses, moves and lifts put in the ring
@@ -59,7 +62,7 @@
 #            answered either.)
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
-from kernel.sched.core import thread_create, thread_sleep, WaitQueue, wq_init, wq_wait, wq_wake_all, thread_killed, WAIT_FOREVER
+from kernel.sched.core import sched_now, thread_create, thread_sleep, WaitQueue, wq_init, wq_wait, wq_wake_all, thread_killed, WAIT_FOREVER
 from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, dt_word, dt_num, dt_fail, DtOut, dt_c, dt_s, dt_u, dt_x2
 from drivers.i2c.bus import i2c_write, i2c_read
 
@@ -75,6 +78,14 @@ FT_IDLE_POLL_MS: uint64 = 100       # while the screen is off (ft6336_idle): a t
 FT_PROBE_MS: uint64 = 1000          # while no chip answers, look again this often
 FT_GIVE_UP: uint32 = 5               # polls unanswered in a row before the chip is taken for gone
 FT_RING: uint32 = 16
+# The polling thread runs above programs (PROC_PRIO 4): at 5, below them, it
+# was not run while flick drew (a frame of the open apps is ~106 ms of SPI
+# on the board), so the finger was seen once a frame and the end of a quick
+# swipe, moves and lift together, at the next poll after it: the lift at a
+# place the finger had already left, the swipe's speed lost (found in the
+# emulator, 2026-12-13: 70 ms between polls while the cards moved).  A poll
+# is one 5-byte I2C read every FT_POLL_MS.
+FT_PRIO: uint32 = 3
 
 ft_w: uint32 = 480                  # the screen, in the orientation drawn
 ft_h: uint32 = 320
@@ -100,6 +111,7 @@ ft_on: uint32 = 0
 ft_ex: Array[16, uint16]
 ft_ey: Array[16, uint16]
 ft_eb: Array[16, uint8]
+ft_et: Array[16, uint32]            # ms (sched_now) of the poll that saw it
 ft_head: uint32 = 0                 # next to read
 ft_n: uint32 = 0
 ft_wq: WaitQueue
@@ -152,6 +164,7 @@ def _queue(x: uint32, y: uint32, kind: uint32):
         if ft_eb[last] == 2 + 4:        # a move nobody has read yet: now here
             ft_ex[last] = cast[uint16](x)
             ft_ey[last] = cast[uint16](y)
+            ft_et[last] = cast[uint32](sched_now())
             cpu_irq_restore(irq)
             wq_wake_all(&ft_wq)
             return
@@ -162,6 +175,7 @@ def _queue(x: uint32, y: uint32, kind: uint32):
     i: uint32 = (ft_head + ft_n) % FT_RING
     ft_ex[i] = cast[uint16](x)
     ft_ey[i] = cast[uint16](y)
+    ft_et[i] = cast[uint32](sched_now())
     b: uint32 = 0
     if kind != 3:
         b = 4                           # bit 2: the finger is down
@@ -261,9 +275,10 @@ def ft6336_event_text(out: Ptr[uint8]) -> uint64:
     return o.n
 
 
-# The next event taken off the ring: 1 and its place and button (1 down,
-# 0 lifted), or 0 when none is waiting (drivers/display/draw.ad's event file).
-def ft6336_take(x: Ptr[uint32], y: Ptr[uint32], b: Ptr[uint32]) -> uint32:
+# The next event taken off the ring: 1 and its place, button (1 down,
+# 0 lifted) and time (ms), or 0 when none is waiting
+# (drivers/display/draw.ad's event file).
+def ft6336_take(x: Ptr[uint32], y: Ptr[uint32], b: Ptr[uint32], t: Ptr[uint32]) -> uint32:
     irq: uint32 = cpu_irq_save()
     if ft_n == 0:
         cpu_irq_restore(irq)
@@ -271,6 +286,7 @@ def ft6336_take(x: Ptr[uint32], y: Ptr[uint32], b: Ptr[uint32]) -> uint32:
     x[0] = cast[uint32](ft_ex[ft_head])
     y[0] = cast[uint32](ft_ey[ft_head])
     b[0] = (cast[uint32](ft_eb[ft_head]) >> 2) & 1
+    t[0] = ft_et[ft_head]
     ft_head = (ft_head + 1) % FT_RING
     ft_n = ft_n - 1
     cpu_irq_restore(irq)
@@ -407,5 +423,5 @@ def ft6336_start() -> int32:
     wq_init(&ft_wq)
     devtree_add("mouse", cast[uint64](&_mouse_rd), 0, 0)
     devtree_add("touchctl", cast[uint64](&_ctl_rd), cast[uint64](&_ctl_wr), 0)
-    thread_create("touch", cast[uint64](&_ft_main), 0, 5, 1024, 0)
+    thread_create("touch", cast[uint64](&_ft_main), 0, FT_PRIO, 1024, 0)
     return 0

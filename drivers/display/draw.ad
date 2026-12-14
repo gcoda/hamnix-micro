@@ -25,10 +25,14 @@
 #                    as many as are waiting; waits for one (or the timeout:
 #                    then 0 bytes):
 #                        k BYTE        a key, as the console would get it
-#                        t X Y 1       a finger down or moving (screen pixels)
-#                        t X Y 0       lifted, at the last place
+#                        t X Y 1 MS    a finger down or moving (screen pixels)
+#                        t X Y 0 MS    lifted, at the last place
+#                    MS: when the touch panel's poll saw it (ms since boot,
+#                    32 bits, wrapping): how fast the finger moved, however
+#                    late the reader reads
 #                    write: lines of the same form, put in the queue
-#                    (injected input: tests, a PC)
+#                    (injected input: tests, a PC); a touch line without MS
+#                    takes the time of the write
 #
 # While the scene is shown the keyboard types into `event` instead of the
 # console (the board sends its bytes through draw_keyin); `console` gives it
@@ -87,7 +91,7 @@
 # Not yet: `image`, more than DRAW_OPS ops.
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
-from kernel.sched.core import wq_wait, wq_wake_all, thread_killed, WAIT_FOREVER, current_thread, thread_by_tid, Thread, T_ZOMBIE
+from kernel.sched.core import sched_now, wq_wait, wq_wake_all, thread_killed, WAIT_FOREVER, current_thread, thread_by_tid, Thread, T_ZOMBIE
 from mm.slab import kmalloc_big
 from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, DtIn, dt_in, dt_end, dt_word, dt_num
 from kernel.sync import mutex_lock, mutex_unlock
@@ -192,6 +196,7 @@ dr_ek: Array[64, uint8]
 dr_ea: Array[64, uint16]
 dr_eb: Array[64, uint16]
 dr_ec: Array[64, uint8]
+dr_et: Array[64, uint32]            # a touch's time (ms)
 dr_ehead: uint32 = 0
 dr_en: uint32 = 0
 dr_edropped: uint64 = 0
@@ -1155,7 +1160,7 @@ def _console(give: uint32):
 
 
 # ---- input --------------------------------------------------------------------
-def _evput(k: uint32, a: uint32, b: uint32, c: uint32):
+def _evput(k: uint32, a: uint32, b: uint32, c: uint32, t: uint32):
     irq: uint32 = cpu_irq_save()
     if dr_en == DR_EVQ:
         dr_ehead = (dr_ehead + 1) % DR_EVQ
@@ -1166,6 +1171,7 @@ def _evput(k: uint32, a: uint32, b: uint32, c: uint32):
     dr_ea[i] = cast[uint16](a)
     dr_eb[i] = cast[uint16](b)
     dr_ec[i] = cast[uint8](c)
+    dr_et[i] = t
     dr_en = dr_en + 1
     cpu_irq_restore(irq)
 
@@ -1185,7 +1191,7 @@ def draw_keyin(c: uint32) -> uint32:
             dr_reader = 0
             draw_console(1)
             return 0
-    _evput(1, c, 0, 0)
+    _evput(1, c, 0, 0, 0)
     wq_wake_all(&ft_wq)
     return 1
 
@@ -1195,8 +1201,9 @@ def _pull_touch():
     x: Array[1, uint32]
     y: Array[1, uint32]
     b: Array[1, uint32]
-    while ft6336_take(&x[0], &y[0], &b[0]) != 0:
-        _evput(2, x[0], y[0], b[0])
+    t: Array[1, uint32]
+    while ft6336_take(&x[0], &y[0], &b[0], &t[0]) != 0:
+        _evput(2, x[0], y[0], b[0], t[0])
 
 
 # Queued events as lines into out (at most cap bytes, whole lines): the length.
@@ -1206,13 +1213,14 @@ def draw_event_text(out: Ptr[uint8], cap: uint64) -> uint64:
     o.p = out
     o.n = 0
     o.cap = cap
-    while dr_en > 0 and o.n + 24 <= cap:
+    while dr_en > 0 and o.n + 26 <= cap:     # "t 4095 4095 1 4294967295\n"
         irq: uint32 = cpu_irq_save()
         i: uint32 = dr_ehead
         k: uint32 = cast[uint32](dr_ek[i])
         a: uint32 = cast[uint32](dr_ea[i])
         b: uint32 = cast[uint32](dr_eb[i])
         c: uint32 = cast[uint32](dr_ec[i])
+        tm: uint32 = dr_et[i]
         dr_ehead = (dr_ehead + 1) % DR_EVQ
         dr_en = dr_en - 1
         cpu_irq_restore(irq)
@@ -1226,6 +1234,8 @@ def draw_event_text(out: Ptr[uint8], cap: uint64) -> uint64:
             dt_u(&o, cast[uint64](b))
             dt_c(&o, 32)
             dt_u(&o, cast[uint64](c))
+            dt_c(&o, 32)
+            dt_u(&o, cast[uint64](tm))
         dt_c(&o, 10)
     return o.n
 
@@ -1274,16 +1284,19 @@ def draw_event_inject(buf: Ptr[uint8], n: uint64) -> int64:
             v: uint64 = dt_num(&s, 0, &ok[0])
             if ok[0] == 0 or v > 255 or dt_end(&s) == 0:
                 return dt_fail(-22, "draw event: k BYTE")
-            _evput(1, cast[uint32](v), 0, 0)
+            _evput(1, cast[uint32](v), 0, 0, 0)
         elif dt_word(&s, "t") != 0:
             x: uint64 = dt_num(&s, 0, &ok[0])
             y: uint64 = dt_num(&s, 0, &ok[0])
             d: uint64 = dt_num(&s, 0, &ok[0])
-            if ok[0] == 0 or x > 4095 or y > 4095 or d > 1 or dt_end(&s) == 0:
-                return dt_fail(-22, "draw event: t X Y 0|1")
-            _evput(2, cast[uint32](x), cast[uint32](y), cast[uint32](d))
+            tm: uint64 = sched_now() & 0xffffffff
+            if ok[0] != 0 and dt_end(&s) == 0:
+                tm = dt_num(&s, 0, &ok[0])
+            if ok[0] == 0 or x > 4095 or y > 4095 or d > 1 or tm > 0xffffffff or dt_end(&s) == 0:
+                return dt_fail(-22, "draw event: t X Y 0|1 [MS]")
+            _evput(2, cast[uint32](x), cast[uint32](y), cast[uint32](d), cast[uint32](tm))
         else:
-            return dt_fail(-22, "draw event: k BYTE or t X Y 0|1")
+            return dt_fail(-22, "draw event: k BYTE or t X Y 0|1 [MS]")
         a = b + 1
     wq_wake_all(&ft_wq)
     return cast[int64](n)

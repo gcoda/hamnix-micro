@@ -749,6 +749,43 @@ def evtext(want: Ptr[uint8]) -> uint32:
     return r
 
 
+# The same with each touch line's time (its fifth word) left out: the time
+# the poll saw it, which a test cannot know.  Each touch line must have one.
+def evtext_nt(want: Ptr[uint8]) -> uint32:
+    l: uint64 = draw_event_text(&evbuf[0], 64)
+    t: Array[64, uint8]
+    o: uint64 = 0
+    i: uint64 = 0
+    while i < l:
+        j: uint64 = i
+        while j < l and evbuf[j] != 10:
+            j = j + 1
+        e: uint64 = j
+        if evbuf[i] == 116:
+            while e > i and evbuf[e - 1] != 32:
+                e = e - 1
+            if e == i or e == j:
+                return 0
+            e = e - 1                   # the space before the time
+        k: uint64 = i
+        while k < e:
+            t[o] = evbuf[k]
+            o = o + 1
+            k = k + 1
+        t[o] = 10
+        o = o + 1
+        i = j + 1
+    r: uint32 = same_str(&t[0], o, want)
+    if r == 0:
+        kputs("    got: ")
+        k2: uint64 = 0
+        while k2 < l:
+            kputc(cast[uint32](evbuf[k2]))
+            k2 = k2 + 1
+        kputc(10)
+    return r
+
+
 # The keyboard's bytes routed as the board routes them (boards/teensy41/
 # devices.ad): to /dev/draw's event file while a scene is shown, else typed.
 def _route(c: uint32) -> int32:
@@ -823,19 +860,20 @@ def test_draw2():
     # the event file
     while draw_event_text(&evbuf[0], 64) != 0:
         p0 = p0
-    check(cast[uint32](draw_event_inject("k 65\nt 10 20 1\n", 15) == 15) & evtext("k 65\nt 10 20 1\n"), "draw event: injected lines come back in order")
+    check(cast[uint32](draw_event_inject("k 65\nt 10 20 1 4000000123\n", 26) == 26) & evtext("k 65\nt 10 20 1 4000000123\n"), "draw event: injected lines come back in order, a touch with its time")
+    check(cast[uint32](draw_event_inject("t 11 21 0\n", 10) == 10) & evtext_nt("t 11 21 0\n"), "draw event: an injected touch without a time takes the write's")
     ftm_touch(100, 400)
     ft6336_poll()
     ftm_touch(120, 380)
     ft6336_poll()
     ftm_lift()
     ft6336_poll()
-    check(evtext("t 100 400 1\nt 120 380 1\nt 120 380 0\n"), "draw event: a touch through the FT6336 model, in portrait the panel's own coordinates")
+    check(evtext_nt("t 100 400 1\nt 120 380 1\nt 120 380 0\n"), "draw event: a touch through the FT6336 model, in portrait the panel's own coordinates, each with the time of its poll")
     ntyped = 0
     cardkb_key(97)
     cardkb_key(181)
     check(cast[uint32](ntyped == 0) & evtext("k 97\nk 27\nk 91\nk 65\n"), "draw event: the keyboard (routed as on the board) types into the event file while the scene is shown (up arrow: ESC [ A)")
-    check(cast[uint32](draw_event_inject("k 300\n", 6) == -22 and draw_event_inject("t 1 2 3\n", 8) == -22 and draw_event_inject("x\n", 2) == -22), "draw event: a byte over 255, a button other than 0/1, an unknown line: EINVAL")
+    check(cast[uint32](draw_event_inject("k 300\n", 6) == -22 and draw_event_inject("t 1 2 3\n", 8) == -22 and draw_event_inject("t 1 2 1 4294967296\n", 19) == -22 and draw_event_inject("x\n", 2) == -22), "draw event: a byte over 255, a button other than 0/1, an unknown line: EINVAL")
     t: Array[160, uint8]
     l: uint64 = draw_ctl_text(&t[0], 160)
     check(cast[uint32](l > 16 and t[5] == 51 and t[6] == 50 and t[7] == 48 and t[9] == 52), "draw: ctl reads 'size 320 480' in portrait")

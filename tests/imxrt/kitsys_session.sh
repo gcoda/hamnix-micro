@@ -526,6 +526,27 @@ for k in 1 2 3 4 5 6 7 8; do
     touch_ swipe 220 240 130 240        # one card on
     frame all-$k
 done
+# Swiping through the cards (David on the board, 2026-12-13: "you have to
+# swipe way too much ... a tiny swipe should switch between the card views,
+# potentially with velocity"): 20 pixels move one card, a slow 60 one, a
+# fast 60 (three steps 15 ms apart) several, by the speed at the lift (the
+# touch events' own times); a tap still opens a card, the edge swipe from
+# the left still goes back, and a fast long fling stops at the end of the row.
+touch_ swipe 200 240 220 240 2 30       # 20 pixels to the right: one card back (System)
+frame fl-step
+touch_ swipe 140 240 200 240 6 100      # 60 pixels slowly (100 pixels a second): one more (Clock)
+frame fl-slow
+sh 'echo measure fling-a; cat /dev/draw/ctl; echo swipe 100 240 160 240 3 15 > /dev/model/touch; sleep 1; echo measure fling-b; cat /dev/draw/ctl'
+frame fl-fast                           # 60 pixels in 45 ms (1000 pixels a second): three cards back (two or more)
+touch_ tap 160 240                      # the card in the middle: opened
+sh 'sleep 1'
+frame fl-tap
+touch_ swipe 316 240 100 240            # open apps: it is in the middle, the most recent
+touch_ swipe 4 240 100 240              # from the left edge, short: back to it
+frame fl-back
+touch_ swipe 316 240 100 240            # open apps again
+touch_ swipe 260 240 60 240 4 10        # 200 pixels in 40 ms to the left: to the end of the row (Terminal)
+frame fl-end
 touch_ down 160 300                     # the last card (Terminal) lifted
 touch_ move 160 280
 sh 'echo measure lift-a; cat /dev/draw/ctl; echo move 160 260 > /dev/model/touch; sleep 0.5; echo measure lift-b; cat /dev/draw/ctl'

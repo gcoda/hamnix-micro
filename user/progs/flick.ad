@@ -119,6 +119,23 @@ SW_HINT: int32 = 26                 # the hint's line, above the cards
 sw_pos: int32 = 0
 sw_pos0: int32 = 0                  # sw_pos when the finger went down
 sw_drag: uint32 = 0                 # the finger is scrolling the cards
+# Swiping through the cards (2026-12-13, David on the board: "a tiny swipe
+# should switch between the card views, potentially with velocity, so a
+# quick swipe swipes faster and further"): the row follows the finger; let
+# go SW_STEP pixels or more sideways and it moves on at least one card (as
+# many as the finger went, to the nearest); let go faster than SW_FLING_V
+# pixels a second and it moves on a card for every SW_CARD_V of the speed,
+# to the end of the row at most.  The speed is the finger's over its last
+# SW_VEL_MS or more, from the touch events' own times (the poll that saw
+# each, /dev/draw/event): flick draws at 7-9 frames a second while the row
+# moves, so its own clock at the read would be up to a frame late.
+SW_STEP: int32 = 20
+SW_FLING_V: int32 = 500
+SW_CARD_V: int32 = 300
+SW_VEL_MS: uint32 = 40
+hs_x: Array[8, int32]               # the finger's last places (x) and their times, oldest first
+hs_t: Array[8, uint32]
+hs_n: uint32 = 0
 sw_lite: uint32 = 0                 # 1: a preview in the middle card only, 2: none (render)
 cm_bad: uint32 = 0                  # /dev/draw refused the last list (render): said once, shown
 cm_err: Array[64, uint8]            # what it said
@@ -1127,26 +1144,89 @@ def card_at(x: int32, y: int32) -> int32:
     return -1
 
 
-# The cards come to rest with the nearest one in the middle (one frame half
-# way there, then the last).
-def snap():
+# The cards come to rest with card i in the middle, slowing down: a way of
+# up to a card and a half in one frame half way and the last, a longer one
+# (a fling) in frames at 9/16 and 14/16 of the way and the last.  At the
+# board's 7-9 frames a second while the row moves, that is at most three
+# frames, the last drawn by the main loop (docs/flick-micro.md, section 8).
+def sw_go(i: int32):
     if run_n == 0:
         sw_pos = 0
         return
-    i: int32 = (sw_pos + SW_SP / 2) / SW_SP
-    if sw_pos < 0:
+    if i < 0:
         i = 0
     if i > cast[int32](run_n) - 1:
         i = cast[int32](run_n) - 1
     t: int32 = i * SW_SP
-    if t != sw_pos:
-        d: int32 = t - sw_pos
-        if d > 8 or d < -8:
-            sw_pos = sw_pos + d / 2
-            render()
-        sw_pos = t
+    p: int32 = sw_pos
+    d: int32 = t - p
+    ad: int32 = d
+    if ad < 0:
+        ad = 0 - ad
+    if ad > SW_SP + SW_SP / 2:
+        sw_pos = p + d * 9 / 16
+        render()
+        sw_pos = p + d * 14 / 16
+        render()
+    elif ad > 8:
+        sw_pos = p + d / 2
+        render()
+    sw_pos = t
     sel = i
     dirty = 1
+
+
+# The cards come to rest with the nearest one in the middle.
+def snap():
+    sw_go((sw_pos + SW_SP / 2) / SW_SP)
+
+
+# The finger's speed at the lift (at x, time tl), pixels a second, + to the
+# right: from its place SW_VEL_MS or more before its last move to that move
+# (a lift comes at the last place; one that comes later than two of the
+# touch panel's polls after the last move means the finger stopped first,
+# and the time to the lift counts).
+def fling_v(x: int32, tl: uint32) -> int32:
+    if hs_n == 0:
+        return 0
+    last: uint32 = hs_n - 1
+    xe: int32 = x
+    te: uint32 = tl
+    if tl - hs_t[last] <= 40:
+        xe = hs_x[last]
+        te = hs_t[last]
+    k: uint32 = last
+    while k > 0 and te - hs_t[k] < SW_VEL_MS:
+        k = k - 1
+    dt: int32 = cast[int32](te - hs_t[k])
+    if dt <= 0:
+        return 0
+    return (xe - hs_x[k]) * 1000 / dt
+
+
+# The finger left the cards after a sideways swipe at x (time tl): on by the
+# cards it went or its speed earned (SW_STEP, SW_FLING_V above), or back.
+def sw_fling(x: int32, tl: uint32):
+    i0: int32 = (sw_pos0 + SW_SP / 2) / SW_SP
+    d: int32 = x - g_x0
+    ad: int32 = d
+    if ad < 0:
+        ad = 0 - ad
+    if ad < SW_STEP:
+        sw_go(i0)
+        return
+    n: int32 = (ad + SW_SP / 2) / SW_SP
+    if n < 1:
+        n = 1
+    v: int32 = fling_v(x, tl)
+    if d < 0:
+        v = 0 - v
+    if v >= SW_FLING_V and v / SW_CARD_V > n:
+        n = v / SW_CARD_V
+    if d > 0:
+        sw_go(i0 - n)                   # to the right: the cards before
+    else:
+        sw_go(i0 + n)
 
 
 # Card j closes: it flies off the top from where it is (SW_FLY frames), then
@@ -1317,8 +1397,25 @@ def edge_short_up():
         osk_set(1)
 
 
-def touch(x: int32, y: int32, b: uint32):
+# The finger's place (and the time of the poll that saw it), kept for its
+# speed at the lift (fling_v): the last 8, oldest first.
+def hs_add(x: int32, t: uint32):
+    if hs_n == 8:
+        k: uint32 = 0
+        while k < 7:
+            hs_x[k] = hs_x[k + 1]
+            hs_t[k] = hs_t[k + 1]
+            k = k + 1
+        hs_n = 7
+    hs_x[hs_n] = x
+    hs_t[hs_n] = t
+    hs_n = hs_n + 1
+
+
+def touch(x: int32, y: int32, b: uint32, tm: uint32):
     if b != 0 and g_down == 0:
+        hs_n = 0
+        hs_add(x, tm)
         g_down = 1
         g_x0 = x
         g_y0 = y
@@ -1327,8 +1424,8 @@ def touch(x: int32, y: int32, b: uint32):
         g_edge = 0
         if x < EDGE:
             g_edge = 1
-        elif x >= W - EDGE:
-            g_edge = 2
+        elif x >= W - EDGE and (scr != SCR_APPS or run_n == 0):
+            g_edge = 2                  # (in the open apps: the cards swiped leftwards)
         elif y < EDGE:
             g_edge = 3
         elif y >= H - EDGE:
@@ -1353,6 +1450,8 @@ def touch(x: int32, y: int32, b: uint32):
         return
     if g_down == 0:
         return
+    if b != 0:
+        hs_add(x, tm)
     was: uint32 = 0
     if scr != SCR_APP:
         was = pressed(0, 0, W, H)
@@ -1413,6 +1512,20 @@ def touch(x: int32, y: int32, b: uint32):
     if scr != SCR_APP:
         dirty = 1                       # the pressed look goes
     # lifted
+    if scr == SCR_APPS and sw_lift < 0 and g_edge == 0 and run_n > 0:
+        lx: int32 = x - g_x0
+        ly: int32 = y - g_y0
+        if lx < 0:
+            lx = 0 - lx
+        if ly < 0:
+            ly = 0 - ly
+        if sw_drag != 0 or (lx >= SW_STEP and lx > ly):
+            # the cards swiped sideways (also when no move was seen on
+            # the way: the lift comes at the last place)
+            g_down = 0
+            sw_drag = 0
+            sw_fling(x, tm)
+            return
     if sw_drag != 0:
         g_down = 0
         g_edge = 0
@@ -1819,15 +1932,23 @@ def events(n: uint32):
             if osk_shown() != 0:
                 osk_set(0)              # a real keyboard is there: the on-screen one goes
             key_byte(cast[uint32](num(&evbuf[0], &i[0])))
-        elif c == 116:                  # t X Y B
+        elif c == 116:                  # t X Y B MS
             x: int32 = num(&evbuf[0], &i[0])
             y: int32 = num(&evbuf[0], &i[0])
             b: int32 = num(&evbuf[0], &i[0])
+            tm: uint32 = cast[uint32](now_ms())
+            while i[0] < n and evbuf[i[0]] == 32:
+                i[0] = i[0] + 1
+            if i[0] < n and evbuf[i[0]] >= 48 and evbuf[i[0]] <= 57:
+                tm = 0                  # the poll's time, 32 bits (num's int32 would overflow)
+                while i[0] < n and evbuf[i[0]] >= 48 and evbuf[i[0]] <= 57:
+                    tm = tm * 10 + cast[uint32](evbuf[i[0]] - 48)
+                    i[0] = i[0] + 1
             if sc_swallow != 0:
                 if b == 0:
                     sc_swallow = 0      # the waking touch lifted: what follows counts
             else:
-                touch(x, y, cast[uint32](b))
+                touch(x, y, cast[uint32](b), tm)
         while i[0] < n and evbuf[i[0]] != 10:
             i[0] = i[0] + 1
         i[0] = i[0] + 1
@@ -1848,6 +1969,19 @@ def screen(st: uint32):
     else:
         ctl("unblank")
     sc = st
+
+
+# The button of the touch line evbuf[j..k) ("t X Y B MS"): its fourth word.
+def ev_button(j: uint32, k: uint32) -> uint32:
+    w: uint32 = 0
+    i: uint32 = j
+    while i < k:
+        if evbuf[i] == 32:
+            w = w + 1
+            if w == 3 and i + 1 < k:
+                return cast[uint32](evbuf[i + 1] - 48)
+        i = i + 1
+    return 1
 
 
 # Input arrived (n bytes in evbuf).  Returns 1 if it is to be acted on, 0 if
@@ -1872,7 +2006,7 @@ def screen_input(n: uint32) -> uint32:
                 k: uint32 = j
                 while k < n and evbuf[k] != 10:
                     k = k + 1
-                if evbuf[j] == 116 and k > j + 1 and evbuf[k - 1] == 48 and evbuf[k - 2] == 32:
+                if evbuf[j] == 116 and ev_button(j, k) == 0:
                     sc_swallow = 0
                 j = k + 1
         dirty = 1
