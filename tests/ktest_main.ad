@@ -29,7 +29,7 @@ from tests.kt_user import stress_mix, u_stress, u_fphold, u_syscalls, u_child, f
 
 from tests.kt_cinterop import ci_scalars, ci_callback, ci_structs, ci_sht_serial, ci_sht_measure, ci_sht_negative, ci_sht_errors, ci_dt, ci_t, ci_rh, fk_writes, fk_reads
 from drivers.i2c.sensirion_hal import hal_calls
-from kernel.proc import proc_spawn, proc_waitpid, proc_waitpid_jc, proc_spawned, proc_execs, proc_last_block, proc_last_image, proc_last_stack, proc_last_relocs
+from kernel.proc import proc_piece_place, proc_spawn, proc_waitpid, proc_waitpid_jc, proc_spawned, proc_execs, proc_last_block, proc_last_image, proc_last_stack, proc_last_relocs
 from mm.parena import parena_live, parena_check, parena_init, parena_add_range, parena_alloc_in, parena_alloc_reach, pa_n_fail, parena_free, parena_resize, parena_reserve, parena_is_ext, parena_used_ext, parena_largest_free, parena_largest_free_ext, pa_start, pa_end, pa_n, pa_used, PA_FAST, PA_EXT
 from kernel.pipe import pipe_alloc_chan, pipe_inc_reader, pipe_inc_writer, pipe_close_reader, pipe_close_writer, pipe_read, pipe_write, pipe_live
 from fs.tmpfs import TmpfsEntry
@@ -377,6 +377,51 @@ def _pa_reach_case(fast: uint64, ext: uint64) -> uint32:
     return r
 
 
+# The same arena with the shell where the OLD placement put it (the first
+# gap at 512 KB alignment: in front of netd, a dead end), and what its heap
+# does now: pieces (kernel/proc.ad proc_piece_place, the placement of
+# system call 533).  A small piece goes on-chip, where it can grow; large
+# ones to the PSRAM; megabytes in all, nothing counted as a refusal.
+def _pa_chain_case(fast: uint64, ext: uint64) -> uint32:
+    r: uint32 = 0
+    parena_init(fast, fast + 0xB0000)
+    parena_add_range(ext, ext + 0x400000)
+    u: uint64 = parena_alloc_in(0x8000, 0x8000, PA_FAST)
+    n: uint64 = parena_alloc_in(0x18000, 0x20000, PA_FAST)
+    parena_free(u)
+    sh: uint64 = parena_alloc_in(0x18000, 0x80000, PA_FAST)
+    if sh == fast and parena_resize(sh, 0x28000) != 0:
+        r = r | 1                   # the dead end of 2026-12-12
+    f0: uint64 = pa_n_fail
+    p1: uint64 = proc_piece_place(0x4000, 0x4000, 0x10000, 1)
+    if p1 >= fast and p1 < fast + 0xB0000 and (p1 & 0xFFFF) == 0 and parena_resize(p1, 0x10000) == 0:
+        r = r | 2                   # 16 KB on-chip, where it grows to 64 KB in place
+    p2: uint64 = proc_piece_place(0x100000, 0x100000, 0x200000, 1)
+    if p2 >= ext and p2 < ext + 0x400000 and parena_resize(p2, 0x200000) == 0:
+        r = r | 4                   # 1 MB in the PSRAM, grown to 2 MB in place
+    p3: uint64 = proc_piece_place(0x100000, 0x100000, 0x100000, 1)
+    if p3 >= ext and p3 < ext + 0x400000:
+        r = r | 8                   # another beside it
+    p4: uint64 = proc_piece_place(0x400000, 0x400000, 0x400000, 1)
+    if p4 == 0 and pa_n_fail == f0:
+        r = r | 16                  # 4 MB more: no gap; a quiet try is no refusal
+    p5: uint64 = proc_piece_place(0x400000, 0x400000, 0x400000, 0)
+    if p5 == 0 and pa_n_fail == f0 + 1:
+        r = r | 32                  # ... the last try is one
+    parena_free(p3)
+    parena_free(p2)
+    p6: uint64 = proc_piece_place(0x200000, 0x200000, 0x200000, 1)
+    if p6 >= ext and p6 < ext + 0x400000:
+        r = r | 64                  # pieces given back make the room
+    parena_free(p6)
+    parena_free(p1)
+    parena_free(sh)
+    parena_free(n)
+    if pa_n == 0 and parena_check() == 0:
+        r = r | 128
+    return r
+
+
 def test_parena2():
     printk0("-- 2a. the program arena with a second range (PSRAM)\n")
     s0: uint64 = cast[uint64](pa_start)
@@ -408,6 +453,17 @@ def test_parena2():
     check(cast[uint32]((q1 & q2 & 8) != 0), "parena2: no place anywhere to grow that far: 0, not counted as a refusal (the caller falls back)")
     check(cast[uint32]((q1 & q2 & 16) != 0), "parena2: with the room on-chip the shell stays on-chip")
     check(cast[uint32]((q1 & q2 & 32) != 0), "parena2: everything given back (reach)")
+    c1: uint32 = 0
+    c2: uint32 = 0
+    if pa_n == 0 and e0 - s0 >= 0x800000:
+        c1 = _pa_chain_case(top, top + 0x400000)
+        c2 = _pa_chain_case(top + 0x400000, top)
+    check(cast[uint32]((c1 & c2 & 1) != 0), "pieces: the Teensy's arena of 2026-12-12 with the shell where the old placement put it: its block cannot grow")
+    check(cast[uint32]((c1 & c2 & 2) != 0), "pieces: a 16 KB piece for it is placed on-chip, 64 KB aligned, and grows to 64 KB where it lies")
+    check(cast[uint32]((c1 & c2 & 12) == 12), "pieces: 1 MB pieces go to the PSRAM; the first grows to 2 MB in place, the next lies beside it")
+    check(cast[uint32]((c1 & c2 & 48) == 48), "pieces: with no gap for 4 MB more, a quiet try is not counted as a refusal, the last try is")
+    check(cast[uint32]((c1 & c2 & 64) != 0), "pieces: pieces given back make the room for a larger one")
+    check(cast[uint32]((c1 & c2 & 128) != 0), "pieces: everything given back")
     parena_add_range(0, 0)
     parena_init(s0, e0)
     check(cast[uint32](cast[uint64](pa_start) == s0 and cast[uint64](pa_end) == e0 and parena_is_ext(top) == 0), "parena2: the arena as it was, no second range")
@@ -1456,7 +1512,11 @@ def test_proc():
     check(cast[uint32](code == 7 and proc_last_relocs == 7), "proc: a C program; 7 R_ARM_RELATIVE relocations applied by the loader")
     code = run_prog("/bin/ptest", "heap", nul, nul)
     printk1("   ptest heap -> %d\n", cast[uint64](code))
-    check(cast[uint32](code == 31), "proc: a heap inside the program's own block (mmap, munmap, reuse, exhaustion)")
+    check(cast[uint32](code == 31), "proc: a heap in the program's own block (mmap, munmap, reuse), 1 MB more from a piece, more than any memory refused")
+    code = run_prog("/bin/ptest", "wall", nul, nul)
+    printk1("   ptest wall -> %d\n", cast[uint64](code))
+    check(cast[uint32](code == 0), "proc: the allocator's chain: with a child process behind its block a 64 KB program takes 3 MB in 30 allocations from pieces, every piece back with the kernel when freed, 3 MB in one, 60 MB refused")
+    check(cast[uint32](parena_live() == plive0 and kheap.n_live == klive0), "proc: ... and nothing of it left: no block of the program arena, no kernel memory (the process's table of pieces)")
     # a new program must find nothing in its registers (user/progs/regprobe.S
     # exits with 1 = core register, 2 = FP register, 4 = FPSCR not zero)
     code = run_prog("/bin/regprobe", nul, nul, nul)

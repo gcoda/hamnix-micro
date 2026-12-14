@@ -112,6 +112,7 @@ SYS_THR_DETACH: uint32 = 528        # (tid): nobody will join it
 SYS_WRITE_NB: uint32 = 529          # (fd, buf, n): a pipe or socketpair end takes what fits, never waits
 SYS_SEG: uint32 = 530               # (bytes, reach): the caller's second data segment made, resized or freed (kernel/proc.ad proc_seg)
 SYS_TICKS_US: uint32 = 531          # (): the kernel's clock in microseconds since boot (sched_now_us)
+SYS_PIECE: uint32 = 533             # (op, a, b, c): the caller's pieces of memory beyond its block (kernel/proc.ad proc_piece)
 SYS_CHMOD: uint32 = 532             # (path, mode): the nine permission bits of a file the caller owns (Plan 9's wstat, its mode)
 
 NB_IDLE_SPINS: uint32 = 16          # empty polls in a row before a yield becomes a wait
@@ -582,9 +583,11 @@ def _sys_own(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64) -> int6
             om = om | OCREATE
         return cast[int64](vfs_open(cast[Ptr[uint8]](a0), om))
     if nr == SYS_BRK:
-        return proc_brk(a0)
+        return proc_brk(a0, a1)
     if nr == SYS_SEG:
         return proc_seg(a0, a1)
+    if nr == SYS_PIECE:
+        return proc_piece(a0, a1, a2, a3)
     if nr == SYS_CHMOD:
         if ustr(a0) == 0:
             return _bad()
@@ -656,7 +659,7 @@ def _stack_args_slow(nr: uint32) -> uint32:
         return 2
     if nr == SYS_DUP2 or nr == SYS_FAUTH or nr == SYS_GETCWD or nr == SYS_ERRSTR or nr == SYS_RENAME or nr == SYS_THREAD_JOIN or nr == SYS_MUNMAP or nr == SYS_NANOSLEEP or nr == SYS_UNMOUNT:
         return 1
-    if nr == SYS_BIND:
+    if nr == SYS_BIND or nr == SYS_PIECE:
         return 2
     if nr == SYS_NSLABEL:
         return 3

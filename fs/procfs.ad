@@ -56,6 +56,7 @@
 # opened (fs/hvfs.ad keeps it like a directory listing).
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from kernel.mpu import PieceSet, MPU_PIECES
 from kernel.sched.core import Thread, threads, current_thread, sched_now, sched_kill_pid, sched_note_pid, sched_stop_pid, sched_hang_pid, PF_PARKED, thread_kstack_used, proc_ustack_used, sched_switches, handler_stack_used, handler_stack_size, boot_stack_used, reap_kstack_max, proc_ustack_max, proc_ustack_max_name, KSTACK_DEFAULT, STACK_GUARD, THREAD_MAX, T_UNUSED, T_READY, T_RUNNING, T_BLOCKED, T_ZOMBIE, TF_PROC, TF_USER, TF_THREAD
 from mm.slab import kheap, uheap, km_reserve, km_data_refused, xheap, xheap_on, ext_ram_bytes, kc_fast, kc_ext, kc_live, kc_peak, kc_name, kc_policy, KC_N, KP_BULK, KP_ANY, km_water, km_ext_ctx, km_ext_bad, km_spill, km_bulk_fast, km_xreserve
 from mm.page_alloc import pa_pages_live, PAGE_SIZE
@@ -448,7 +449,7 @@ def _render_tasks(b: Ptr[PBuf]):
                     ustk = _tstack_used(t)
             elif (t[0].flags & TF_PROC) != 0:
                 pb_s(b, "proc ")
-                mem = cast[uint64](t[0].mem_hi - t[0].mem_lo) + cast[uint64](t[0].seg_hi - t[0].seg_lo)
+                mem = cast[uint64](t[0].mem_hi - t[0].mem_lo) + _pieces_bytes(t)
                 if t[0].mem_base != 0:
                     ustk = proc_ustack_used(t)
             elif (t[0].flags & TF_USER) != 0:
@@ -662,8 +663,20 @@ def _render_kheap(b: Ptr[PBuf]):
 
 # /proc/blocks: where each process's memory is (its block of the program
 # arena, mm/parena.ad): on-chip RAM, or a board's external RAM (PSRAM).  A
-# process with a second segment (kernel/proc.ad proc_seg) has a second line,
-# its name followed by " (seg)".
+# process with pieces (kernel/proc.ad proc_piece, proc_seg) has a line for
+# each, its name followed by " (piece)", or " (seg)" for the second segment.
+# The bytes of a process's pieces.
+def _pieces_bytes(t: Ptr[Thread]) -> uint64:
+    n: uint64 = 0
+    if t[0].mpu.pcs != 0:
+        ps: Ptr[PieceSet] = cast[Ptr[PieceSet]](t[0].mpu.pcs)
+        i: uint32 = 0
+        while i < MPU_PIECES:
+            n = n + cast[uint64](ps[0].hi[i] - ps[0].lo[i])
+            i = i + 1
+    return n
+
+
 def _render_blocks(b: Ptr[PBuf]):
     pb_s(b, "  PID     BASE     SIZE WHERE NAME\n")
     i: uint32 = 0
@@ -682,20 +695,28 @@ def _render_blocks(b: Ptr[PBuf]):
                 pb_s(b, "ram   ")
             pb_s(b, &t[0].name[0])
             pb_c(b, 10)
-        if t[0].state != T_UNUSED and (t[0].flags & TF_THREAD) == 0 and t[0].seg_base != 0:      # its second segment (kernel/proc.ad proc_seg)
-            pb_u(b, cast[uint64](t[0].tid), 5, 32)
-            pb_c(b, 32)
-            pb_hex8(b, t[0].seg_lo)
-            pb_c(b, 32)
-            pb_u(b, cast[uint64](t[0].seg_hi - t[0].seg_lo), 8, 32)
-            pb_c(b, 32)
-            if EXT_RAM != 0 and parena_is_ext(t[0].seg_base) != 0:
-                pb_s(b, "psram ")
-            else:
-                pb_s(b, "ram   ")
-            pb_s(b, &t[0].name[0])
-            pb_s(b, " (seg)")
-            pb_c(b, 10)
+        if t[0].state != T_UNUSED and (t[0].flags & (TF_PROC | TF_THREAD)) == TF_PROC and t[0].mem_base != 0 and t[0].mpu.pcs != 0:      # its pieces (kernel/proc.ad proc_piece, proc_seg)
+            ps: Ptr[PieceSet] = cast[Ptr[PieceSet]](t[0].mpu.pcs)
+            pi: uint32 = 0
+            while pi < MPU_PIECES:
+                if ps[0].hi[pi] != 0:
+                    pb_u(b, cast[uint64](t[0].tid), 5, 32)
+                    pb_c(b, 32)
+                    pb_hex8(b, ps[0].lo[pi])
+                    pb_c(b, 32)
+                    pb_u(b, cast[uint64](ps[0].hi[pi] - ps[0].lo[pi]), 8, 32)
+                    pb_c(b, 32)
+                    if EXT_RAM != 0 and parena_is_ext(cast[uint64](ps[0].lo[pi])) != 0:
+                        pb_s(b, "psram ")
+                    else:
+                        pb_s(b, "ram   ")
+                    pb_s(b, &t[0].name[0])
+                    if cast[uint64](ps[0].lo[pi]) == t[0].seg_base:
+                        pb_s(b, " (seg)")
+                    else:
+                        pb_s(b, " (piece)")
+                    pb_c(b, 10)
+                pi = pi + 1
         i = i + 1
 
 

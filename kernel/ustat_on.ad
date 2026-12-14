@@ -32,16 +32,24 @@ def ustat_proc(name: Ptr[uint8], stack_used: uint64, stack_size: uint64, block: 
 # brk refused on purpose (tests/shell/oom_inject.sh): a process switches it
 # on with brk(0xF0000000 + N), an address no block can have; from then on
 # every N-th brk that would make a block larger is refused with ENOMEM, as
-# if the program arena were full, for every process.  N = 0 switches it off.
+# if the program arena were full, for every process, and so is every piece
+# of memory beyond a block (proc_piece).  N = 0 switches it off.
+# brk(0xF0010000), `brkfail-wall` at the shell: no block grows at all, as if
+# the memory behind every one were taken, and pieces are given: what a
+# program does then must be what it does with room to grow.
 ub_every: uint32 = 0
+ub_wall: uint32 = 0                 # brk(0xF0010000): no block grows (as with every neighbour taken), pieces are given
 ub_count: uint32 = 0
 ub_refused: uint32 = 0
 
 
 def ustat_brk(want: uint64, growing: uint32) -> uint32:
     if growing == 0:
-        if (want & 0xFFFF0000) == 0xF0000000:
+        if (want & 0xFFFE0000) == 0xF0000000:
             ub_every = cast[uint32](want & 0xFFFF)
+            ub_wall = cast[uint32]((want >> 16) & 1)
+            if ub_wall != 0:
+                ub_every = 1
             ub_count = 0
             ub_quiet = 1                # a test session: its transcript is compared line by line
             kputs("\n[ustat] brk: every ")
@@ -53,6 +61,11 @@ def ustat_brk(want: uint64, growing: uint32) -> uint32:
         return 0
     if ub_every == 0:
         return 0
+    if growing == 2:
+        # a piece of memory beyond the block (kernel/proc.ad proc_piece):
+        # none while growth is being refused, as with a full arena; given
+        # in the "wall" mode, where only the blocks cannot grow
+        return 1 - ub_wall
     ub_count = ub_count + 1
     if ub_count >= ub_every:
         ub_count = 0

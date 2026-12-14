@@ -170,7 +170,7 @@ These chips have no MMU. They have a memory protection unit, and the
 kernel uses it for every program (`kernel/mpu.ad`, handbook 5.2):
 
 * **Gives.** A process can touch its own block of RAM (code, data, stack),
-  its second segment if it has one, and, on a board whose programs run
+  its pieces of memory beyond the block if it has any (the second segment is one), and, on a board whose programs run
   from flash, the window of `/bin` (read-only). Nothing else: not the
   kernel's memory, not another process's, not a device register, not the
   RAM the QEMU boards' flash and card live in, and not the Teensy's flash

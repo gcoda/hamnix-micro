@@ -354,13 +354,45 @@ def sys_listdir_records(path: Ptr[uint8], buf: Ptr[uint8], count: uint64) -> int
 
 
 # ---- the heap ----------------------------------------------------------------
-# A process cannot be given more memory after it has started (its block is
-# what the MPU region covers), so its heap is a part of its own image:
-# __heap_size bytes after .bss, chosen at link time (user/rt/prog.ld).
-# sys_mmap(anonymous) and sys_munmap hand it out: first fit over a list of
-# blocks, each with a 16-byte header {size, in use}, neighbours merged on
-# free.  A program that never calls sys_mmap does not carry this code.
-heap_ready: uint32 = 0
+# sys_mmap(anonymous) and sys_munmap are the allocator: first fit over a
+# list of blocks, each with a 16-byte header {size, in use}, neighbours
+# merged, 16-byte alignment.  The memory is a CHAIN of up to HP_N parts
+# (docs/handbook.md 5.3c):
+#
+#   part 0   in the program's own block: the __heap_size bytes after .bss
+#            (HEAP_<name> in the Makefile, user/rt/prog.ld; may be none) and
+#            whatever the block's end can be moved up by (hmicro_brk);
+#   parts 1+ pieces from the kernel (hmicro_piece: blocks of the program
+#            arena of their own, each under its own MPU region), taken when
+#            the block cannot grow where it lies.
+#
+# When nothing free holds a request: the block grows (by as much again as
+# the heap in it, at least what is asked); else the newest piece grows
+# where it lies, the same way; else a new piece is taken: at least 16 KB
+# for the first, four times that for each further one, at least as large as
+# the whole heap so far (up to 4 MB) and as what is asked; half of that,
+# and half again down to what is asked, while the kernel has no such gap.
+# A piece whose last allocation is freed goes back to the kernel at once.
+# An address never changes.  Limits: one allocation cannot be larger than
+# the largest free gap of the program arena, and a process has at most
+# five pieces (one on a core with 8 MPU regions: kernel/mpu.ad).  A program
+# that never calls sys_mmap does not carry this code.
+#
+# The block's end has one master: this allocator, or the program itself
+# (hmicro_brk, hmicro_heap: the shell, sort, vi ...), whichever comes first,
+# the first sys_mmap or the first hmicro_brk(end).  After the program, the
+# allocator lives in the static heap and in pieces; after the allocator,
+# hmicro_brk(end) answers -16 (EBUSY).
+HP_N: uint64 = 6                    # the block's part and five pieces
+HP_PIECE_MIN: uint64 = 16384        # unchecked: this allocator's choice, the first piece's least size
+HP_STEP_MAX: uint64 = 4194304       # unchecked: this allocator's choice, the most taken ahead of need
+hp_lo: Array[6, uint64]
+hp_hi: Array[6, uint64]
+hp_live: Array[6, uint32]           # allocations in the part
+hp_n: uint64 = 0                    # parts (0: not set up yet)
+heap_brk_who: uint32 = 0            # who moves the block's end: 0 nobody yet, 1 the allocator, 2 the program
+hp_taken: uint64 = 0                # pieces taken from the kernel, ever
+hp_given: uint64 = 0                # ... and given back
 
 
 def _hsize(b: uint64) -> uint64:
@@ -376,21 +408,51 @@ def _hset(b: uint64, size: uint64, used: uint64):
     cast[Ptr[uint64]](b)[1] = used
 
 
-# Anonymous memory only: fd must be -1.  Returns the address or -12.
-def sys_mmap(addr: uint64, length: uint64, prot: int32, flags: int32, fd: int32, off: int64) -> int64:
+# hmicro_piece(op, a, b, c): this program's pieces of memory beyond its
+# block (system call 533, kernel/proc.ad proc_piece).  op 0: a new piece of
+# at least `a` bytes, placed where it can grow to `b`; its address (with
+# c > 0: of a bytes, or half, and half again down to c, where there is no
+# gap for more).  op 1:
+# the piece at `a` made `b` bytes long where it lies (0 frees it); its new
+# size, or -12 with the piece as it was.  op 2: the size of the piece at
+# `a`; with a = 0, how many more pieces this process can have.  op 3: the
+# piece at `a` (0: a new one) made `b` bytes long, MOVED when it cannot
+# grow where it lies (the contents go with it); `c` is how large it may
+# become; its address.  -12 no memory or no piece left, -22 no such piece,
+# -38 a board without MPU regions for pieces.  Hamnix Micro only.
+def hmicro_piece(op: uint64, a: uint64, b: uint64, c: uint64) -> int64:
+    return hmicro_syscall(533, op, a, b, c, 0, 0)
+
+
+def _hp_init():
     lo: uint64 = hmicro_heap_lo()
     hi: uint64 = hmicro_heap_hi()
-    if fd != -1 or length == 0 or hi - lo < 32:
-        return -12
-    if heap_ready == 0:
+    if heap_brk_who == 0:
+        # the block ends in steps of an eighth of its MPU region: what lies
+        # behind the static heap is the heap's too
+        heap_brk_who = 1
+        e: int64 = hmicro_syscall(521, 0, 0, 0, 0, 0, 0)
+        if e >= cast[int64](hi):
+            hi = cast[uint64](e) & 0xFFFFFFFFFFFFFFF0
+    lo = (lo + 15) & 0xFFFFFFFFFFFFFFF0
+    if hi < lo + 32:
+        hi = lo
+    else:
         _hset(lo, hi - lo, 0)
-        heap_ready = 1
-    need: uint64 = ((length + 15) & 0xFFFFFFFFFFFFFFF0) + 16
-    b: uint64 = lo
+    hp_lo[0] = lo
+    hp_hi[0] = hi
+    hp_live[0] = 0
+    hp_n = 1
+
+
+# First fit in part i: the block's address, or 0.
+def _hp_fit(i: uint64, need: uint64) -> uint64:
+    b: uint64 = hp_lo[i]
+    hi: uint64 = hp_hi[i]
     while b < hi:
         size: uint64 = _hsize(b)
         if size < 16 or b + size > hi:
-            return -12                                  # the list is damaged
+            return 0                                    # the list is damaged
         if _hused(b) == 0:
             # merge the free blocks that follow
             while b + size < hi and _hused(b + size) == 0:
@@ -401,31 +463,189 @@ def sys_mmap(addr: uint64, length: uint64, prot: int32, flags: int32, fd: int32,
                     _hset(b + need, size - need, 0)
                     size = need
                 _hset(b, size, 1)
-                rt_memset(b + 16, 0, size - 16)
-                return cast[int64](b + 16)
+                return b
         b = b + size
+    return 0
+
+
+# Part i is now `more` bytes longer: they are a free block.
+def _hp_grown(i: uint64, more: uint64):
+    _hset(hp_hi[i], more, 0)
+    hp_hi[i] = hp_hi[i] + more
+
+
+# More memory for a block of `need` bytes.  1, or 0: there is none.
+def _hp_more(need: uint64) -> uint32:
+    # the block, where it lies
+    if heap_brk_who == 1:
+        step: uint64 = hp_hi[0] - hp_lo[0]
+        if step > HP_STEP_MAX:
+            step = HP_STEP_MAX
+        if step < need:
+            step = need
+        at: uint64 = hp_hi[0]
+        r: int64 = hmicro_syscall(521, at + step, 1, 0, 0, 0, 0)
+        if r < cast[int64](at + need) and step > need:
+            r = hmicro_syscall(521, at + need, 1, 0, 0, 0, 0)
+        if r >= cast[int64](at + need):
+            _hp_grown(0, (cast[uint64](r) & 0xFFFFFFFFFFFFFFF0) - at)
+            return 1
+    # the newest piece, where it lies
+    if hp_n > 1:
+        i: uint64 = hp_n - 1
+        sz: uint64 = hp_hi[i] - hp_lo[i]
+        st: uint64 = sz
+        if st > HP_STEP_MAX:
+            st = HP_STEP_MAX
+        if st < need:
+            st = need
+        r2: int64 = hmicro_piece(1, hp_lo[i], sz + st, 0)
+        if r2 < 0 and st > need:
+            r2 = hmicro_piece(1, hp_lo[i], sz + need, 0)
+        if r2 >= cast[int64](sz + need):
+            _hp_grown(i, cast[uint64](r2) - sz)
+            return 1
+    # a new piece
+    if hp_n >= HP_N:
+        return 0
+    want: uint64 = HP_PIECE_MIN << (2 * (hp_n - 1))
+    all: uint64 = 0
+    j: uint64 = 0
+    while j < hp_n:
+        all = all + (hp_hi[j] - hp_lo[j])
+        j = j + 1
+    if all > HP_STEP_MAX:
+        all = HP_STEP_MAX
+    if want < all:
+        want = all
+    if want < need:
+        want = need
+    reach: uint64 = want * 4
+    if reach > 0x4000000 or hmicro_piece(2, 0, 0, 0) == 1:
+        # (the last piece this process can have: where it can grow furthest)
+        reach = 0x4000000
+    r3: int64 = hmicro_piece(0, want, reach, need)
+    if r3 <= 0:
+        return 0
+    got: int64 = hmicro_piece(2, cast[uint64](r3), 0, 0)
+    hp_lo[hp_n] = cast[uint64](r3)
+    hp_hi[hp_n] = cast[uint64](r3)
+    hp_live[hp_n] = 0
+    hp_n = hp_n + 1
+    hp_taken = hp_taken + 1
+    _hp_grown(hp_n - 1, cast[uint64](got))
+    return 1
+
+
+# Anonymous memory only: fd must be -1.  Returns the address (16-byte
+# aligned, zeroed) or -12.
+def sys_mmap(addr: uint64, length: uint64, prot: int32, flags: int32, fd: int32, off: int64) -> int64:
+    if fd != -1 or length == 0 or length > 0x4000000:
+        return -12
+    if hp_n == 0:
+        _hp_init()
+    need: uint64 = ((length + 15) & 0xFFFFFFFFFFFFFFF0) + 16
+    while True:
+        i: uint64 = 0
+        while i < hp_n:
+            if hp_hi[i] - hp_lo[i] >= need:
+                b: uint64 = _hp_fit(i, need)
+                if b != 0:
+                    hp_live[i] = hp_live[i] + 1
+                    rt_memset(b + 16, 0, _hsize(b) - 16)
+                    return cast[int64](b + 16)
+            i = i + 1
+        if _hp_more(need) == 0:
+            return -12
     return -12
 
 
 def sys_munmap(addr: uint64, length: uint64) -> int64:
-    lo: uint64 = hmicro_heap_lo()
-    hi: uint64 = hmicro_heap_hi()
-    if addr < lo + 16 or addr >= hi or (addr & 15) != 0 or _hused(addr - 16) != 1:
+    i: uint64 = 0
+    while i < hp_n:
+        if addr >= hp_lo[i] + 16 and addr < hp_hi[i]:
+            break
+        i = i + 1
+    if i >= hp_n or (addr & 15) != 0 or _hused(addr - 16) != 1:
         return -22
     _hset(addr - 16, _hsize(addr - 16), 0)
+    hp_live[i] = hp_live[i] - 1
+    if hp_live[i] == 0:
+        if i == 0:
+            _hset(hp_lo[0], hp_hi[0] - hp_lo[0], 0)
+        else:
+            # the piece's last allocation: back to the kernel
+            hmicro_piece(1, hp_lo[i], 0, 0)
+            hp_given = hp_given + 1
+            while i + 1 < hp_n:
+                hp_lo[i] = hp_lo[i + 1]
+                hp_hi[i] = hp_hi[i + 1]
+                hp_live[i] = hp_live[i + 1]
+                i = i + 1
+            hp_n = hp_n - 1
     return 0
+
+
+# hmicro_alloc(bytes) / hmicro_free(p): the same allocator under plainer
+# names: an address (16-byte aligned, zeroed) or 0; hmicro_free(0) does
+# nothing.
+def hmicro_alloc(bytes: uint64) -> uint64:
+    r: int64 = sys_mmap(0, bytes, 3, 0x22, -1, 0)
+    if r < 0:
+        return 0
+    return cast[uint64](r)
+
+
+def hmicro_free(p: uint64):
+    if p != 0:
+        sys_munmap(p, 0)
+
+
+# What the allocator holds: 0 the parts of its chain (the block's and the
+# pieces), 1 their bytes, 2 pieces taken from the kernel so far, 3 pieces
+# given back.
+def hmicro_alloc_stat(what: uint32) -> uint64:
+    if what == 0:
+        return hp_n
+    if what == 2:
+        return hp_taken
+    if what == 3:
+        return hp_given
+    n: uint64 = 0
+    i: uint64 = 0
+    while i < hp_n:
+        n = n + (hp_hi[i] - hp_lo[i])
+        i = i + 1
+    return n
 
 
 # hmicro_brk(end): move the end of this program's block of memory to `end`
 # (an address), or ask where it is (end = 0).  Returns the new end, at or
 # above `end` (a block changes size in steps), or a negative errno: -12
-# when the memory behind the block is not free.  The heap of a program that
-# uses this is what lies between hmicro_heap_lo() (the end of its .bss) and
-# the block's end; new memory reads as zeros.  A program that wants room to
-# grow says so when it is linked (GROW_<name> in the Makefile, user/rt/
-# grow.S).  Hamnix Micro only (docs/syscalls.md, 521).
+# when the memory behind the block is not free, -16 when sys_mmap's chain
+# has the block's end (one master: see the heap above).  The heap of a
+# program that uses this is what lies between hmicro_heap_lo() (the end of
+# its .bss) and the block's end; new memory reads as zeros.  A program that
+# may grow far can say so when it is linked (GROW_<name> in the Makefile,
+# user/rt/grow.S): the kernel then puts it where it can.  Hamnix Micro
+# only (docs/syscalls.md, 521).
 def hmicro_brk(end: uint64) -> int64:
+    if end != 0:
+        if heap_brk_who == 1:
+            return -16
+        heap_brk_who = 2
     return hmicro_syscall(521, end, 0, 0, 0, 0, 0)
+
+
+# The same as a try, for a program that has another way when the block
+# cannot grow (a piece): the refusal is not counted among the system's
+# refused allocations (/proc/meminfo, ProgArenaFailed).
+def hmicro_brk_try(end: uint64) -> int64:
+    if end != 0:
+        if heap_brk_who == 1:
+            return -16
+        heap_brk_who = 2
+    return hmicro_syscall(521, end, 1, 0, 0, 0, 0)
 
 
 # hmicro_seg(bytes, reach): this program's second data segment, a block of
@@ -441,19 +661,50 @@ def hmicro_seg(bytes: uint64, reach: uint64) -> int64:
     return hmicro_syscall(530, bytes, reach, 0, 0, 0, 0)
 
 
-# hmicro_heap(bytes): this program's heap, made at least `bytes` long.
-# Returns where it starts (the end of .bss, rounded up to 8; the same every
-# time) or 0 when the system has no memory for it.  The heap only grows;
-# new memory reads as zeros.  For a program whose need depends on its input
-# (sort, vi, ls, cp -r): it starts small and takes what the input asks for.
-# Such a program has GROW_<name> in the Makefile, which says how large its
-# block may become; without it the block grows only as far as it happens to
-# be able to where it was put.  Not to be mixed with sys_mmap.
+# hmicro_heap(bytes): this program's heap, made at least `bytes` long: ONE
+# stretch of memory, for a program whose need depends on its input (sort,
+# vi, ls, cp -r): it starts small and takes what the input asks for.
+# Returns where it starts, or 0 when the system has no memory for it (the
+# heap is then as it was).  The heap only grows; new memory reads as zeros.
+# It begins at the end of .bss (rounded up to 8) and grows with the block
+# (hmicro_brk).  When the block cannot grow where it lies, the heap MOVES
+# to a piece of memory of its own (hmicro_piece, which may move again when
+# it grows): what it held goes with it, and the address returned is where
+# it is from then on, so use the address of the last call and keep no
+# other pointer into the heap across a call that makes it longer.
+# GROW_<name> in the Makefile says how large the block may become; the
+# kernel then puts the program where it can grow that far in place, which
+# saves the move.  Not to be mixed with sys_mmap in the block (see the heap
+# above).
 hmicro_heap_base: uint64 = 0
 hmicro_heap_top: uint64 = 0
+hmicro_heap_px: uint64 = 0          # the heap is a piece beyond the block (hmicro_heap_base is its address)
+
+
+def _hmicro_heap_piece(bytes: uint64) -> uint64:
+    reach: uint64 = bytes * 4
+    if reach > 0x4000000:
+        reach = 0x4000000
+    if reach < bytes:
+        return 0
+    r: int64 = hmicro_piece(3, hmicro_heap_px, bytes, reach)
+    if r <= 0:
+        return 0
+    if hmicro_heap_px == 0:
+        # out of the block, which goes back to the size of the program
+        rt_memcpy(cast[uint64](r), hmicro_heap_base, hmicro_heap_top - hmicro_heap_base)
+        hmicro_syscall(521, hmicro_heap_base, 0, 0, 0, 0, 0)
+    hmicro_heap_px = cast[uint64](r)
+    hmicro_heap_base = cast[uint64](r)
+    hmicro_heap_top = hmicro_heap_base + cast[uint64](hmicro_piece(2, hmicro_heap_base, 0, 0))
+    return hmicro_heap_base
 
 
 def hmicro_heap(bytes: uint64) -> uint64:
+    if hmicro_heap_px != 0:
+        if hmicro_heap_base + bytes > hmicro_heap_top:
+            return _hmicro_heap_piece(bytes)
+        return hmicro_heap_base
     if hmicro_heap_base == 0:
         lo: uint64 = (hmicro_heap_lo() + 7) & 0xFFFFFFFFFFFFFFF8
         e: int64 = hmicro_brk(0)
@@ -462,9 +713,11 @@ def hmicro_heap(bytes: uint64) -> uint64:
         hmicro_heap_base = lo
         hmicro_heap_top = cast[uint64](e)
     if hmicro_heap_base + bytes > hmicro_heap_top:
-        r: int64 = hmicro_brk(hmicro_heap_base + bytes)
+        r: int64 = hmicro_brk_try(hmicro_heap_base + bytes)
         if r < cast[int64](hmicro_heap_base + bytes):
-            return 0
+            if r == -16:
+                return 0
+            return _hmicro_heap_piece(bytes)
         hmicro_heap_top = cast[uint64](r)
     return hmicro_heap_base
 

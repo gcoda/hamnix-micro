@@ -11,7 +11,9 @@
 # on a 512 KB boundary) that is the difference between a shell and none.
 #
 # First fit by address over aligned candidates; at most PARENA_MAX blocks
-# (one per thread slot is the most there can be).  Interrupts are masked for
+# (a block per process and its pieces, kernel/proc.ad proc_piece, and the
+# sound streams' rings; with all of them taken a block is refused as when
+# there is no memory).  Interrupts are masked for
 # the table walk, as in the heap.
 #
 # A block can be made longer or shorter where it is (parena_resize: a
@@ -22,11 +24,11 @@
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from board.config import EXT_RAM
 
-PARENA_MAX: uint32 = 32
+PARENA_MAX: uint32 = 96
 
-pa_base: Array[32, uint32]          # sorted by address
-pa_size: Array[32, uint32]
-pa_resv: Array[32, uint32]          # bytes from its start a block wants kept free for itself (0: none)
+pa_base: Array[96, uint32]          # sorted by address
+pa_size: Array[96, uint32]
+pa_resv: Array[96, uint32]          # bytes from its start a block wants kept free for itself (0: none)
 pa_n: uint32 = 0
 pa_start: uint32 = 0
 pa_end: uint32 = 0
@@ -187,6 +189,25 @@ def parena_alloc_in(size: uint64, align: uint64, where: uint32) -> uint64:
         p = _pa_alloc_in(size, align, cast[uint64](pa2_start), cast[uint64](pa2_end))
     if p == 0:
         pa_n_fail = pa_n_fail + 1
+    return p
+
+
+# parena_resize as a try: a block that cannot grow where it lies is not
+# counted as a refusal (its owner has another way: a piece, kernel/proc.ad).
+def parena_resize_try(addr: uint64, size: uint64) -> int32:
+    f: uint64 = pa_n_fail
+    r: int32 = parena_resize(addr, size)
+    pa_n_fail = f
+    return r
+
+
+# The same as a try: finding nothing is not counted as a refusal (a heap
+# that asks for more than it needs yet, and then for less: kernel/proc.ad
+# proc_piece).
+def parena_alloc_try(size: uint64, align: uint64, where: uint32) -> uint64:
+    f: uint64 = pa_n_fail
+    p: uint64 = parena_alloc_in(size, align, where)
+    pa_n_fail = f
     return p
 
 

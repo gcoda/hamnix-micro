@@ -524,6 +524,15 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     # a process's second segment (kernel/proc.ad proc_seg); a freed one faults
     sh 'ptest seg'
     sh 'ptest segfree ; echo segfree $status'
+    # the allocator's chain (user/rt/rt.ad sys_mmap; docs/handbook.md 5.3c):
+    # megabytes for a 64 KB program from pieces, with a child process
+    # behind its block; another process's piece is not ours (a fault); the
+    # pieces of a process that ends are given back.  (No background job
+    # here: the lines below find theirs as job [1].)
+    sh 'ptest chain ; echo chain $status'
+    sh 'ptest wall ; echo wall $status'
+    sh 'ptest guard ; echo guard $status'
+    sh 'ptest leak ; ptest pieces'
     # a file in / at its largest (FileMax: 2 MB here): the writer is told,
     # the file holds what fitted, and it can be removed
     sh 'grep FileMax /proc/meminfo'
@@ -1155,6 +1164,18 @@ for l in "made, reads as zeros" "a system call takes the segment's bytes" "/proc
     expect "second segment: $l" $S "^seg: $l\$"
 done
 expect "second segment: a freed one is not the process's any more (a fault, status 139)" $S '^segfree 139$'
+for l in "3000000 bytes in 30 allocations" "every allocation holds what was written, the rest zeros" \
+    "allocations outside the block, in pieces /proc/blocks lists" "a system call takes a piece's bytes" \
+    "all freed: every piece went back to the kernel" "one allocation of 3000000 bytes, one piece" \
+    "more than the arena holds is refused" "and the allocator goes on"; do
+    [ "$(grep -c "^chain: $l\$" $S)" = 2 ] && ok "heap in pieces: $l (alone, and with a child process behind the block)" || bad "heap in pieces: '$l' not printed twice"
+done
+expect "heap in pieces: with a child process behind it the block cannot grow, and the program takes its megabytes all the same" $S '^chain: the block cannot grow: the memory behind it is taken$'
+expect "heap in pieces: both runs end with status 0" $S '^chain 0$'
+expect "heap in pieces: ... (the one with the child behind the block)" $S '^wall 0$'
+expect "heap in pieces: another process cannot read a process's piece: it is ended (139), the piece untouched" $S '^guard: another process reading the piece was ended \(139\); the piece is as it was$'
+expect "heap in pieces: ... (status 0)" $S '^guard 0$'
+grep -A1 '^leak: ending with 2 MB in a piece$' $S | grep -q '^pieces: 0 in /proc/blocks$' && ok "heap in pieces: a process that ends holding 2 MB in a piece: given back" || bad "heap in pieces: after a process ended with pieces: $(grep -A1 '^leak: ending' $S | tr '\n' ' ')"
 expect "/proc/meminfo: FileMax, the largest file in / (512 chunks of 4 KB here)" $S '^FileMax: +2048 kB$'
 expect "a write past the largest file: the writer is told (EFBIG, once)" $S '^seq: write: file too large \(a file in / is at most the size /proc/meminfo calls FileMax\)$'
 expect "... and the file holds exactly FileMax bytes" $S '^ *2097152$'

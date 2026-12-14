@@ -53,10 +53,10 @@ from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.rt import rt_memcpy, rt_memset
 from board.board import board_code_loaded, board_xip_lo, board_xip_hi, BOARD_TAG
 from board.config import PROC_ARG_MAX, PROC_EXT_MIN
-from kernel.mpu import mpu_proc_rasr, mpu_proc_rbar, mpu_seg_rasr, mpu_seg_rbar, mpu_seg_rn
+from kernel.mpu import mpu_proc_rasr, mpu_proc_rbar, mpu_piece_rasr, mpu_pc_n, PieceSet, MPU_PIECES
 from kernel.sched.core import Thread, thr, threads, current_thread, sched_current, sched_mpu_apply, thread_create_proc, thread_start, thread_set_name, thread_by_tid, thread_wait, thread_exit, set_current_errstr, wq_wait, wq_wake_all, thread_killed, thread_dying, note_reset, T_UNUSED, T_ZOMBIE, THREAD_MAX, TF_PROC, TF_THREAD, TF_DETACHED, PF_VFORK, PF_HELD, PF_VFDONE, PF_WAITING, PF_HANG, PF_STOPPED, WAIT_FOREVER
-from mm.slab import kfree, palloc_in, palloc_reach, pfree, presize, preserve, kmalloc_c, KC_ARGS, KC_RFORK
-from mm.parena import PA_FAST, PA_EXT, PA_FAST_ONLY, parena_is_ext
+from mm.slab import kfree, palloc_in, palloc_reach, pfree, presize, preserve, kmalloc_c, KC_ARGS, KC_RFORK, KC_PROC
+from mm.parena import PA_FAST, PA_EXT, PA_FAST_ONLY, parena_is_ext, parena_alloc_try, parena_resize_try
 from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_lseek, vfs_fstat, vfs_rom_addr, vfs_ns_split, vfs_ns_prepare, vfs_ns_adopt, vfs_ns_discard, OREAD, ENOMEM, EFAULT, EINVAL, ENOSYS
 from kernel.ustat import ustat_brk
 from kernel.pipe import EAGAIN
@@ -293,7 +293,9 @@ def _block_alloc(bsize: uint32, rsize: uint32, grow: uint32, flags: uint32) -> u
             al = al >> 1
         al = _region_for(grow, &k)
         while al > rsize and base == 0:
-            base = palloc_in(cast[uint64](bsize), cast[uint64](al), where)
+            # (a try: only the last one below, at the block's own
+            # alignment, counts as a refusal when it finds nothing)
+            base = parena_alloc_try(cast[uint64](bsize), cast[uint64](al), where)
             if base != 0:
                 part: uint32 = grow
                 if part > al:
@@ -331,7 +333,11 @@ def _mem_owner(t: Ptr[Thread]) -> Ptr[Thread]:
 #
 # A child of rfork runs on its parent's block until it execs: its call
 # changes the parent's block, for both.
-def proc_brk(want: uint64) -> int64:
+#
+# flags bit 0: a try.  A refusal for lack of room behind the block is then
+# not counted in /proc/meminfo's ProgArenaFailed: the caller has another
+# way (a piece: the allocator, hmicro_heap, the shell's arenas).
+def proc_brk(want: uint64, flags: uint64) -> int64:
     t: Ptr[Thread] = current_thread()
     if (t[0].flags & TF_PROC) == 0:
         return cast[int64](_fail(EINVAL, "brk: only a process has a block"))
@@ -355,7 +361,10 @@ def proc_brk(want: uint64) -> int64:
         return cast[int64](_fail(ENOMEM, "brk: the block cannot grow further where it lies"))
     if bsize > hi - lo and ustat_brk(want, 1) != 0:
         return cast[int64](_fail(ENOMEM, "brk: out of program memory"))
-    if presize(o[0].mem_base, cast[uint64](bsize)) != 0:
+    if (flags & 1) != 0:
+        if parena_resize_try(o[0].mem_base, cast[uint64](bsize)) != 0:
+            return cast[int64](_fail(ENOMEM, "brk: out of program memory"))
+    elif presize(o[0].mem_base, cast[uint64](bsize)) != 0:
         return cast[int64](_fail(ENOMEM, "brk: out of program memory"))
     if bsize > hi - lo:
         rt_memset(cast[uint64](hi), 0, cast[uint64](lo + bsize - hi))
@@ -380,71 +389,276 @@ def proc_brk(want: uint64) -> int64:
     return cast[int64](lo + bsize)
 
 
-# ---------------------------------------------------------------- the second segment
-# seg(bytes, reach): a process's second data segment, a block of the
-# program arena of its own beside the block it was loaded into, reached by
-# address like the first (its own MPU region, kernel/mpu.ad mpu_seg_rn;
-# read/write, never executed).  For a program whose heap may become larger
-# than a block can grow where it lies: the shell's Python engine on the
-# Teensy, whose block stays in on-chip RAM while the engine's heap goes to
-# PSRAM (docs/handbook.md, memory).
+# ---------------------------------------------------------------- pieces
+# A process's memory beyond its block: up to mpu_pc_n PIECES (kernel/mpu.ad:
+# five on a core with 16 MPU regions, one on a core with 8), each a block of
+# the program arena of its own, reached by address like the block through
+# its own MPU region (read/write, never executed).  They are what a heap
+# takes when the block cannot grow where it lies (user/rt/rt.ad: sys_mmap's
+# chain; the shell's arenas; docs/handbook.md 5.3a).
 #
-#   bytes > 0   the segment holds at least `bytes` (it changes size in steps
-#               of an eighth of its MPU region).  Made on the first call; then
-#               resized where it lies when it can be, else moved: a new block,
-#               the old contents copied (as many bytes as both sizes hold),
-#               the old block freed.  Returns its address, which is where it
-#               is from now on; new memory reads as zeros.  Shrinking never
-#               moves it.
-#   bytes = 0   frees it; returns 0.
-#   reach       how large it may become (at most 64 MB): the block is placed
-#               where the alignment allows it to grow that far in place, and
-#               the room behind it is asked to be kept free (mm/parena.ad),
-#               as a growing program's block is.  A segment of at most
-#               PROC_SEG_FAST bytes goes to on-chip RAM first, where there is
-#               room (without asking for room behind it), then to the board's
-#               external RAM, where it can grow: on the Teensy a Python heap
-#               of up to 256 KB stays in OCRAM (cached, about 10 times the
-#               speed of PSRAM when the data cache misses), and a larger one
-#               moves to PSRAM.
+# piece(op, a, b, c), system call 533:
+#   0  new      a bytes, placed where it can grow to b bytes in place when
+#               there is such a place (the room behind it is asked to be
+#               kept, as a growing program's).  At most PROC_SEG_FAST bytes:
+#               on-chip RAM first, else the board's external RAM first.
+#               Returns its address; it reads as zeros.  c, when not 0, is
+#               the least that will do: where no gap holds a bytes, half
+#               of them, and half again down to c (a heap that takes more
+#               than it needs yet; only the refusal of c counts as one in
+#               /proc/meminfo's ProgArenaFailed).  Its size: op 2.
+#   1  resize   the piece at address a made to hold b bytes WHERE IT LIES
+#               (it never moves): the new size, or -ENOMEM with the piece as
+#               it was when the memory behind it is taken or its address
+#               does not suit the larger MPU region.  b = 0 frees it (0).
+#   2  size     the bytes of the piece at a; a = 0: how many more pieces
+#               this process can have.
+#   3  move     the piece at a (0: a new one) made to hold b bytes, where it
+#               lies when that can be, else MOVED: a new block, the contents
+#               copied (as many bytes as both sizes hold), the old block
+#               freed.  c is how large it may become (placement, as b of
+#               new).  Returns its address.  Shrinking never moves it.
+# Sizes are in steps of an eighth of the piece's MPU region, as a block's;
+# 64 MB at most.  -ENOMEM: no memory, or every piece of the process is in
+# use; -EINVAL: no piece at that address, a size over 64 MB; -ENOSYS: the
+# board has no MPU region for pieces.
 #
-# -ENOMEM when there is no memory (the old segment is then unchanged),
-# -EINVAL for sizes over 64 MB, -ENOSYS on a board without an MPU region for
-# it.  One segment a process: its threads and a vfork child (until it execs)
-# share it, as they share the block; a call that moves it must not race
-# another thread using it.  exec frees it (the new program has none); so
-# does the end of the process.  /proc/<pid>/mem reads it; /proc/blocks
-# lists it as a line of its own.
+# The threads of a process and a vfork child (until it execs) run on the
+# process's pieces as on its block: a call by any of them changes them for
+# all (they point at one PieceSet).  A call that moves a piece must not
+# race another thread using it.  exec frees the caller's own pieces (the
+# new program starts with none); so does the end of the process.  System
+# calls take addresses in them (kernel/uaccess.ad), /proc/<pid>/mem reads
+# them, /proc/blocks lists each on a line of its own.
+#
+# seg(bytes, reach), system call 530, is the older call for ONE such piece
+# that may move, "the second segment": move with the kernel remembering the
+# address (the shell's Python engine, adderc's tables).  It takes one of
+# the process's pieces while it exists.
 proc_segs: uint64 = 0               # calls that made, resized or freed a segment
 PROC_SEG_FAST: uint32 = 262144      # unchecked: this kernel's choice (about a third of the Teensy's 704 KB arena)
 proc_seg_moves: uint64 = 0          # ... of them, resizes that moved it
+proc_pieces: uint64 = 0             # pieces made (piece: new, and move of a new one)
+proc_piece_frees: uint64 = 0        # ... and given back by their process while it ran
+PROC_PIECE_MAX: uint64 = 0x4000000  # 64 MB
 
 
-def _seg_set(o: Ptr[Thread], t: Ptr[Thread], base: uint64, size: uint32, rsize: uint32, k: uint32):
-    # The owner's segment is now [base, base+size) under a region of rsize,
-    # k eighths: every thread that runs on that memory learns it.
-    rb: uint32 = 0
-    ra: uint32 = 0
-    lo: uint32 = 0
-    hi: uint32 = 0
-    if base != 0:
-        lo = cast[uint32](base)
-        hi = lo + size
-        rb = mpu_seg_rbar(lo)
-        ra = mpu_seg_rasr(rsize, k)
+# The PieceSet of the process whose memory owner is `o`, made if it has
+# none yet; every thread that runs on that memory learns it.  0: no memory.
+def _pset(o: Ptr[Thread], t: Ptr[Thread]) -> Ptr[PieceSet]:
+    if o[0].mpu.pcs != 0:
+        return cast[Ptr[PieceSet]](o[0].mpu.pcs)
+    ps: uint64 = kmalloc_c(60, KC_PROC)
+    if ps == 0:
+        return cast[Ptr[PieceSet]](0)
+    rt_memset(ps, 0, 60)
     irq: uint32 = cpu_irq_save()
-    o[0].seg_base = base
     j: uint32 = 0
     while j < THREAD_MAX:
         c: Ptr[Thread] = &threads[j]
         if c == o or (c[0].state != T_UNUSED and (c[0].flags & TF_THREAD) != 0 and c[0].pid == o[0].pid) or (c == t and (t[0].flags & TF_THREAD) == 0):
-            c[0].seg_lo = lo
-            c[0].seg_hi = hi
-            c[0].mpu.srbar = rb
-            c[0].mpu.srasr = ra
+            c[0].mpu.pcs = ps
         j = j + 1
-    sched_mpu_apply(cast[uint64](t))
     cpu_irq_restore(irq)
+    return cast[Ptr[PieceSet]](ps)
+
+
+# Slot i of the set is now [lo, lo+size) under a region of rsize, k eighths
+# (size 0: empty), for every thread at once.
+def _pc_set(ps: Ptr[PieceSet], i: uint32, lo: uint32, size: uint32, rsize: uint32, k: uint32):
+    irq: uint32 = cpu_irq_save()
+    if size == 0:
+        ps[0].rasr[i] = 0
+        ps[0].lo[i] = 0
+        ps[0].hi[i] = 0
+    else:
+        ps[0].rasr[i] = 0
+        ps[0].lo[i] = lo
+        ps[0].hi[i] = lo + size
+        ps[0].rasr[i] = mpu_piece_rasr(rsize, k)
+    sched_mpu_apply(cast[uint64](current_thread()))
+    cpu_irq_restore(irq)
+
+
+# The slot of the piece at `addr`, or MPU_PIECES.
+def _pc_find(ps: Ptr[PieceSet], addr: uint64) -> uint32:
+    i: uint32 = 0
+    if ps == cast[Ptr[PieceSet]](0) or addr == 0:
+        return MPU_PIECES
+    while i < mpu_pc_n:
+        if ps[0].rasr[i] != 0 and cast[uint64](ps[0].lo[i]) == addr:
+            return i
+        i = i + 1
+    return MPU_PIECES
+
+
+def _pc_free_slots(ps: Ptr[PieceSet]) -> uint32:
+    if ps == cast[Ptr[PieceSet]](0):
+        return mpu_pc_n
+    n: uint32 = 0
+    i: uint32 = 0
+    while i < mpu_pc_n:
+        if ps[0].rasr[i] == 0:
+            n = n + 1
+        i = i + 1
+    return n
+
+
+# A block for a piece of bsize bytes under a region of rsize that may grow
+# to `reach`: small ones on-chip first, the rest in the external RAM first.
+# First where it can grow that far, or as far as the alignment allows, in
+# either range; then the first gap that holds it.  Finding none is counted
+# as a refusal (mm/parena.ad pa_n_fail) only with quiet = 0.
+def proc_piece_place(bsize: uint32, rsize: uint32, reach: uint32, quiet: uint32) -> uint64:
+    flags: uint32 = PROG_EXTMEM
+    if bsize <= PROC_SEG_FAST:
+        flags = PROG_FASTMEM
+    where: uint32 = _place(bsize, reach, flags)
+    base: uint64 = 0
+    if reach > bsize:
+        k: uint32 = 0
+        al: uint32 = _region_for(reach, &k)
+        while al > rsize and base == 0:
+            part: uint32 = reach
+            if part > al:
+                part = al
+            base = palloc_reach(cast[uint64](bsize), cast[uint64](al), cast[uint64](part), where)
+            if base != 0:
+                preserve(base, cast[uint64](part))
+            al = al >> 1
+    if base == 0 and quiet != 0:
+        base = parena_alloc_try(cast[uint64](bsize), cast[uint64](rsize), where)
+    if base == 0 and quiet == 0:
+        base = palloc_in(cast[uint64](bsize), cast[uint64](rsize), where)
+    return base
+
+
+# Resize the piece in slot i where it lies.  0, or -1 with nothing changed.
+def _pc_resize(ps: Ptr[PieceSet], i: uint32, bytes: uint32) -> int32:
+    k: uint32 = 0
+    rsize: uint32 = _region_for(bytes, &k)
+    bsize: uint32 = (rsize / 8) * k
+    lo: uint32 = ps[0].lo[i]
+    osize: uint32 = ps[0].hi[i] - lo
+    if bsize == osize:
+        return 0
+    if (lo & (rsize - 1)) != 0 or parena_resize_try(cast[uint64](lo), cast[uint64](bsize)) != 0:
+        return -1                   # (not counted as a refusal: the caller moves it or takes another)
+    if bsize > osize:
+        rt_memset(cast[uint64](lo + osize), 0, cast[uint64](bsize - osize))
+    _pc_set(ps, i, lo, bsize, rsize, k)
+    return 0
+
+
+# move (and new): see above.  `seg` = 1: the second segment's placement
+# (a small one on-chip without a reserve behind it, as before pieces);
+# 2: a quiet try (proc_piece_place).
+def _pc_move(o: Ptr[Thread], t: Ptr[Thread], addr: uint64, bytes: uint64, reach: uint64, seg: uint32) -> int64:
+    if bytes == 0 or bytes > PROC_PIECE_MAX or reach > PROC_PIECE_MAX:
+        return cast[int64](_fail(EINVAL, "piece: a size of 0 or over 64 MB"))
+    if reach < bytes:
+        reach = bytes
+    ps: Ptr[PieceSet] = _pset(o, t)
+    if ps == cast[Ptr[PieceSet]](0):
+        return cast[int64](_fail(ENOMEM, "piece: out of kernel memory"))
+    i: uint32 = MPU_PIECES
+    if addr != 0:
+        i = _pc_find(ps, addr)
+        if i == MPU_PIECES:
+            return cast[int64](_fail(EINVAL, "piece: no piece at that address"))
+        if _pc_resize(ps, i, cast[uint32](bytes)) == 0:
+            return cast[int64](addr)
+    k: uint32 = 0
+    rsize: uint32 = _region_for(cast[uint32](bytes), &k)
+    bsize: uint32 = (rsize / 8) * k
+    j: uint32 = i
+    if j == MPU_PIECES:
+        j = 0
+        while j < mpu_pc_n and ps[0].rasr[j] != 0:
+            j = j + 1
+        if j >= mpu_pc_n:
+            return cast[int64](_fail(ENOMEM, "piece: every piece this process can have is in use"))
+    nb: uint64 = 0
+    if seg == 1:
+        # the second segment, placed as it was before pieces
+        if bsize <= PROC_SEG_FAST:
+            nb = palloc_in(cast[uint64](bsize), cast[uint64](rsize), PA_FAST_ONLY)
+        if nb == 0:
+            nb = _block_alloc(bsize, rsize, cast[uint32](reach), PROG_EXTMEM)
+    else:
+        nb = proc_piece_place(bsize, rsize, cast[uint32](reach), seg >> 1)
+    if nb == 0:
+        return cast[int64](_fail(ENOMEM, "piece: out of program memory"))
+    keep: uint32 = 0
+    if i != MPU_PIECES:
+        keep = ps[0].hi[i] - ps[0].lo[i]
+        if keep > bsize:
+            keep = bsize
+        rt_memcpy(nb, addr, cast[uint64](keep))
+    rt_memset(nb + cast[uint64](keep), 0, cast[uint64](bsize - keep))
+    _pc_set(ps, j, cast[uint32](nb), bsize, rsize, k)
+    if i != MPU_PIECES:
+        pfree(addr)
+        proc_seg_moves = proc_seg_moves + 1
+    else:
+        proc_pieces = proc_pieces + 1
+    return cast[int64](nb)
+
+
+# Everything a PieceSet holds given back, and the set (exec; the end of a
+# process does the same in kernel/sched/core.ad _proc_release).
+def _pieces_free(pcs: uint64):
+    ps: Ptr[PieceSet] = cast[Ptr[PieceSet]](pcs)
+    i: uint32 = 0
+    while i < MPU_PIECES:
+        if ps[0].rasr[i] != 0:
+            pfree(cast[uint64](ps[0].lo[i]))
+        i = i + 1
+    kfree(pcs)
+
+
+def proc_piece(op: uint64, a: uint64, b: uint64, c: uint64) -> int64:
+    t: Ptr[Thread] = current_thread()
+    if (t[0].flags & TF_PROC) == 0:
+        return cast[int64](_fail(EINVAL, "piece: only a process has memory"))
+    o: Ptr[Thread] = _mem_owner(t)
+    if o == cast[Ptr[Thread]](0):
+        return cast[int64](_fail(EINVAL, "piece: no block"))
+    if mpu_pc_n == 0:
+        return cast[int64](_fail(ENOSYS, "piece: no MPU region for pieces on this board"))
+    ps: Ptr[PieceSet] = cast[Ptr[PieceSet]](o[0].mpu.pcs)
+    if op != 2 and (op != 1 or b != 0) and ustat_brk(1, 2) != 0:      # the instrumented kernel's switch; never in an ordinary build
+        return cast[int64](_fail(ENOMEM, "piece: out of program memory"))
+    if op == 0:
+        while c != 0 and a > c:
+            q: int64 = _pc_move(o, t, 0, a, b, 2)
+            if q != cast[int64](ENOMEM) or _pc_free_slots(cast[Ptr[PieceSet]](o[0].mpu.pcs)) == 0:
+                return q
+            a = a / 2
+            if a < c:
+                a = c
+        return _pc_move(o, t, 0, a, b, 0)
+    if op == 2 and a == 0:
+        return cast[int64](_pc_free_slots(ps))
+    if op == 3 and a == 0:
+        return _pc_move(o, t, 0, b, c, 0)
+    i: uint32 = _pc_find(ps, a)
+    if i == MPU_PIECES or op > 3 or a == o[0].seg_base:
+        return cast[int64](_fail(EINVAL, "piece: no piece at that address"))
+    if op == 2:
+        return cast[int64](ps[0].hi[i] - ps[0].lo[i])
+    if op == 3:
+        return _pc_move(o, t, a, b, c, 0)
+    if b == 0:
+        _pc_set(ps, i, 0, 0, 0, 0)
+        pfree(a)
+        proc_piece_frees = proc_piece_frees + 1
+        return 0
+    if b > PROC_PIECE_MAX:
+        return cast[int64](_fail(EINVAL, "piece: a size over 64 MB"))
+    if _pc_resize(ps, i, cast[uint32](b)) != 0:
+        return cast[int64](_fail(ENOMEM, "piece: it cannot grow where it lies"))
+    return cast[int64](ps[0].hi[i] - ps[0].lo[i])
 
 
 def proc_seg(bytes: uint64, reach: uint64) -> int64:
@@ -454,52 +668,26 @@ def proc_seg(bytes: uint64, reach: uint64) -> int64:
     o: Ptr[Thread] = _mem_owner(t)
     if o == cast[Ptr[Thread]](0):
         return cast[int64](_fail(EINVAL, "seg: no block"))
-    if mpu_seg_rn == 0:
+    if mpu_pc_n == 0:
         return cast[int64](_fail(ENOSYS, "seg: no MPU region for a second segment on this board"))
     old: uint64 = o[0].seg_base
-    osize: uint32 = o[0].seg_hi - o[0].seg_lo
     if bytes == 0:
         if old != 0:
-            _seg_set(o, t, 0, 0, 0, 0)
+            ps: Ptr[PieceSet] = cast[Ptr[PieceSet]](o[0].mpu.pcs)
+            _pc_set(ps, _pc_find(ps, old), 0, 0, 0, 0)
+            o[0].seg_base = 0
             pfree(old)
             proc_segs = proc_segs + 1
         return 0
-    if bytes > 0x4000000 or reach > 0x4000000:
+    if bytes > PROC_PIECE_MAX or reach > PROC_PIECE_MAX:
         return cast[int64](_fail(EINVAL, "seg: larger than 64 MB"))
-    if reach < bytes:
-        reach = bytes
-    k: uint32 = 0
-    rsize: uint32 = _region_for(cast[uint32](bytes), &k)
-    bsize: uint32 = (rsize / 8) * k
-    if old != 0:
-        if bsize == osize:
-            return cast[int64](old)
-        if (old & cast[uint64](rsize - 1)) == 0 and presize(old, cast[uint64](bsize)) == 0:
-            if bsize > osize:
-                rt_memset(old + cast[uint64](osize), 0, cast[uint64](bsize - osize))
-            _seg_set(o, t, old, bsize, rsize, k)
-            proc_segs = proc_segs + 1
-            return cast[int64](old)
-    nb: uint64 = 0
-    if bsize <= PROC_SEG_FAST:
-        nb = palloc_in(cast[uint64](bsize), cast[uint64](rsize), PA_FAST_ONLY)
-    if nb == 0:
-        nb = _block_alloc(bsize, rsize, cast[uint32](reach), PROG_EXTMEM)
-    if nb == 0:
-        return cast[int64](_fail(ENOMEM, "seg: out of program memory"))
-    keep: uint32 = 0
-    if old != 0:
-        keep = osize
-        if keep > bsize:
-            keep = bsize
-        rt_memcpy(nb, old, cast[uint64](keep))
-    rt_memset(nb + cast[uint64](keep), 0, cast[uint64](bsize - keep))
-    _seg_set(o, t, nb, bsize, rsize, k)
-    if old != 0:
-        pfree(old)
-        proc_seg_moves = proc_seg_moves + 1
-    proc_segs = proc_segs + 1
-    return cast[int64](nb)
+    r: int64 = _pc_move(o, t, old, bytes, reach, 1)
+    if r > 0:
+        if old == 0:
+            proc_pieces = proc_pieces - 1
+        o[0].seg_base = cast[uint64](r)
+        proc_segs = proc_segs + 1
+    return r
 
 
 # Load the program at `path` into a new block.  Runs in the caller's context
@@ -1023,14 +1211,13 @@ def proc_exec(path: Ptr[uint8], argv: uint64, envp: uint64) -> int32:
     # Point of no return.  From here the caller's old memory is not touched
     # again: the path and the arguments have been copied.
     old: uint64 = t[0].mem_base
-    oseg: uint64 = t[0].seg_base         # its second segment, if it owns one (a vfork child only borrows)
+    ops: uint64 = 0                      # its pieces, if it owns them (a vfork child only borrows)
+    if old != 0:
+        ops = t[0].mpu.pcs
     irq: uint32 = cpu_irq_save()
     _adopt(t, &img)
     t[0].seg_base = 0
-    t[0].seg_lo = 0
-    t[0].seg_hi = 0
-    t[0].mpu.srbar = 0
-    t[0].mpu.srasr = 0
+    t[0].mpu.pcs = 0
     t[0].usp = frame                    # svc #1 returns through this frame
     t[0].svc_exc = 0xFFFFFFFD           # thread mode, process stack, no FP context
     t[0].svc_ctrl = 1
@@ -1068,8 +1255,8 @@ def proc_exec(path: Ptr[uint8], argv: uint64, envp: uint64) -> int32:
     thread_set_name(t, &name[0])
     if old != 0:
         pfree(old)
-    if oseg != 0:
-        pfree(oseg)
+    if ops != 0:
+        _pieces_free(ops)
     proc_execs = proc_execs + 1
     if par != cast[Ptr[Thread]](0):
         # wait for the parent to give up the processor
@@ -1158,10 +1345,7 @@ def proc_rfork(flags: uint32) -> int32:
     c[0].mem_hi = p[0].mem_hi
     c[0].mpu.rbar = p[0].mpu.rbar
     c[0].mpu.rasr = p[0].mpu.rasr
-    c[0].seg_lo = p[0].seg_lo            # and its second segment (never freed by the child)
-    c[0].seg_hi = p[0].seg_hi
-    c[0].mpu.srbar = p[0].mpu.srbar
-    c[0].mpu.srasr = p[0].mpu.srasr
+    c[0].mpu.pcs = p[0].mpu.pcs          # and its pieces (never freed by the child)
     c[0].stack_top = p[0].stack_top
     c[0].ulo = p[0].ulo
     c[0].uhi = p[0].uhi

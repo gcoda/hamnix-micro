@@ -116,7 +116,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                     hb = hmicro_heap(ncap)
                 if hb != 0:
                     nb: Ptr[uint8] = cast[Ptr[uint8]](hb)
-                    if cast[uint64](buf) != hb:
+                    if buf == cast[Ptr[uint8]](&first_buf[0]):      # (a heap that grew keeps what it held, also when it moved)
                         ci: uint64 = 0
                         while ci < total:
                             nb[ci] = buf[ci]

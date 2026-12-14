@@ -39,6 +39,10 @@ extern def hmicro_test_exec_dirty(path: Ptr[uint8], argv: Ptr[uint64]) -> int64
 extern def hmicro_syscall(nr: uint64, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uint64, a5: uint64) -> int64
 extern def hmicro_seg(bytes: uint64, reach: uint64) -> int64
 extern def hmicro_ticks_us() -> uint64
+extern def hmicro_alloc(bytes: uint64) -> uint64
+extern def hmicro_free(p: uint64)
+extern def hmicro_alloc_stat(what: uint32) -> uint64
+extern def hmicro_piece(op: uint64, a: uint64, b: uint64, c: uint64) -> int64
 
 counter: uint64 = 1000              # initialised data
 zeroed: Array[64, uint32]           # bss
@@ -174,9 +178,14 @@ def t_heap() -> int32:
         c: int64 = sys_mmap(0, 500, 3, 0x22, -1, 0)
         if c == a:
             r = r | 8                   # the freed block is used again
-    # more than the heap holds
-    if sys_mmap(0, 1000000, 3, 0x22, -1, 0) == -12:
-        r = r | 16
+    # more than the static heap holds: from a piece (the chain); more than
+    # any memory: refused
+    m: int64 = sys_mmap(0, 1000000, 3, 0x22, -1, 0)
+    if m > 0:
+        pm: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](m))
+        pm[999999] = 5
+        if pm[0] == 0 and sys_munmap(cast[uint64](m), 0) == 0 and sys_mmap(0, 0x8000000, 3, 0x22, -1, 0) == -12:
+            r = r | 16
     return r
 
 
@@ -295,6 +304,176 @@ def t_seg() -> int32:
     if gone != 0:
         puts("seg: gone from /proc/blocks\n")
     return 0
+
+
+# The allocator's chain (user/rt/rt.ad sys_mmap; docs/handbook.md 5.3c):
+# megabytes for a program whose block is some kilobytes, in pieces from the
+# kernel.  wall = 1: first a child process is started, which the arena puts
+# right behind this one, and the block is shown not to grow.  One line per
+# check.
+def _blocks_pieces() -> int32:
+    # how many "(piece)" lines /proc/blocks has
+    bl: Array[2048, uint8]
+    bf: int32 = sys_open("/proc/blocks")
+    n: int64 = sys_read(bf, &bl[0], 2047)
+    sys_close(bf)
+    k: int64 = 0
+    c: int32 = 0
+    while k + 4 < n:
+        if bl[k] == 0x28 and bl[k + 1] == 0x70 and bl[k + 2] == 0x69 and bl[k + 3] == 0x65:
+            c = c + 1
+        k = k + 1
+    return c
+
+
+def put_dec(v: uint64):
+    d: Array[24, uint8]
+    i: uint32 = 24
+    while True:
+        i = i - 1
+        d[i] = cast[uint8](48 + v % 10)
+        v = v / 10
+        if v == 0:
+            break
+    sys_write(1, &d[i], cast[uint64](24 - i))
+
+
+CHAIN_MAX: uint64 = 30
+chain_p: Array[30, uint64]
+
+
+# small = 1: 80 KB in 2 allocations and one of 60 KB (a board whose
+# whole arena is 704 KB); else 3 MB in 30 and one of 3 MB.
+def t_chain(wall: uint32, small: uint32) -> int32:
+    CHAIN_N: uint64 = CHAIN_MAX
+    one_n: uint64 = 3000000
+    asz: uint64 = 100000
+    if small != 0:
+        CHAIN_N = 2
+        asz = 40000
+        one_n = 60000
+    e0: int64 = hmicro_syscall(521, 0, 0, 0, 0, 0, 0)
+    p0: int32 = _blocks_pieces()        # other processes' pieces
+    good: int32 = 0                     # checks that held (a line each)
+    pid: int32 = 0
+    if wall != 0:
+        child_argv[0] = cast[uint64]("/bin/ptest")
+        child_argv[1] = cast[uint64]("keep")
+        child_argv[2] = 0
+        pid = sys_rfork(0x00D)
+        if pid == 0:
+            sys_execve_env("/bin/ptest", &child_argv[0], cast[Ptr[uint64]](0))
+            sys_exit(127)
+        # (the system call itself: hmicro_brk would make this program, not
+        # the allocator, the master of the block's end)
+        g: int64 = hmicro_syscall(521, cast[uint64](e0) + 1048576 - 786432 * cast[uint64](small), 1, 0, 0, 0, 0)
+        if g == -12:
+            puts("chain: the block cannot grow: the memory behind it is taken\n")
+            good = good + 1
+        else:
+            hmicro_syscall(521, cast[uint64](e0), 0, 0, 0, 0, 0)
+            puts("chain: the block could grow\n")
+    i: uint64 = 0
+    got: uint64 = 0
+    while i < CHAIN_N:
+        chain_p[i] = hmicro_alloc(asz)
+        if chain_p[i] != 0:
+            q: Ptr[uint32] = cast[Ptr[uint32]](chain_p[i])
+            q[0] = cast[uint32](0xC0DE0000 + i)
+            q[asz / 4 - 1] = cast[uint32](0xFACE0000 + i)
+            got = got + 1
+        i = i + 1
+    puts("chain: ")
+    put_dec(got * asz)
+    puts(" bytes in ")
+    put_dec(got)
+    puts(" allocations\n")
+    bad: uint32 = 0
+    out: uint32 = 0
+    i = 0
+    while i < CHAIN_N:
+        if chain_p[i] != 0:
+            q2: Ptr[uint32] = cast[Ptr[uint32]](chain_p[i])
+            if q2[0] != cast[uint32](0xC0DE0000 + i) or q2[asz / 4 - 1] != cast[uint32](0xFACE0000 + i) or q2[1] != 0:
+                bad = bad + 1
+            if chain_p[i] < cast[uint64](e0) - 0x100000 or chain_p[i] >= cast[uint64](e0):
+                out = out + 1
+        i = i + 1
+    if bad == 0 and got != 0:
+        puts("chain: every allocation holds what was written, the rest zeros\n")
+        good = good + 1
+    if out != 0 and _blocks_pieces() > p0 and hmicro_alloc_stat(2) != 0:
+        puts("chain: allocations outside the block, in pieces /proc/blocks lists\n")
+        good = good + 1
+    puts("chain: parts ")
+    put_dec(hmicro_alloc_stat(0))
+    puts(" bytes ")
+    put_dec(hmicro_alloc_stat(1))
+    puts(" pieces taken ")
+    put_dec(hmicro_alloc_stat(2))
+    puts("\n")
+    if chain_p[CHAIN_N - 1] != 0:
+        msg: Ptr[uint8] = "chain: a system call takes a piece's bytes\n"
+        m: Ptr[uint8] = cast[Ptr[uint8]](chain_p[CHAIN_N - 1] + 8)
+        j: uint64 = 0
+        while msg[j] != 0:
+            m[j] = msg[j]
+            j = j + 1
+        if sys_write(1, m, j) == cast[int64](j):
+            good = good + 1
+    i = 0
+    while i < CHAIN_N:
+        hmicro_free(chain_p[i])
+        i = i + 1
+    if hmicro_alloc_stat(2) != 0 and hmicro_alloc_stat(3) == hmicro_alloc_stat(2) and _blocks_pieces() == p0 and hmicro_alloc_stat(0) == 1:
+        puts("chain: all freed: every piece went back to the kernel\n")
+        good = good + 1
+    one: uint64 = hmicro_alloc(one_n)
+    if one != 0:
+        o: Ptr[uint8] = cast[Ptr[uint8]](one)
+        o[one_n - 1] = 1
+        if o[0] == 0 and _blocks_pieces() == p0 + 1:
+            puts("chain: one allocation of ")
+            put_dec(one_n)
+            puts(" bytes, one piece\n")
+            good = good + 1
+        hmicro_free(one)
+    if hmicro_alloc(60000000) == 0 and hmicro_alloc(0x8000000) == 0:
+        puts("chain: more than the arena holds is refused\n")
+        good = good + 1
+    small: uint64 = hmicro_alloc(64)
+    if small != 0 and _blocks_pieces() <= p0 + 1:
+        puts("chain: and the allocator goes on\n")
+        good = good + 1
+    hmicro_free(small)
+    if pid > 0:
+        cp: Array[32, uint8]
+        k: uint32 = 0
+        pre: Ptr[uint8] = "/proc/"
+        while pre[k] != 0:
+            cp[k] = pre[k]
+            k = k + 1
+        dv: uint32 = 10000
+        v: uint32 = cast[uint32](pid)
+        while dv > 0:
+            if v >= dv or dv == 1:
+                cp[k] = cast[uint8](48 + (v / dv) % 10)
+                k = k + 1
+            dv = dv / 10
+        suf: Ptr[uint8] = "/ctl"
+        j2: uint32 = 0
+        while suf[j2] != 0:
+            cp[k] = suf[j2]
+            k = k + 1
+            j2 = j2 + 1
+        cp[k] = 0
+        cf: int32 = sys_open_write(&cp[0])
+        sys_write(cf, "kill", 4)
+        sys_close(cf)
+        sys_waitpid(pid)
+    if got == CHAIN_N and good == 7 + cast[int32](wall):
+        return 0
+    return 100 + good
 
 
 def t_forkfail() -> int32:
@@ -857,6 +1036,80 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         return t_seg()
     if seq(cmd, "ticks") != 0:
         return t_ticks()
+    if seq(cmd, "chain") != 0:
+        return t_chain(0, seq(arg, "small"))
+    if seq(cmd, "wall") != 0:
+        return t_chain(1, seq(arg, "small"))
+    if seq(cmd, "abench") != 0:
+        # the allocator's speed: 20,000 rounds of three allocations and
+        # three frees in the static heap; microseconds (in QEMU with
+        # -icount shift=0: thousands of instructions)
+        t0: uint64 = hmicro_ticks_us()
+        rr: uint32 = 0
+        while rr < 20000:
+            b1: int64 = sys_mmap(0, 100, 3, 0x22, -1, 0)
+            b2: int64 = sys_mmap(0, 200, 3, 0x22, -1, 0)
+            b3: int64 = sys_mmap(0, 50, 3, 0x22, -1, 0)
+            sys_munmap(cast[uint64](b2), 0)
+            sys_munmap(cast[uint64](b1), 0)
+            sys_munmap(cast[uint64](b3), 0)
+            rr = rr + 1
+        puts("abench: ")
+        put_dec(hmicro_ticks_us() - t0)
+        puts(" us\n")
+        return 0
+    if seq(cmd, "guard") != 0:
+        # a piece of this process is not another's: a child (its own
+        # program, its own block) reads the piece's first word and is ended
+        ga: uint64 = hmicro_alloc(2000000)
+        if ga == 0 or _blocks_pieces() == 0:
+            puts("guard: no piece\n")
+            return 1
+        cast[Ptr[uint32]](ga)[0] = 0x600DF00D
+        hx: Array[12, uint8]
+        hi: uint32 = 0
+        while hi < 8:
+            hn: uint64 = (ga >> cast[uint64](28 - hi * 4)) & 15
+            if hn < 10:
+                hx[hi] = cast[uint8](48 + hn)
+            else:
+                hx[hi] = cast[uint8](87 + hn)
+            hi = hi + 1
+        hx[8] = 0
+        child_argv[0] = cast[uint64]("/bin/ptest")
+        child_argv[1] = cast[uint64]("peek")
+        child_argv[2] = cast[uint64](&hx[0])
+        child_argv[3] = 0
+        gp: int32 = sys_rfork(0x00D)
+        if gp == 0:
+            sys_execve_env("/bin/ptest", &child_argv[0], cast[Ptr[uint64]](0))
+            sys_exit(127)
+        gc: int64 = sys_waitpid(gp)
+        if gc == 139 and cast[Ptr[uint32]](ga)[0] == 0x600DF00D:
+            puts("guard: another process reading the piece was ended (139); the piece is as it was\n")
+            return 0
+        return 2
+    if seq(cmd, "leak") != 0:
+        # ends holding memory in pieces: the kernel gives them back
+        if hmicro_alloc(2000000) != 0 and _blocks_pieces() >= 1:
+            puts("leak: ending with 2 MB in a piece\n")
+        return 0
+    if seq(cmd, "pieces") != 0:
+        puts("pieces: ")
+        put_dec(cast[uint64](_blocks_pieces()))
+        puts(" in /proc/blocks\n")
+        return 0
+    if seq(cmd, "keep") != 0:
+        # a piece of its own, its address said, held until it is killed
+        ha: uint64 = 0
+        if seq(arg, "piece") != 0:
+            ha = hmicro_alloc(200000)
+            cast[Ptr[uint32]](ha)[0] = 0x600DF00D
+            puts("keep: piece at ")
+            put_hex(ha)
+            puts("\n")
+        sys_sleep_ms(600000)
+        return 62
     if seq(cmd, "segfree") != 0:
         # a freed segment is not ours any more: this faults
         sa: int64 = hmicro_seg(4096, 0)

@@ -354,13 +354,13 @@ peripherals. Unprivileged code can touch only what a region grants.
 | 4 | while a process runs, on a board that runs programs from flash: the `/bin` window (off on the other boards) | read, execute | read, execute | the code of every program in the ROM table |
 | 4 | while an in-image user thread runs: the shared user arena | read/write | read/write | test image only |
 | 5 | the current process's block | read/write/execute | read/write/execute | the one thing a process can write |
-| 6 | 1 KB at the bottom of an in-image user thread's stack | none | none | stack guard (test image only) |
+| 6 | 1 KB at the bottom of an in-image user thread's stack, or the guard at the bottom of a process thread's stack; region 15 instead on a core with 16 regions, so that the guard also wins inside a piece | none | none | stack guard |
 | 7 | 1 KB at the bottom of the current thread's kernel stack | none | none | stack guard |
 | 8+ | whatever a 16-region board adds (`board_mpu_extra`) | | | the Teensy covers unanswered address ranges |
-| S | the current process's second segment, if it has one (section 5.3a); S is 10 on a 16-region board whose programs run from flash (region 4 is the `/bin` window there), else 4 | read/write | read/write, never executed | a heap that outgrows the block |
+| P | the current process's pieces (sections 5.3a, 5.3c), each its own region, off when the slot is empty: regions 10 to 14 on a core with 16 regions (five pieces a process), region 4 on a core with 8 whose programs do not run from flash (one piece) | read/write | read/write, never executed | a heap that outgrows the block |
 
 Regions 1 to 3 are set once (`mpu_init`). The rest depend on the thread:
-`mpu_switch` writes regions 5 to 7 (and S, or turns it off) at every
+`mpu_switch` writes regions 5 to 7 (and the pieces the process has, turning off those it has not) at every
 context switch from values precomputed when the thread was made (`MpuCtx`
 in the thread structure),
 and changes regions 0 and 4 only when the *kind* of thread changes, so a
@@ -368,7 +368,7 @@ switch costs a few register writes.
 
 Consequences:
 
-* A process can read and write **its own block and nothing else**: not
+* A process can read and write **its own block and its own pieces and nothing else**: not
   the kernel's data, not another process, not even the kernel's code. On
   the Feather it can also read and execute the `/bin` window, which holds
   every program's code and constants (all processes see all of `/bin`'s
@@ -485,6 +485,14 @@ goes to the PSRAM, where it can grow to its 448 KB, not to the slot at the
 top of OCRAM where it could not pass 192 KB; and with netd at boot the
 boot shell goes there too.
 
+Since 2026-12-14 a block that cannot grow where it lies is no longer the
+end of a program's memory: its heap goes on in **pieces** (section 5.3c).
+A `GROW_<name>` note is therefore a hint, not a requirement: it buys a
+heap in one stretch beside the program (no copy, one MPU region, and for
+the shell on the Teensy on-chip RAM), and says which RAM a large program
+should start in; a program without it, or put where the note could not be
+honoured, runs all the same.
+
 ### 5.3a A second segment
 
 A block grows only where it lies, and only as far as the memory behind it
@@ -492,9 +500,13 @@ and its alignment allow. On the Teensy the shell's block is in on-chip RAM
 (`FASTMEM`), at most 448 KB of the 704 KB, and a second shell (`hamsh
 FILE.py`) has what the first leaves: a Python program that builds a large
 dictionary ran out of heap there with 24 MB of PSRAM free. So a process
-may have **one second segment**: a block of the arena of its own, beside
-the block it was loaded into, reached by address like the first through
-its own MPU region (region S in section 5.2, read/write, never executed).
+may have **pieces**: blocks of the arena of its own, beside the block it
+was loaded into, each reached by address like the block through its own
+MPU region (the regions P in section 5.2, read/write, never executed).
+How many is the MPU's limit: **five a process on a core with 16 regions**
+(the Teensy 4.1's Cortex-M7, QEMU's `mps2-an500`), **one on a core with 8**
+(QEMU's Cortex-M4F board). The oldest kind of piece is the **second
+segment**: one piece that may move when it grows.
 
 `hmicro_seg(bytes, reach)` (system call 530, `proc_seg` in
 `kernel/proc.ad`):
@@ -516,25 +528,55 @@ its own MPU region (region S in section 5.2, read/write, never executed).
   Without a second range it comes from the one there is. (Until 2026-12-07
   every segment went to PSRAM first: the Python benchmarks b4 and b7 had
   their heaps there, 112 KB and 80 KB, with 250 KB of OCRAM free.)
-* `-ENOMEM` when there is no memory (the segment is then as it was),
-  `-EINVAL` above 64 MB, `-ENOSYS` on a board with no region for it.
+* `-ENOMEM` when there is no memory or every piece of the process is in
+  use (the segment is then as it was), `-EINVAL` above 64 MB, `-ENOSYS` on
+  a board with no region for it.
 
-What else sees it:
+`hmicro_piece(op, a, b, c)` (system call 533, `proc_piece`) is the general
+call; the segment is one of the pieces it counts:
+
+| op | | returns |
+|--|--|--|
+| 0 new | a piece of `a` bytes, placed where it can grow to `b` bytes in place when there is such a place (the room behind it is kept as a reserve, as a growing program's); of at most `PROC_SEG_FAST` bytes: on-chip RAM first, larger: external RAM first. With `c` > 0: `a` bytes, or half of them, and half again down to `c`, where no gap holds more | its address; it reads as zeros |
+| 1 resize | the piece at address `a` made `b` bytes long **where it lies**; `b` = 0 frees it | its new size; `-ENOMEM` with the piece as it was when the memory behind it is taken or its address does not suit the larger region |
+| 2 size | the piece at `a`; `a` = 0: how many more pieces this process can have | bytes; a count |
+| 3 move | the piece at `a` (0: a new one) made `b` bytes long, where it lies when that can be, else **moved** as a segment is; `c` is how large it may become | its address |
+
+Sizes are in steps of an eighth of the piece's region, as a block's; 64 MB
+at most. A piece never overlaps anything; nothing but a move (op 3, and
+`hmicro_seg`) changes an address.
+
+`/proc/meminfo`'s `ProgArenaFailed` counts what a program could not get
+at all: of an op 0 with `c` only the refusal of `c` itself (a heap that
+asks for more than it needs yet is not a failure), of op 3 only the
+refusal of a new place, and op 1 not at all (the caller moves the piece
+or takes another). `hmicro_brk_try` is `hmicro_brk` for a caller that goes
+on in a piece when the block cannot grow: its refusal is not counted
+either. The allocator and `hmicro_heap` use it.
+
+What else sees a piece (the segment and the others alike):
 
 * **Threads** of the process share it, as they share the block: a call by
-  any of them changes it for all (the kernel updates every thread's MPU
-  values in one critical section). A call that moves it must not race
-  another thread using it; the program decides who may call.
+  any of them changes it for all (the process's pieces are one table in
+  kernel memory, `PieceSet` in `kernel/mpu.ad`, 60 bytes, made with the
+  first piece; every thread of the process points at it). A call that
+  moves it must not race another thread using it; the program decides who
+  may call. A thread's stack may lie in a piece: its guard is a
+  higher-numbered region than the pieces on a core with 16 regions.
 * **rfork** (vfork): the child runs on the parent's memory, the segment
   included, until it execs or ends; a call by the child changes the
   parent's segment. The child's exec leaves the parent's segment alone.
-* **exec** frees the caller's own segment (the new program starts without
-  one). **The end of the process** frees it.
+* **exec** frees the caller's own pieces (the new program starts without
+  any). **The end of the process** frees them, however it ends.
 * **System calls** take addresses in it (`uok` in `kernel/uaccess.ad`), and
   `/proc/<pid>/mem` reads it.
 * **`/proc/blocks`** lists it on a line of its own: the process's id, the
-  segment's address and size, `ram` or `psram`, and the name followed by
-  ` (seg)`. `ps`'s memory column counts the block and the segment.
+  piece's address and size, `ram` or `psram`, and the name followed by
+  ` (piece)`, or ` (seg)` for the second segment. `ps`'s memory column
+  counts the block and the pieces.
+* **Another process** cannot touch it: its regions are programmed only
+  while a thread of the owner runs (`ptest peek` at another process's
+  piece ends with "unprivileged access violation").
 
 The shell's Python engine is the user (`pyport_mem` in
 `user/hamnix/hamsh.ad`): its region is a group of the shell's block while
@@ -651,6 +693,111 @@ four requests in ten and, through pipes on one machine, almost no time
 mount, where a request is a round trip. On the board each 8 KB message
 written into a ring or a buffer that the data cache does not hold costs
 up to 256 line fills, about 0.2 ms: to be measured there.
+### 5.3c A heap in pieces
+
+A block grows only where it lies. Until 2026-12-14 "the block cannot grow
+here" was the end of a program's memory: `hamsh: out of memory`, `sort:
+out of memory`, with megabytes free elsewhere. Now a heap that cannot grow
+in the block goes on in pieces (section 5.3a). Pointers stay real
+pointers; nothing in the language changed.
+
+**The allocator** (`sys_mmap`, `sys_munmap`; `hmicro_alloc`, `hmicro_free`
+in `user/rt/rt.ad`) keeps a chain of up to six parts:
+
+```
+part 0     in the block: the static heap (HEAP_<name>, may be none) and what
+           the block's end can be moved up by (hmicro_brk)
+parts 1-5  pieces from the kernel (one piece on a core with 8 MPU regions)
+```
+
+First fit over the parts in order; inside a part, blocks with a 16-byte
+header, 16-byte alignment, free neighbours merged: frees coalesce within a
+part, never across two. When nothing free holds a request:
+
+1. the block grows where it lies, by as much again as the heap in it (at
+   most 4 MB at a time, at least what is asked);
+2. else the newest piece grows where it lies, the same way;
+3. else a new piece is taken: at least 16 KB for the first and four times
+   that for each further one (16 KB, 64 KB, 256 KB, 1 MB, 4 MB), at least
+   as large as the whole heap so far (up to 4 MB), at least what is asked.
+   The kernel gives half of that, and half again down to what is asked,
+   where it has no gap for more. A piece is placed where it can grow to
+   four times its size in place; the last piece a process can have, where
+   it can grow furthest (on the core with one piece this is what lets a
+   heap reach megabytes).
+
+A piece whose last allocation is freed **goes back to the kernel at once**;
+the block's part does not shrink. An address never changes.
+
+**One stretch that grows** (`hmicro_heap`: `sort`, `vi`, `ls`, `cp -r`,
+`tail`, `cut`, `exportfs`): these programs' memory is one array. When the
+block cannot grow, the array moves to a piece of its own (op 3, which may
+move it again when it grows), its contents with it, and the block goes
+back to the size of the program; `hmicro_heap` returns the new address.
+
+**Limits.**
+
+* One allocation and one `hmicro_heap` array each need
+  **one free gap** of the arena at least their size (and a suitable
+  address: a piece is k/8 of a power-of-two region aligned to itself). A
+  moving array needs the old and the new gap at once.
+* **Five pieces a process** on the Teensy 4.1 and on QEMU's Cortex-M7
+  board, **one** on QEMU's Cortex-M4F board: the MPU's regions (5.2). The
+  second segment is one of them. With all in use, the newest can still
+  grow where it lies; then the allocation is refused.
+* 96 blocks in the arena in all (`PARENA_MAX`), processes and pieces
+  together.
+* The block's end has one master: the allocator, or the program itself
+  (`hmicro_brk`, `hmicro_heap`), whichever is used first; the allocator
+  then keeps to the static heap and pieces, or `hmicro_brk` answers
+  `-EBUSY`.
+* The allocator is not locked: a program with threads takes its own lock
+  around it, as `lib/thread.ad` does.
+* Memory in pieces is taken ahead of need (up to twice what is in use,
+  by the doubling) and a piece is given back only when wholly free.
+
+**What became of the `GROW` notes.** They stay, as a hint (5.3): the
+kernel still puts such a program where its block can grow that far, and
+then nothing above happens. They are no longer needed for a program to
+run.
+
+**What it costs** (measured 2026-12-14; the Teensy build unless said).
+
+* Flash: the kernel 5.6 KB; the shell 2.9 KB; each of `sort`, `vi`, `ls`,
+  `cp`, `tail`, `cut` 0.5 to 0.6 KB, `exportfs` 0.9 KB; `adderc` 9.7 KB
+  (it carries the run-time's source for the programs it compiles). A
+  program that calls neither `sys_mmap` nor `hmicro_heap` carries none of
+  it.
+* Kernel RAM: 536 bytes of static data (the arena's table went from 32 to
+  96 blocks, 768 bytes; a thread's record lost 8), and 60 bytes of kernel
+  heap for each process that has a piece, while it has one.
+* An allocation: a 16-byte header and rounding to 16 bytes, as before. In
+  QEMU's instruction count 20,000 rounds of three allocations and three
+  frees in the static heap take 20.6 million instructions where they took
+  18.7 (`ptest abench`: about 16 instructions more per call, for finding
+  the part of the chain). 3 MB in 30 allocations through pieces, with
+  every piece zeroed by the kernel, checked and given back, and 3 MB once
+  more in one: 14 million instructions.
+* The shell's benchmarks (`tests/pycompat/bench.py`, QEMU Cortex-M7,
+  millions of instructions, before / after): loop 58 / 58, arithmetic
+  58 / 58, strings 68 / 67, dictionary 90 / 90, calls 31 / 32, list 5 / 6,
+  pystone 47 / 47, classes 22 / 23: the same within the rounding. On the
+  board a shell whose arrays are in a piece in PSRAM will be slower where
+  the data cache misses; not measured (no board run).
+
+**Tests.** `ptest chain` and `ptest wall` (3 MB in 30 allocations for a
+64 KB program, with a child process behind its block; every byte checked;
+a system call given a piece's memory; all freed and every piece back with
+the kernel; one allocation of 3 MB; 60 MB refused and the allocator still
+working), `ptest guard` (a child process that reads the parent's piece
+is ended with status 139) and `ptest leak` (a process ends holding
+2 MB in a piece: none is left in `/proc/blocks`), in `make test` and `make
+test-m4` (one piece, grown in place); `ptest wall` from
+the kernel tests with the arena, the kernel heap and the thread table
+compared before and after; the kernel tests' arena of 2026-12-12 with the
+shell where the old placement put it (`pieces:` checks); in the
+Teensy-memory images (`tests/imxrt/t41mem.sh`) the chain with the PSRAM
+stand-in (3 MB) and without (80 KB of the 704 KB). Emulators only.
 
 ### 5.4 Loading a program
 
@@ -738,9 +885,10 @@ below them, so the first "return" into the process enters
 `hmicro_crt_start(argc, argv, envp)` in `user/rt/rt.ad`.
 
 A program's memory is fixed at start unless it moves the end of its block
-itself (`hmicro_brk`, section 5.3; only the shell does). `sys_mmap` inside
-a process is not a system call but the run-time handing out the heap that
-was linked into the program's bss.
+itself (`hmicro_brk`, section 5.3) or takes pieces (5.3a). `sys_mmap` inside
+a process is not a system call but the run-time's allocator, which hands
+out the heap that was linked into the program's bss and then grows it
+(5.3c).
 
 ### 5.5 Stacks
 
@@ -750,7 +898,7 @@ was linked into the program's bss.
 | fault stack: the fatal report only | static | 2 KB / 2 KB | none |
 | kernel stack of a process: its system calls run on it | kernel heap | 16 KB / 3.5 KB | lowest 1 KB, MPU region 7 |
 | kernel stack of a process's further thread (`thr_create`; `KSTACK_THREAD`) | kernel heap | 16 KB / 3.5 KB; 6 KB on the Teensy | lowest 1 KB, region 7 |
-| stack of a process's further thread (user) | the process's block (its heap, the caller's choice) | the caller's | 256 bytes, MPU region 6 |
+| stack of a process's further thread (user) | the process's block (its heap, the caller's choice) | the caller's | 256 bytes, MPU region 6 (15 on a core with 16 regions) |
 | stack of a kernel thread (`idle`, `reaper`, `init`, a board's) | kernel heap | per thread, at least 2 KB | lowest 1 KB, region 7 |
 | a process's own stack | bottom of its block | link-time; 8 KB default, 2 KB default on the Feather (measured needs: [`shell-memory.md`](shell-memory.md)) | the block's lower edge |
 
@@ -1105,7 +1253,8 @@ thread's stack from the caller, as `pthread_create` does:
 
 **The stack's guard.** When the stack starts on a multiple of 256 bytes,
 its lowest 256 bytes become a no-access MPU region (region 6, which the
-in-image test threads also use for their guards) while the thread runs. A
+in-image test threads also use for their guards; region 15 on a core with
+16 regions, above the regions of the process's pieces, section 5.2) while the thread runs. A
 thread that runs off its stack faults there (reported as a stack overflow)
 instead of writing over the heap below it; the context switch's room check
 (section 5.5) uses the guard's top. A frame larger than the guard can step
@@ -2608,6 +2757,7 @@ this board. Words instead of a letter say what the situation is.
 | `suspend` | E (time-keeping only) | E | not implemented | E; not run on the board |
 | Files in `/` (tmpfs) | E | E | E in QEMU with its sizes | E, **H** |
 | PSRAM as program memory and file data; `/proc/blocks`, `free` by pool (2026-12-03) | the arena's two ranges in the kernel tests | – | M (FlexSPI2 model: PJRC's sequence and values), E (QEMU with a stand-in below the arena: placement, flick and play running there); never on a chip | – |
+| A heap in pieces: `hmicro_piece`, the allocator's chain, `hmicro_heap` in a piece when the block cannot grow (2026-12-14) | E (five pieces a process) | E (one piece, grown in place) | E in QEMU with its memory, with and without the PSRAM stand-in; never on the board | – |
 | Data cache on, RAM write-back (2026-12-03) | – | – | M (a model of the M7's cache registers: the enable and clean sequences); never on the board | – (no cache) |
 | Programs from any file system: the board note, `/sd/bin` on `PATH`, refusal with a reason (2026-12-03) | E (the RAM-disk card) | E | E in QEMU with its memory (card, `/tmp`, installed with `cp`) | E (`/tmp`); see [`boards/feather-nrf52840.md`](boards/feather-nrf52840.md) for the board |
 | Files on flash: norfs at `/n/flash`, `/dev/flash`, `mkflashfs` | E (RAM chip model, power cuts at every write) | E | M, E since 2026-12-12 (the chip's last 252 KB: the driver and the code that programs the chip against a model of FlexSPI1 and the chip, the kit's image with `/etc` on it across restarts: [`flash.md`](flash.md) section 10); never on the board | M (QSPI register model), E (Renode with this tree's chip model), **H** with the build before the merge into 0.8 (`5ed0536`): format, persistence across resets and a reflash, 360 rewrites, a full device; a real power cut during a write not tried |
@@ -2667,7 +2817,10 @@ These follow from the design above; the README has the full list.
 * **`rfork` is vfork.** Anything where a Unix shell forks and keeps
   running shell code works only as far as that allows.
 * **A process's memory is one block**, fixed at start (unless it moves
-  its end with `brk`), readable, writable and executable throughout; its
+  its end with `brk`), readable, writable and executable throughout, and
+  at most **five pieces** beside it (one on a core with 8 MPU regions;
+  sections 5.3a, 5.3c), readable and writable; one allocation needs one
+  free gap of the program arena. Its
   threads share it, each on a stack the program gives it inside the block
   (section 6.7), guarded by 256 bytes. A thread costs a slot of the thread
   table (16 on the Feather, shared with processes) and a kernel stack from

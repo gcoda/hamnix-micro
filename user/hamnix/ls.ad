@@ -111,7 +111,9 @@ def ls_room(want: uint64) -> int32:
     if b == 0:
         ls_nomem = 1
         return 0
-    if ls_cap != 0 and cast[uint64](ls_buf) != b:
+    if ls_cap != 0 and ls_buf == cast[Ptr[uint8]](&ls_first[0]):
+        # (out of the first buffer; a heap that grew keeps what it held,
+        # also when it had to move: user/rt/rt.ad hmicro_heap)
         i: uint64 = 0
         while i < ls_cap:
             cast[Ptr[uint8]](b)[i] = ls_buf[i]

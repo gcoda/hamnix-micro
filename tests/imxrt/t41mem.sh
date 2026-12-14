@@ -152,6 +152,16 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
         # ... and the waits of 20 ms or more: sleep's 300 ms
         sh 'echo start > /proc/prof ; sleep 0.3 ; echo stop > /proc/prof ; grep wait /proc/prof'
     fi
+    # a heap in pieces (docs/handbook.md 5.3c) with the Teensy's MPU plan
+    # (regions 10 to 14) and memory: the allocator's chain with a child
+    # process behind the block, megabytes with the PSRAM, what 704 KB allow
+    # without
+    if [ "$PS" != 0 ]; then
+        sh 'ptest wall ; echo wall $status'
+    else
+        sh 'ptest wall small ; echo wall $status'
+    fi
+    sh 'echo after-pieces ; grep -c "(piece)" /proc/blocks ; grep ProgArenaFailed /proc/meminfo'
     # the kernel's clock in microseconds (system call 531): read directly
     # (ptest ticks), and through Python: two readings around a 50 ms sleep
     sh 'ptest ticks'
@@ -213,6 +223,22 @@ expect "a program on the card found by PATH (/sd/bin/seq, not in /bin)" $S '^9$'
 expect "which finds it there" $S '^/sd/bin/seq$'
 expect "a program built for another board is refused, with the reason" $S '^/sd/bin/qseq: exec: built for qemu-mps2, this is teensy41$'
 expect "... status 126" $S '^foreign status 126$'
+# a heap in pieces (docs/handbook.md 5.3c)
+if [ "$PS" != 0 ]; then
+    expect "heap in pieces: a program with a child process behind its block takes 3 MB in 30 allocations" $S '^chain: 3000000 bytes in 30 allocations$'
+    expect "heap in pieces: ... and one allocation of 3 MB" $S '^chain: one allocation of 3000000 bytes, one piece$'
+else
+    expect "heap in pieces: a program with a child process behind its block takes its allocations from pieces (80 KB in the 704 KB arena)" $S '^chain: 80000 bytes in 2 allocations$'
+    expect "heap in pieces: ... and one allocation of 60 KB" $S '^chain: one allocation of 60000 bytes, one piece$'
+fi
+expect "heap in pieces: the block could not grow" $S '^chain: the block cannot grow: the memory behind it is taken$'
+expect "heap in pieces: every check of the chain held (status 0): contents, a system call on a piece, every piece given back, too much refused" $S '^wall 0$'
+grep -A1 '^after-pieces$' $S | grep -q '^0$' && ok "heap in pieces: no piece left when the programs have ended" || bad "pieces left: $(grep -A1 '^after-pieces$' $S | tail -1)"
+if [ "$PS" != 0 ]; then
+    [ "$(grep -A2 '^after-pieces$' $S | sed -n 's/^ProgArenaFailed: *//p')" = 1 ] && ok "ProgArenaFailed counts one refusal: the 60 MB asked for on purpose (a block that cannot grow, a larger piece than there is room for: not counted)" || bad "ProgArenaFailed after the pieces: $(grep -A2 '^after-pieces$' $S | tail -1)"
+else
+    echo "[t41mem] info: without PSRAM, after the pieces: $(grep -A2 '^after-pieces$' $S | tail -1)"
+fi
 expect "system call 531 (the kernel's clock in microseconds) read directly: no error, 50 ms slept reads 45-90 ms, readings within the millisecond (ptest ticks)" $S '^ticks: ok$'
 expect "time.ticks_us() and ticks_ms() around time.sleep_ms(50): 45-90 ms apart, and they agree" $S '^slept True True$'
 expect "a file that is not a program is refused, with the reason" $S '^/sd/bin/junk: exec: not a 32-bit little-endian ELF file$'

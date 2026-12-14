@@ -26,7 +26,8 @@
 #
 # The stack: at least THR_STACK_MIN bytes, inside the caller's block,
 # 8-byte aligned.  When its start is a multiple of THR_GUARD the lowest
-# THR_GUARD bytes are made a no-access MPU region (region 6) while the
+# THR_GUARD bytes are made a no-access MPU region (kernel/mpu.ad mpu_g_rn:
+# region 6, or 15 on a core with 16 regions, above a process's pieces) while the
 # thread runs: running off the stack is a fault there, not a write into the
 # heap below it (lib/thread.ad allocates stacks that way).  A frame larger
 # than the guard can step over it, as with the kernel's own 1 KB guards.

@@ -248,6 +248,9 @@ def walk(src_len: uint64, dst_len: uint64, depth: int32) -> int32:
                     # negatives mean we can't recurse there.
                     if rc == 0 or rc == -17:
                         walk(new_src_len, new_dst_len, depth + 1)
+                        # (the heap may have moved when the level below
+                        # made it longer: user/rt/rt.ad hmicro_heap)
+                        lbuf = cast[Ptr[uint8]](hmicro_heap((cast[uint64](depth) + 1) * CP_LIST_CAP) + cast[uint64](depth) * CP_LIST_CAP)
                     else:
                         write_str(2, "cp: cannot mkdir ")
                         write_str(2, &dst_path[0])

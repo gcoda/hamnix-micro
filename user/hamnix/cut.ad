@@ -49,7 +49,7 @@ def line_room() -> int32:
     b: uint64 = hmicro_heap(n)
     if b == 0:
         return 0
-    if cast[uint64](line) != b:
+    if line == cast[Ptr[uint8]](&line_first[0]):       # (a heap that grew keeps what it held, also when it moved)
         i: uint64 = 0
         while i < line_cap:
             cast[Ptr[uint8]](b)[i] = line[i]

@@ -37,6 +37,7 @@
 # (board_xip_lo..hi), never the kernel's.  A debugger reads memory this way.
 # Read-only.
 
+from kernel.mpu import PieceSet, MPU_PIECES
 from kernel.sched.core import Thread, threads, current_thread, thread_by_tid, wq_wait, wq_wake_all, WaitQueue, THREAD_MAX, T_UNUSED, T_ZOMBIE, TF_PROC, thread_dying
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.uaccess import uok, ustr
@@ -198,7 +199,7 @@ def _tq(l: Ptr[TLine], a: uint64, len: uint64, max: uint32):
 
 
 # The calls by number: "N name " pairs.
-SYSNAMES: Ptr[uint8] = "0 putc 1 exits 2 jiffies 4 getpid 5 open 6 read 7 close 8 write 9 seek 10 exec 12 waitpid 13 create 16 dup 17 dup2 19 chdir 20 getcwd 21 unlink 22 mkdir 23 read_nb 24 yield 53 socketpair 256 rfork 257 bind 258 mount 259 unmount 260 create 261 stat 262 fstat 263 remove 265 errstr 270 notify 271 noted 275 srv_post 276 srv_open 278 fdbind 280 pipechan 281 openchan 282 nsid 285 nslabel 287 fdslot_kind 288 getuid 289 getgid 290 setuid 291 svc_publish 296 svc_ctl 297 setpgid 298 tcsetpgrp 299 waitpid_jc 302 mmap 304 munmap 308 nanosleep 324 fdslot_arg 512 thread_spawn 513 thread_join 514 rename 515 gettid 516 sleep 517 spawn 518 halt 519 open 520 suspend 521 brk 522 thr_create 523 thr_exit 524 semacquire 525 semrelease 526 tsemacquire 527 threadint 528 thr_detach 529 write_nb 530 seg 531 ticks_us 532 chmod "
+SYSNAMES: Ptr[uint8] = "0 putc 1 exits 2 jiffies 4 getpid 5 open 6 read 7 close 8 write 9 seek 10 exec 12 waitpid 13 create 16 dup 17 dup2 19 chdir 20 getcwd 21 unlink 22 mkdir 23 read_nb 24 yield 53 socketpair 256 rfork 257 bind 258 mount 259 unmount 260 create 261 stat 262 fstat 263 remove 265 errstr 270 notify 271 noted 275 srv_post 276 srv_open 278 fdbind 280 pipechan 281 openchan 282 nsid 285 nslabel 287 fdslot_kind 288 getuid 289 getgid 290 setuid 291 svc_publish 296 svc_ctl 297 setpgid 298 tcsetpgrp 299 waitpid_jc 302 mmap 304 munmap 308 nanosleep 324 fdslot_arg 512 thread_spawn 513 thread_join 514 rename 515 gettid 516 sleep 517 spawn 518 halt 519 open 520 suspend 521 brk 522 thr_create 523 thr_exit 524 semacquire 525 semrelease 526 tsemacquire 527 threadint 528 thr_detach 529 write_nb 530 seg 531 ticks_us 532 chmod 533 piece "
 
 
 def _tname(l: Ptr[TLine], nr: uint32):
@@ -305,6 +306,18 @@ def trace_sys(t: Ptr[Thread], nr: uint32, a0: uint64, a: Ptr[uint64], nargs: uin
 
 # ---------------------------------------------------------------- /proc/<pid>/mem
 
+# The end of the piece of process t that holds `a` (0: none does).
+def _piece_end(t: Ptr[Thread], a: uint64) -> uint64:
+    if t[0].mpu.pcs != 0:
+        ps: Ptr[PieceSet] = cast[Ptr[PieceSet]](t[0].mpu.pcs)
+        i: uint32 = 0
+        while i < MPU_PIECES:
+            if a >= cast[uint64](ps[0].lo[i]) and a < cast[uint64](ps[0].hi[i]):
+                return cast[uint64](ps[0].hi[i])
+            i = i + 1
+    return 0
+
+
 # Bytes of process pid's memory at address pos into buf; how many (0 past
 # what it may touch), or a negative errno.
 def mem_read(pid: uint32, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
@@ -321,8 +334,8 @@ def mem_read(pid: uint32, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
         hi: uint64 = 0
         if a >= cast[uint64](t[0].mem_lo) and a < cast[uint64](t[0].mem_hi):
             hi = cast[uint64](t[0].mem_hi)
-        elif a >= cast[uint64](t[0].seg_lo) and a < cast[uint64](t[0].seg_hi):
-            hi = cast[uint64](t[0].seg_hi)
+        elif _piece_end(t, a) != 0:
+            hi = _piece_end(t, a)
         elif a >= board_xip_lo() and a < board_xip_hi():
             hi = board_xip_hi()
         if hi == 0:
