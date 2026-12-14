@@ -851,7 +851,14 @@ state is only touched inside one. Threads block on **wait queues**
 (`wq_wait`, `wq_wake_one`, `wq_wake_all`), with an optional timeout kept
 in one sorted timer queue. `kernel/sync.ad` builds a mutex (with simple
 priority inheritance), a semaphore, a condition variable and a message
-queue from them.
+queue from them. A mutex is **handed over** at unlock: when threads wait
+for it, the one of the highest priority (the longest waiting among equals)
+owns it from that moment, and the thread that unlocked waits its turn if
+it wants it again. So a thread that locks in a loop, such as a program
+writing the card, shares the lock turn and turn about with whoever else
+wants it; before 2026-12-14 the lock was only left free, the thread that
+had unlocked took it again before a waiter of its own priority ran, and
+that waiter got nothing for as long as the loop went on.
 
 Floating-point registers never carry values from one thread to another: a
 thread with FPU state has it saved and restored, and a thread without has

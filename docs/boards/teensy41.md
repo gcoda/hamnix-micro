@@ -467,13 +467,16 @@ next boot's first commands then meet a card that is not idle.
   is under way end and keep any other from beginning
   (`kernel/block/blk.ad`, `blk_quiesce`: the block layer's lock, waited for
   3 s at most); `halt` commits `/n/card` before that. The caller goes to
-  priority 1 for it: the kernel's locks are not handed over, a program
-  that writes the card in a loop holds this one nearly all of its time and
-  takes it again at once, and a waiter of the same priority did not get it
-  in 3 s (the kernel test, `test_quiesce`, with the priority left alone).
-  The same holds for any other program that wants the card meanwhile: it
-  waits long. That is not changed here. The program button and a fault
-  cannot ask: the recovery above is for them.
+  priority 1 for it, so it is the first the lock is handed to. (When this
+  was written the kernel's locks were not handed over: a program that
+  writes the card in a loop holds this one nearly all of its time and took
+  it again at once, and a waiter of the same priority did not get it in
+  3 s; any other program that wanted the card meanwhile waited as long.
+  Since 2026-12-14 a lock goes to the longest waiter of the highest
+  priority at unlock, `kernel/sync.ad`, and such a waiter has it after the
+  one command under way: the kernel tests' `mutex: handed over` checks,
+  and `test_quiesce` passes with the priority left alone too.) The program
+  button and a fault cannot ask: the recovery above is for them.
 * **Tests** (`make test-teensy`): `sdtest` (the drivers against
   `tests/imxrt/models/usdhc_model.ad`: a card left in a multi-block write
   or read, one that hears only CMD12 there, one busy and deaf for 300 ms,

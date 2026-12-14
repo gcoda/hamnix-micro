@@ -24,8 +24,18 @@ SYNC_ENOMEM: int32 = -12
 # Not recursive.  Priority inheritance, kept simple: while a thread waits, the
 # owner runs at least at the waiter's priority; on unlock the owner drops back
 # to its base priority (even if it still holds another contended mutex -- no
-# per-mutex bookkeeping, no chains through a blocked owner).  The highest-
-# priority waiter is woken; it competes for the mutex again when it runs.
+# per-mutex bookkeeping, no chains through a blocked owner).
+#
+# Unlock hands the mutex over: when threads wait, the one of the highest
+# priority, the longest waiting among equals, owns it from that moment and
+# is woken.  (Until 2026-12-14 the mutex was only left free and the best
+# waiter woken to compete for it.  The thread that had unlocked ran on, and
+# one that locks again at once -- a program writing the card in a loop holds
+# the file system's lock nearly all of its time -- had the mutex back before
+# a waiter of its own priority ran at all: that waiter found it taken every
+# time it was woken, for as long as the loop went on.)  The thread that
+# unlocked keeps the processor as before, unless the new owner's priority is
+# higher; when it wants the mutex again it waits its turn behind the others.
 class Mutex:
     owner: uint64                   # Ptr[Thread] or 0
     wq: WaitQueue
@@ -37,6 +47,15 @@ def mutex_init(m: Ptr[Mutex]):
     m[0].owner = 0
     m[0].contended = 0
     wq_init(&m[0].wq)
+
+
+# Critical section: the mutex goes from its owner to the best waiter, or is
+# left free.
+def _mutex_pass(m: Ptr[Mutex]):
+    w: uint64 = wq_best(&m[0].wq)
+    m[0].owner = w
+    if w != 0:
+        wq_wake_thread(w)
 
 
 def mutex_lock_timeout(m: Ptr[Mutex], timeout: uint64) -> int32:
@@ -61,6 +80,9 @@ def mutex_lock_timeout(m: Ptr[Mutex], timeout: uint64) -> int32:
         if thr(me)[0].prio < thr(m[0].owner)[0].prio:
             sched_set_prio(m[0].owner, thr(me)[0].prio)
         wq_wait(&m[0].wq, left)
+        if m[0].owner == me:
+            cpu_irq_restore(irq)    # handed over by the unlock
+            return SYNC_OK
     m[0].owner = me
     cpu_irq_restore(irq)
     return SYNC_OK
@@ -82,10 +104,7 @@ def mutex_unlock(m: Ptr[Mutex]) -> int32:
     if m[0].owner != me:
         cpu_irq_restore(irq)
         return SYNC_EPERM
-    m[0].owner = 0
-    w: uint64 = wq_best(&m[0].wq)
-    if w != 0:
-        wq_wake_thread(w)
+    _mutex_pass(m)
     if thr(me)[0].prio != thr(me)[0].base_prio:
         sched_set_prio(me, thr(me)[0].base_prio)
     cpu_irq_restore(irq)
@@ -101,8 +120,8 @@ mutex_reg_n: uint32 = 0
 mutex_dead_released: uint32 = 0     # locks taken back from dead threads so far
 
 
-# The thread `tp` is dead: unlock every registered mutex it still owns and
-# wake a waiter.  What the lock protected may be half-updated; the lock at
+# The thread `tp` is dead: every registered mutex it still owns goes to its
+# best waiter (or is left free).  What the lock protected may be half-updated; the lock at
 # least no longer blocks everyone else forever.  Thread context.
 def mutex_release_dead(tp: uint64) -> int64:
     n: int64 = 0
@@ -111,10 +130,7 @@ def mutex_release_dead(tp: uint64) -> int64:
         m: Ptr[Mutex] = cast[Ptr[Mutex]](mutex_reg[i])
         irq: uint32 = cpu_irq_save()
         if m[0].owner == tp:
-            m[0].owner = 0
-            w: uint64 = wq_best(&m[0].wq)
-            if w != 0:
-                wq_wake_thread(w)
+            _mutex_pass(m)
             mutex_dead_released = mutex_dead_released + 1
             n = n + 1
         cpu_irq_restore(irq)

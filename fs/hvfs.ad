@@ -756,14 +756,15 @@ def _blk_unlock() -> int32:
 # bounded; if the lock is not had in CARD_QUIESCE_MS all the same, the reset
 # goes on without it.
 #
-# The caller goes to priority 1 first, above every program.  A lock here is
-# not handed over: the thread that gives it up runs on and may take it
-# again, and a program that writes the card in a loop holds this one nearly
-# all of its time, so a waiter of its own priority found it taken every
-# time it was let run (2026-12-14, in the emulator with a card busy 20 ms
-# after each write: `halt` waited its 3 s out).  From above, the holder runs
-# at the waiter's priority while it holds the lock and the waiter has the
-# processor the moment it is given up.
+# The caller goes to priority 1 first, above every program: of the threads
+# that wait for the lock it is then the one the lock is handed to (the
+# highest priority first, kernel/sync.ad), and the holder runs at its
+# priority meanwhile, so one command of the card is all it waits for.  (When
+# this was written, 2026-12-14, a mutex was not handed over, and a program
+# writing the card in a loop had the lock again before a waiter of its own
+# priority ran: `halt` waited its 3 s out.  Since the hand-over a waiter of
+# the same priority has the lock after the command under way too, behind
+# those that waited before it.)
 CARD_QUIESCE_MS: uint64 = 3000
 CARD_QUIESCE_PRIO: uint32 = 1
 card_quiesced: uint32 = 0               # 1 the lock was had, 2 it was not
