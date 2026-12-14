@@ -1089,9 +1089,15 @@ def refused():
     sys_errstr(&cm_err[0], 64)
     cm_err[63] = 0
     if cm_bad == 0:
-        wr(2, "flick: /dev/draw refused the screen: ")
-        wr(2, &cm_err[0])
-        wr(2, "\n")
+        # one line, one write: another program's output (the shell's echo
+        # of what is typed) can come between two writes
+        m: Array[112, uint8]
+        o: Array[1, uint32]
+        o[0] = 0
+        put_s(&m[0], &o[0], "flick: /dev/draw refused the screen: ")
+        put_s(&m[0], &o[0], &cm_err[0])
+        put_s(&m[0], &o[0], "\n")
+        sys_write(2, &m[0], cast[uint64](o[0]))
     cm_bad = 1
     sb_reset()
     op_fill(0, 0, W, H, C_BG)
