@@ -94,6 +94,10 @@ card it asks the card for its status (one short command, at most every
 empty it looks for a card at the next use of such a name, at most once a
 second. A card that was changed is never taken for the one before: a card
 just put in has no address yet and does not answer what the old one would.
+On the Teensy the card is first looked at by the init thread, before the
+shell starts (2026-12-14: after the USB line and the panel, so that a card
+that does not start keeps nothing else from starting;
+[`boards/teensy41.md`](boards/teensy41.md), "The card through a reset").
 
 | What happened | `/sd` | `/home`, when it was bound to the card at boot | Files that were open on the card |
 |--|--|--|--|

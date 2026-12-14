@@ -103,6 +103,21 @@ blk_unlock_fn: Fn[int32]
 blk_lock_set: uint32 = 0
 
 
+# Before the processor is reset by the system itself (`halt`, the loader):
+# the read or write under way, if there is one, comes to its end, and no
+# other begins -- the card keeps its power through the reset and must not
+# be left in the middle of a write (drivers/sd/sd.ad says what the next boot
+# would find).  fs/hvfs.ad sets the function (it waits on the lock above, a
+# bounded time); the caller is a thread that holds no file system lock.
+blk_quiesce_fn: Fn[int32]
+blk_quiesce_set: uint32 = 0
+
+
+def blk_quiesce():
+    if blk_quiesce_set != 0:
+        blk_quiesce_fn()
+
+
 def _blk_enter():
     if blk_lock_set != 0:
         blk_lock_fn()

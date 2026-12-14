@@ -37,7 +37,9 @@ from fs.p9c import p9c_connect, p9c_get, p9c_put, p9c_walk, p9c_open, p9c_read, 
 from mm.heap import heap_free_bytes
 from board.config import P9C_MSIZE
 from fs.hvfs import fat_mounted
-from kernel.block.blk import blkdevs
+from kernel.block.blk import blkdevs, register_blockdev, blk_write_sectors, blk_quiesce, blk_unlock_fn, blk_set_capacity
+from fs.hvfs import card_quiesced
+from kernel.sched.core import sched_set_prio
 from fs.hvfs import fs_lock
 from fs.hvfs import vfs_bind, vfs_unmount, vfs_nslabel, vfs_ns_split, vfs_stat, vfs_chdir
 from fs.ns import ns_win, ns_stat, ns_render, ns_line_in, ns_tab_copies, ns_tabs_live, NS_TAB_MAX, MREPL, MBEFORE, MAFTER, MCREATE, MRDONLY
@@ -2910,6 +2912,72 @@ def test_devfiles():
     check(cast[uint32](vfs_open_count() == open0 and kheap.n_live == live0), "devtree: nothing left open or allocated")
 
 
+# ============================================= the card left idle before a reset
+# kernel/block/blk.ad blk_quiesce (fs/hvfs.ad _blk_quiesce): `halt` and the
+# loader call it before they reset the processor.  A block device whose
+# write takes 5 ms of busy waiting, as a card driver's does, and a thread of
+# this one's priority that writes it without a pause: it holds the block
+# layer's lock nearly all of its time and takes it again the moment it gave
+# it up.  blk_quiesce must come back soon, with no write under way, and none
+# may begin afterwards.  Then everything is put back for the tests that
+# follow.
+qz_slot: int32 = -1
+qz_inflight: uint32 = 0
+qz_writes: uint32 = 0
+qz_stop: uint32 = 0
+qz_buf: Array[512, uint8]
+
+
+def qz_read(lba: uint64, count: uint64, buf: uint64) -> int32:
+    return 0
+
+
+def qz_write(lba: uint64, count: uint64, buf: uint64) -> int32:
+    qz_inflight = 1
+    t0: uint64 = sched_now()
+    while sched_now() - t0 < 5:
+        qz_inflight = 1
+    qz_inflight = 0
+    qz_writes = qz_writes + 1
+    return 0
+
+
+def qz_writer(arg: uint64) -> int64:
+    while qz_stop == 0:
+        blk_write_sectors(qz_slot, 0, 1, &qz_buf[0])
+    return 0
+
+
+def test_quiesce():
+    qz_slot = register_blockdev("qz0", 8, qz_read, qz_write)
+    me: uint64 = sched_current
+    prio0: uint32 = thr(me)[0].base_prio
+    tid: uint32 = spawn("qzw", cast[uint64](&qz_writer), 0, prio0, 0)
+    thread_sleep(60)
+    w0: uint32 = qz_writes
+    t0: uint64 = sched_now()
+    blk_quiesce()
+    took: uint64 = sched_now() - t0
+    infl: uint32 = qz_inflight
+    w1: uint32 = qz_writes
+    thread_sleep(60)
+    printk3("   blk_quiesce: %d writes before it, back after %d ms, %d writes in the 60 ms after\n", cast[uint64](w0), took, cast[uint64](qz_writes - w1))
+    check(cast[uint32](qz_slot >= 0 and tid != 0 and w0 >= 5 and card_quiesced == 1 and took <= 10 and infl == 0),
+          "quiesce: with a thread of the same priority writing a block device without a pause, the lock is had within 10 ms and no write is under way")
+    check(cast[uint32](qz_writes == w1 and qz_inflight == 0), "quiesce: no write begins afterwards")
+    # back as it was
+    qz_stop = 1
+    card_quiesced = 0
+    blk_unlock_fn()
+    irq: uint32 = cpu_irq_save()
+    thr(me)[0].base_prio = prio0
+    sched_set_prio(me, prio0)
+    cpu_irq_restore(irq)
+    join(tid)
+    blk_set_capacity(qz_slot, 0)
+    check(cast[uint32](qz_writes > w1 and thr(me)[0].prio == prio0), "quiesce: (the test's own) lock given back, the writer ended, this thread at its priority again")
+
+
 def runner(arg: uint64) -> int64:
     vfs_open_stdio()
     test_boot()
@@ -2937,6 +3005,7 @@ def runner(arg: uint64) -> int64:
     test_display()
     test_keyboard()
     test_console()
+    test_quiesce()
     if failures == 0:
         printk0("RESULT: PASS (all checks passed)\n")
     else:

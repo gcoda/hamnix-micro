@@ -86,11 +86,13 @@ In this order. Each step tells you how far the boot got:
    carries on regardless (a character that cannot be sent is dropped after
    10 ms), so step 5 still tells you whether the rest boots: slowly, as
    the boot report's ~1,500 characters then take up to 15 s.
-3. The file system: either `fat: mounted ...` (a card), or
+3. The file system: either `sd: card of N MiB ...` (a card), or
    `sd: no usable card (error N at CMDm); /sd is empty until one is put in`.
    Without a card the latter is expected and harmless: the card is looked
    for again when a name on `/sd` is used (`namespaces.md`, "The card comes
-   and goes"; on the board this is untested).
+   and goes"). Since 2026-12-14 these lines come late in the boot, from the
+   init thread, after the USB line and the panel were started ("The card
+   through a reset" below).
 4. **The boot report**, for example (values are what the ROM leaves; these
    are the first real measurements of the board; since 2026-12-04 it is in
    `/dev/kmesg` only, and the measured lines need `T41_BOOT_MEASURE = 1`):
@@ -440,21 +442,51 @@ next boot's first commands then meet a card that is not idle.
   second at most, with 80 clocks every millisecond; if the card was busy and
   had not answered, CMD12 once more. Only then CMD0 and the identification
   as before. A card just powered costs one unanswered command more (160
-  microseconds at 400 kHz). A card that keeps DATA0 low for the whole
-  second is given up (error 13 at CMD12); while it does that, looking for
-  it again costs a millisecond, not a second.
+  microseconds at 400 kHz).
+* **What it says.** A card that was found busy or in a transfer:
+  `sd: the card was left in a transfer (it answered CMD12), DATA0 low for N ms more: recovered`
+  (or `left busy, ...`), before the `sd: card of ...` line. A card that
+  keeps DATA0 low for the whole second:
+  `sd: a card holds DATA0 low and does not let go (1000 ms waited): no /sd until it does, or after the power was off`,
+  once; the boot goes on without `/sd`, and while the card does that,
+  looking for it again (every second while `/sd` is used) costs a
+  millisecond, not a second. `grep sd: /dev/kmesg` shows all of it.
 * **Every wait is bounded**, as before this change (each is a count of
   microseconds: 100 ms for a command or a line, 500 ms for a data block
   or a busy, a second for ACMD41 and now for DATA0). None runs with
-  interrupts masked.
-* **Test** (`make test-teensy`, `sdtest`): the drivers against
+  interrupts masked: the card code is a thread's, and the USB controller
+  is served by its interrupt meanwhile.
+* **The card is looked at after the boot's first part**, by the init
+  thread (`fs/hvfs.ad`, `vfs_card_boot`; `boot: N us init: the card looked
+  at (/sd)` in `/dev/kmesg`), not in `kernel_init` as until now: the USB
+  line, the panel and the scheduler are started first, whatever the card
+  does. `/sd`, `/n/card` and the card's `/home` are there before the shell,
+  as before.
+* **The system's own resets leave the card idle.** `halt`, `halt loader`
+  and `echo loader > /dev/power/ctl` first let the command to the card that
+  is under way end and keep any other from beginning
+  (`kernel/block/blk.ad`, `blk_quiesce`: the block layer's lock, waited for
+  3 s at most); `halt` commits `/n/card` before that. The caller goes to
+  priority 1 for it: the kernel's locks are not handed over, a program
+  that writes the card in a loop holds this one nearly all of its time and
+  takes it again at once, and a waiter of the same priority did not get it
+  in 3 s (the kernel test, `test_quiesce`, with the priority left alone).
+  The same holds for any other program that wants the card meanwhile: it
+  waits long. That is not changed here. The program button and a fault
+  cannot ask: the recovery above is for them.
+* **Tests** (`make test-teensy`): `sdtest` (the drivers against
   `tests/imxrt/models/usdhc_model.ad`: a card left in a multi-block write
   or read, one that hears only CMD12 there, one busy and deaf for 300 ms,
   one that needs clocks to finish, one stuck for ever, an empty socket,
-  the controller left busy. The driver as it was, against the same model,
-  did not hang: it reported no card within milliseconds for every card
-  that did not take CMD0 at once, until the power was taken away.
+  the controller left busy) and `sdsys` (the Teensy's image and card code
+  over that model: the boot with each of those cards, and `halt` typed
+  while a program writes the card: the reset finds the card idle); in
+  `make test`, the kernel test's `test_quiesce`.
+* **Cost** on the Teensy: 1,456 bytes of code, 40 of `.bss`.
 * **Not known**: what real cards do. The model is this tree's reading of
   the specification with the behaviours cards are reported to have; no
-  card was looked at with an analyser.
+  card was looked at with an analyser. The board has to say whether the
+  recovery line ever appears and whether a reset in a write was what left
+  the USB port dead on 2026-12-14 (the old driver, against the model, did
+  not hang: it reported no card within milliseconds).
 

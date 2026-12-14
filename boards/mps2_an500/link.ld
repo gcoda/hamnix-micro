@@ -132,6 +132,12 @@ SECTIONS
      * host set them (tools/hamnix), 0 otherwise. */
     __host_clock = __rtc_model_bat - 0x10;
     ASSERT(__fault_stack_top <= __host_clock, "kernel data runs into the host's clock")
+    /* The card model's state at the machine's start (tests/imxrt/models/
+     * usdhc_model.ad, tests/imxrt/sdsys_test.py): one word below that, which
+     * the test loads -- what the last reset of the processor left the card
+     * doing; 0: a card just powered. */
+    __sd_model_state = __host_clock - 0x10;
+    ASSERT(__fault_stack_top <= __sd_model_state, "kernel data runs into the card model's state")
 
     __user_end = ORIGIN(XRAM) + LENGTH(XRAM);
     __user_start = __user_end - __user_size;

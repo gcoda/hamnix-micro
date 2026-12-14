@@ -20,7 +20,7 @@ from kernel.proc import proc_spawn, proc_waitpid
 from drivers.tty.console import console_rx_enable
 from drivers.flash.flashfs import flashfs_start, flashfs_profile
 from drivers.timefiles import time_boot
-from fs.hvfs import vfs_card_home, vfs_open_stdio, vfs_open, vfs_write, vfs_close, vfs_mkdir, OWRITE, OTRUNC, OCREATE
+from fs.hvfs import vfs_card_boot, vfs_card_home, vfs_open_stdio, vfs_open, vfs_write, vfs_close, vfs_mkdir, OWRITE, OTRUNC, OCREATE
 
 init_argv: Array[3, uint64]
 
@@ -59,6 +59,10 @@ SHELL_PAUSE_MS: uint64 = 1000       # ... and the next one is started after this
 
 def init_main(arg: uint64) -> int64:
     vfs_open_stdio()
+    # the card, on a board that leaves it until now (the Teensy 4.1:
+    # fs/hvfs.ad vfs_card_boot); /sd, /n/card and the card's /home follow
+    vfs_card_boot()
+    boot_mark("init: the card looked at (/sd)")
     # What the shell looks for at start-up: the user table (one user: the
     # owner, uid 1, as on Hamnix) and a place to keep its history.
     # and the user none (uid 2, kernel/user.ad), whose home is /tmp, the one

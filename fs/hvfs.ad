@@ -61,8 +61,8 @@ from kernel.printk.printk import printk0, printk1
 from kernel.print import kquiet
 from board.config import VFS_NR_OPEN, VFS_DIRBUF, P9C_MAX
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
-from kernel.sched.core import Thread, thr, threads, current_thread, thread_by_tid, sched_current, set_current_errstr, thread_dying, sched_exit_hook, sched_exit_hook_set, sched_spawn_hook, sched_spawn_hook_set, sched_thr_exit_hook, sched_thr_exit_hook_set, sched_now, T_UNUSED, THREAD_MAX, TF_PROC, PF_VFORK
-from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock, memcpy, memset, spinlock_lock, spinlock_unlock
+from kernel.sched.core import sched_set_prio, sched_running, Thread, thr, threads, current_thread, thread_by_tid, sched_current, set_current_errstr, thread_dying, sched_exit_hook, sched_exit_hook_set, sched_spawn_hook, sched_spawn_hook_set, sched_thr_exit_hook, sched_thr_exit_hook_set, sched_now, T_UNUSED, THREAD_MAX, TF_PROC, PF_VFORK
+from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_lock_timeout, mutex_unlock, memcpy, memset, spinlock_lock, spinlock_unlock
 from kernel.rt import rt_memcpy, rt_memset
 from kernel.prof import prof_ctl, PROF_OUT
 from mm.slab import kmalloc, kfree
@@ -83,7 +83,7 @@ from kernel.power import power_ctl
 from kernel.pipe import pipe_init, pipe_alloc_chan, pipe_valid, pipe_owner, pipe_inc_reader, pipe_inc_writer, pipe_close_reader, pipe_close_writer, pipe_read, pipe_write, pipe_release_unbound
 from fs.norvfs import nv_kind, nv_stat, nv_list, nv_open, nv_close, nv_read, nv_write, nv_size, nv_mkdir, nv_unlink, nv_rename, nv_chmod, nv_card_set, nv_card_drop, nv_card_mounted, nv_card_busy, nv_card_format, nv_card_sync, nv_card_vol, nv_check, nv_card_why, nv_card_alive, nv_card_alive_set, norvfs_init, nv_status
 from fs.fat import fat_extents
-from kernel.block.blk import blk_lock_fn, blk_unlock_fn, blk_lock_set
+from kernel.block.blk import blk_lock_fn, blk_unlock_fn, blk_lock_set, blk_quiesce_fn, blk_quiesce_set
 from fs.hmfs import HmVol, HmCheck, hm_used, hm_avail
 from kernel.user import user_cur, user_name, user_may, user_proc_as, user_dev_public, user_become_none, UID_OWNER, UID_NONE, PERM_R, PERM_W
 from fs.devtree import devtree_path
@@ -645,6 +645,28 @@ def vfs_fat_mount() -> uint32:
     return _fat_attach()
 
 
+# The card looked at by the init thread (init/main.ad), for a board whose
+# board_storage_init leaves that until the scheduler, the console's lines
+# and the USB port are up (the Teensy 4.1: whatever a card does, the boot is
+# not kept waiting by it, and its lines can be read).  A card found is
+# mounted as vfs_fat_mount mounts one: no "a card was put in".  Nothing to
+# do where the boot found the card already.  Returns 1 when /sd is mounted.
+def vfs_card_boot() -> uint32:
+    if fat_slot < 0 or fat_media != 0 or fat_exported != 0:
+        return fat_mounted
+    mutex_lock(&fs_lock)
+    r: uint32 = 0
+    if board_storage_probe() == 0:
+        fat_media = 1
+        fat_probed = 0
+        r = _fat_attach()
+    else:
+        fat_probe_at = sched_now()
+        fat_probed = 1
+    mutex_unlock(&fs_lock)
+    return r
+
+
 def _fat_name():
     if fat_named == 0:
         vfs_mount("/#f", FS_KIND_FAT, 4, 0)
@@ -726,6 +748,56 @@ def _blk_lock() -> int32:
 def _blk_unlock() -> int32:
     mutex_unlock(&blk_mutex)
     return 0
+
+
+# The system is about to reset the processor (kernel/block/blk.ad
+# blk_quiesce): the lock is taken and kept, so the command to the card that
+# is under way ends first and no other begins.  A driver's waits are all
+# bounded; if the lock is not had in CARD_QUIESCE_MS all the same, the reset
+# goes on without it.
+#
+# The caller goes to priority 1 first, above every program.  A lock here is
+# not handed over: the thread that gives it up runs on and may take it
+# again, and a program that writes the card in a loop holds this one nearly
+# all of its time, so a waiter of its own priority found it taken every
+# time it was let run (2026-12-14, in the emulator with a card busy 20 ms
+# after each write: `halt` waited its 3 s out).  From above, the holder runs
+# at the waiter's priority while it holds the lock and the waiter has the
+# processor the moment it is given up.
+CARD_QUIESCE_MS: uint64 = 3000
+CARD_QUIESCE_PRIO: uint32 = 1
+card_quiesced: uint32 = 0               # 1 the lock was had, 2 it was not
+
+
+def _quiesce_prio():
+    if sched_running == 0:
+        return
+    irq: uint32 = cpu_irq_save()
+    me: uint64 = sched_current
+    if thr(me)[0].base_prio > CARD_QUIESCE_PRIO:
+        thr(me)[0].base_prio = CARD_QUIESCE_PRIO
+        sched_set_prio(me, CARD_QUIESCE_PRIO)
+    cpu_irq_restore(irq)
+
+
+def _blk_quiesce() -> int32:
+    if card_quiesced != 0:
+        return 0
+    _quiesce_prio()
+    if mutex_lock_timeout(&blk_mutex, CARD_QUIESCE_MS) == 0:
+        card_quiesced = 1
+    else:
+        card_quiesced = 2
+    return 0
+
+
+# `halt` (kernel/syscall.ad): what programs wrote into /n/card is committed,
+# then the card is left alone.
+def vfs_card_quiesce():
+    _quiesce_prio()
+    if nv_card_mounted() != 0:
+        nv_card_sync()
+    _blk_quiesce()
 
 
 # Before a name under /n/card is used (fs/norvfs.ad calls it): the card is
@@ -4027,6 +4099,8 @@ def vfs_init():
     blk_lock_fn = _blk_lock
     blk_unlock_fn = _blk_unlock
     blk_lock_set = 1
+    blk_quiesce_fn = _blk_quiesce
+    blk_quiesce_set = 1
     p9c_init()
     # the boot namespace: what every process sees until it binds something
     # else (Hamnix's pgrp_init plants its default namespace the same way)

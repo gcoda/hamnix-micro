@@ -31,7 +31,7 @@
 from kernel.cpu import mmio_read32, mmio_write32, cpu_isb, cpu_irq_save, cpu_irq_restore, cpu_irq_disable, cpu_bkpt_loader
 from kernel.print import kputs, kput_u64, kput_hex32, kquiet
 from kernel.boottime import boot_mark
-from kernel.block.blk import register_blockdev, blk_set_capacity
+from kernel.block.blk import register_blockdev, blk_set_capacity, blk_quiesce
 from kernel.sched.core import thread_create, thread_sleep, sched_tick_n
 from soc.imxrt.reg import reg_rd, reg_wr
 from soc.imxrt.delay import delay_us, delay_use_ref, delay_ref_set, DWT_CYCCNT
@@ -52,7 +52,7 @@ from soc.imxrt.gpio import gpio_output, gpio_set, gpio_clear, gpio_toggle
 from soc.imxrt.lpi2c import lpi2c_init
 from soc.imxrt.lpspi import lpspi_init
 from soc.imxrt1062.soc import LPUART6_BASE, LPUART6_IRQ, GPIO2_BASE, USDHC1_BASE, LPI2C1_BASE, LPSPI4_BASE, IOMUXC_GPR_BASE, IOMUXC_GPR_GPR14, IOMUXC_GPR_GPR16, IOMUXC_GPR_GPR17, CCM_GATE_LPUART6, CCM_GATE_GPIO2, CCM_GATE_USDHC1, CCM_GATE_LPI2C1, CCM_GATE_LPSPI4, CCM_GATE_IOMUXC, CCM_GATE_IOMUXC_GPR, ccm_gate_on, nvic_enable, imxrt1062_system_init, clk_uart_root_osc, clk_usdhc1_root, clk_lpi2c_root_osc, clk_lpspi_root_pll2, clk_read, clk_freq, F_PLL1, F_PLL2, F_PLL3, F_CORE, F_IPG, F_PERCLK, F_UART, F_LPI2C, F_LPSPI, F_USDHC1, F_FLEXSPI, icache_invalidate, measure_core_hz, SYST_CALIB, dcache_enable, dcache_clean_range, dcache_on, dcache_line
-from drivers.sd.sd import sd_init, sd_read, sd_write, sd_capacity, sd_alive, sd_last_cmd, sd_last_error, sd_hc
+from drivers.sd.sd import sd_init, sd_read, sd_write, sd_capacity, sd_alive, sd_last_cmd, sd_last_error, sd_hc, sd_left_busy_ms, sd_left_stop, SD_E_NOCARD, SD_E_STUCK
 from drivers.display.ccon import ccon_putc
 from soc.imxrt1062.psram import psram_init, psram_test, psram_chips, psram_mb, psram_id, psram_bytes, psram_timeouts, PSRAM_BASE
 from mm.slab import kmem_add_ext
@@ -704,7 +704,10 @@ def _measure_levels() -> int32:
 # only when OCOTP CFG5 bit 1 is clear; a Teensy locked into secure mode
 # restarts through the NXP ROM instead, which is not done here: `loader` is
 # refused there.  `echo loader > /dev/power/ctl` and `halt loader` (exit
-# status 76, board_halt) come here.  Interrupts off, the USB console and the
+# status 76, board_halt) come here.  The card is left idle first (`card` 1:
+# the file's way in, a thread; `halt` has done it: kernel/syscall.ad), since
+# it keeps its power and would be found in the middle of a write by the next
+# boot.  Interrupts off, the USB console and the
 # UART drained first; the USB device simply goes (the bootloader comes up
 # as its own device).  With no MKL02 watching (a bare i.MX RT board) the
 # breakpoint is a HardFault: the fault report, and the flash code 3.
@@ -713,11 +716,13 @@ OCOTP_CFG5: uint64 = 0x401F4460      # unchecked: OCOTP base 0x401F4000 + 0x460 
 T41_GATE_OCOTP: uint32 = 0x020C      # unchecked: kCLOCK_Ocotp, the same gate as soc/imxrt1062/usbdc.ad CCM_GATE_OCOTP (checked there)
 
 
-def t41_loader() -> int32:
+def t41_loader(card: uint32) -> int32:
     ccm_gate_on(T41_GATE_OCOTP)
     if (reg_rd(OCOTP_CFG5) & 0x02) != 0:
         kputs("loader: this Teensy is in secure mode (OCOTP CFG5 bit 1): not supported; press the button\n")
         return -22
+    if card != 0:
+        blk_quiesce()                   # the card's last command ends, no other begins (kernel/block/blk.ad)
     kputs("loader: restarting into PJRC's bootloader\n")
     cpu_irq_disable()
     if CONSOLE_USB != 0:
@@ -734,7 +739,7 @@ def board_power_ctl(msg: Ptr[uint8], n: uint64) -> int32:
     while l[j] != 0 and j < n and msg[j] == l[j]:
         j = j + 1
     if l[j] == 0 and (j == n or msg[j] == 10 or msg[j] == 32):
-        return t41_loader()
+        return t41_loader(1)
     m: Ptr[uint8] = "measure"
     k: uint64 = 0
     while m[k] != 0 and k < n and msg[k] == m[k]:
@@ -868,21 +873,66 @@ def _sd_pins():
     iomuxc_pin(0x401F81D0, 0x0, 0, 0, 0x401F83C0, PAD_SD_DATA, 0)   # IOMUXC_GPIO_SD_B0_05_USDHC1_DATA3
 
 
-# The socket has no card-detect switch: the card is looked for at boot, and
-# again when the file system is used while there is none or after the card
-# stopped answering (fs/hvfs.ad _fat_check; drivers/sd/sd.ad sd_alive).  The
-# block device "sd0" is there from the boot on, with no sectors while the
-# socket is empty.
+# The socket has no card-detect switch: the card is looked for by the init
+# thread at the start of the boot's last part (fs/hvfs.ad vfs_card_boot),
+# and again when the file system is used while there is none or after the
+# card stopped answering (fs/hvfs.ad _fat_check; drivers/sd/sd.ad sd_alive).
+# The block device "sd0" is there from the boot on, with no sectors while
+# the socket is empty.
+#
+# Not in kernel_init (until 2026-12-14 it was): the card keeps its power
+# through a reset of the processor, and what a card left in the middle of a
+# write does to the next boot's first commands is the card's business.  The
+# driver's waits are all bounded, but the boot waited through them before
+# the USB port, the panel and the scheduler were started; now those are up
+# first, and a card that will not start costs one line in /dev/kmesg.
 t41_sd_slot: int32 = -1
+t41_sd_said: int32 = 0              # the failure last reported (0: none)
+t41_sd_said_cmd: uint32 = 0
 
 
 def _sd_say_card():
+    # a card that the last reset left busy or in a transfer (drivers/sd/sd.ad
+    # _sd_recover): said, so that it can be seen to have happened
+    if sd_left_busy_ms != 0 or sd_left_stop != 0:
+        kputs("sd: the card was left ")
+        if sd_left_stop != 0:
+            kputs("in a transfer (it answered CMD12)")
+        else:
+            kputs("busy")
+        kputs(", DATA0 low for ")
+        kput_u64(cast[uint64](sd_left_busy_ms))
+        kputs(" ms more: recovered\n")
     kputs("sd: card of ")
     kput_u64(sd_capacity() / 2048)
     if sd_hc != 0:
         kputs(" MiB (SDHC/SDXC)\n")
     else:
         kputs(" MiB (SDSC)\n")
+
+
+# One line for a card that did not start, and no second one while the
+# answer stays the same (the socket is asked again every second while /sd is
+# used).  An empty socket is said once, at the boot.
+def _sd_say_fail(rc: int32):
+    if rc == t41_sd_said and sd_last_cmd == t41_sd_said_cmd:
+        return
+    if rc == SD_E_NOCARD and t41_sd_said != 0:
+        t41_sd_said = rc
+        t41_sd_said_cmd = sd_last_cmd
+        return
+    t41_sd_said = rc
+    t41_sd_said_cmd = sd_last_cmd
+    if rc == SD_E_STUCK:
+        kputs("sd: a card holds DATA0 low and does not let go (")
+        kput_u64(cast[uint64](sd_left_busy_ms))
+        kputs(" ms waited): no /sd until it does, or after the power was off\n")
+        return
+    kputs("sd: no usable card (error ")
+    kput_u64(cast[uint64](cast[int64](0) - cast[int64](rc)))
+    kputs(" at CMD")
+    kput_u64(cast[uint64](sd_last_cmd))
+    kputs("); /sd is empty until one is put in\n")
 
 
 def board_storage_init() -> int32:
@@ -897,17 +947,7 @@ def board_storage_init() -> int32:
     if usdhc_root_hz == 0:
         kputs("sd: no clock for uSDHC1 (PLL2 off?); no /sd\n")
         return -1
-    rc: int32 = sd_init(USDHC1_BASE, usdhc_root_hz)
-    if rc != 0:
-        kputs("sd: no usable card (error ")
-        kput_u64(cast[uint64](cast[int64](0) - cast[int64](rc)))
-        kputs(" at CMD")
-        kput_u64(cast[uint64](sd_last_cmd))
-        kputs("); /sd is empty until one is put in\n")
-        t41_sd_slot = register_blockdev("sd0", 0, sd_read, sd_write)
-        return t41_sd_slot
-    _sd_say_card()
-    t41_sd_slot = register_blockdev("sd0", sd_capacity(), sd_read, sd_write)
+    t41_sd_slot = register_blockdev("sd0", 0, sd_read, sd_write)
     return t41_sd_slot
 
 
@@ -920,9 +960,12 @@ def board_storage_ok(now_ms: uint64) -> uint32:
 def board_storage_probe() -> int32:
     if t41_sd_slot < 0:
         return -1
-    if sd_init(USDHC1_BASE, usdhc_root_hz) != 0:
+    rc: int32 = sd_init(USDHC1_BASE, usdhc_root_hz)
+    if rc != 0:
         blk_set_capacity(t41_sd_slot, 0)
+        _sd_say_fail(rc)
         return -1
+    t41_sd_said = 0
     blk_set_capacity(t41_sd_slot, sd_capacity())
     _sd_say_card()
     return 0
@@ -1171,7 +1214,7 @@ def board_halt(code: uint32):
     if code == 0:
         return
     if code == T41_LOADER_CODE:
-        t41_loader()                    # (back only on a secure-mode Teensy: then the flash code)
+        t41_loader(0)                   # (back only on a secure-mode Teensy: then the flash code; `halt` left the card idle: kernel/syscall.ad)
     n: uint32 = code
     if n > 9:
         n = 9

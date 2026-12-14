@@ -47,7 +47,10 @@
 #                                                              (etc_test.py)
 #  9e. the card that keeps its power through a reset of the processor: the
 #      uSDHC and SD drivers against a model of the controller and of a card
-#      left in a write, a read, busy or stuck (sdtest.sh)
+#      left in a write, a read, busy or stuck (sdtest.sh); the Teensy's
+#      image with the Teensy's card code over that model, booted with each
+#      of those cards, and `halt` while a program writes the card
+#                                                              (sdsys.sh)
 #  10. what playback costs, in instructions under -icount     (audioload.sh)
 #  11. the USB device controller driver against the register model of the
 #      RT1062's controller: register level, the test playing core and
@@ -147,6 +150,7 @@ etcsys() {
 }
 step etc etcsys
 step sdtest bash tests/imxrt/sdtest.sh
+step sdsys bash tests/imxrt/sdsys.sh
 step audioload bash tests/imxrt/audioload.sh
 step usbdc bash tests/imxrt/usbdctest.sh
 step usbsys bash tests/imxrt/usbsys.sh
