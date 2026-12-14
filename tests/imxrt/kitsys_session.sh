@@ -587,12 +587,21 @@ frame all-none
 key f2
 frame all-notes
 key f1
-for k in 1 2 3 4; do
-    touch_ tap 54 68                    # terminals 1, 2, 3, and one more: refused
+for k in 1 2 3 4 5 6 7; do
+    touch_ tap 54 68                    # terminals 1 to 6, and one more: refused
     sh 'sleep 1'
     touch_ swipe 160 476 160 200
 done
-sh 'echo three-terms; cat /proc/meminfo; ps'
+# six (three until 2026-12-14: the pipes' rings are in the kernel's pool in
+# PSRAM, mm/slab.ad, and a terminal keeps none of flick's descriptors);
+# typed at the sixth, its shell answers through its own pipes
+touch_ swipe 316 240 100 240            # open apps: Terminal 6 in the middle
+touch_ tap 160 240                      # to it
+typ 'echo six-ok\r'
+sh 'sleep 1'
+frame all-term6
+touch_ swipe 160 476 160 200            # home
+sh 'echo six-terms; cat /proc/meminfo; cat /proc/kheap; ps; echo six-end'
 key f2
 frame all-cap
 key f1

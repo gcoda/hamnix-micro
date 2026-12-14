@@ -377,7 +377,7 @@ linked. A C file works the same way (`user/progs/crel.c`).
   2026-12-11). A name with a single thing bound at it takes creates
   without `-c` (Plan 9 asks for it there too).
 - A process is one thread. 32 threads and processes in all, 16 descriptors
-  and 16 `/fd` names each, 16 pipes. hamsh quirks seen: a word ending in `:` starts a
+  and 16 `/fd` names each, 32 pipes. hamsh quirks seen: a word ending in `:` starts a
   block, so `cut -d:` must be written `cut -d ":"`; a number such as `01` is printed as `1`.
 - The shell is the largest program (its arenas and scratch buffers are a
   heap that grows while a command needs more and shrinks when it is

@@ -40,10 +40,10 @@ GROW_tail := 131072
 GROW_cut := 131072
 GROW_exportfs := 65536
 # flick's heap (lib/flick/fheap.ad: Files' tables, the editor's text, the
-# clipboard) behind its 48 KiB (40 until 2026-12-12, when the grids of two
-# more terminals came: lib/flick/term.ad, TM_MAX): a 72 KiB region, in the
-# PSRAM (EXTMEM_flick below).
-GROW_flick := 73728
+# clipboard) behind its 64 KiB (40 until 2026-12-12, 48 until 2026-12-14:
+# the grids of two and then five more terminals, lib/flick/term.ad, TM_MAX):
+# an 88 KiB region, in the PSRAM (EXTMEM_flick below).
+GROW_flick := 90112
 # Where programs' memory comes from when PSRAM is fitted (kernel/proc.ad
 # _place; without PSRAM everything is on-chip): a block that is or may grow
 # to 128 KiB goes to PSRAM first (PROC_EXT_MIN, config.ad), and these choose

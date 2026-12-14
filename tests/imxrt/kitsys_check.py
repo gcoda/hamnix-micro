@@ -584,8 +584,13 @@ def main(fdir, font, shell):
     f = need('all-cap')
     if f:
         texts = [read_cells(f, 62, 32 + i * 62 + 12, 40, SURF) for i in range(6)]
-        check(texts[:4] == ['3 terminals are open: close one first', 'Terminal 3: hamsh started', 'Terminal 2: hamsh started', 'Terminal: hamsh started'],
-              f'three terminals, and a fourth refused in words: {texts[:4]}')
+        check(texts[:4] == ['6 terminals are open: close one first', 'Terminal 6: hamsh started', 'Terminal 5: hamsh started', 'Terminal 4: hamsh started'],
+              f'six terminals, and a seventh refused in words: {texts[:4]}')
+    f = need('all-term6')
+    if f:
+        L = term_lines(f, 20)
+        check(title(f, 'Terminal 6') and any(l == 'hamsh$ echo six-ok' for l in L) and 'six-ok' in L,
+              'the sixth terminal ("Terminal 6" in the bar): its own shell runs "echo six-ok"')
 
     f = need('zone-home')
     if f:
@@ -922,7 +927,23 @@ def main(fdir, font, shell):
                 break
             if re.match(r'^\s*\d+\s+\d+\s+\w+\s+\d+\s+proc\s.*\bhamsh$', l):
                 procs.append(l.split()[0])
-    check(k is not None and len(procs) == 1, f'flick killed with three terminals open: their shells ended with it, the console\'s alone is left (hamsh pids {procs})')
+    check(k is not None and len(procs) == 1, f'flick killed with six terminals open: their shells ended with it, the console\'s alone is left (hamsh pids {procs})')
+    # six terminals: seven shells, and the kernel heap by class (/proc/kheap)
+    k = next((i for i, l in enumerate(sl) if l.strip() == 'six-terms'), None)
+    e = next((i for i, l in enumerate(sl) if l.strip() == 'six-end'), None)
+    six = sl[k:e] if k is not None and e is not None else []
+    nsh = len([l for l in six if re.match(r'^\s*\d+\s+\d+\s+\w+\s+\d+\s+proc\s.*\bhamsh$', l)])
+    kh = {l.split()[0]: l.split() for l in six if re.match(r'^[a-z0-9-]+ +\d+ +\d+ +\d+ +\d+', l)}
+    free = next((int(l.split()[1]) for l in six if l.startswith('KernelHeapFree:')), -1)
+    check(nsh == 7, f'six terminals open: seven shells run (the console\'s and theirs): {nsh}')
+    pipe = kh.get('pipe', ['pipe', '-1', '0', '0', '0'])
+    check(int(pipe[1]) == 0 and int(pipe[3]) >= 12 * 4112 and int(pipe[4]) >= 12,
+          f'/proc/kheap: the twelve pipes\' rings are in the external pool, none on-chip (on-chip {pipe[1]}, external {pipe[3]} bytes, {pipe[4]} blocks)')
+    ks = kh.get('kstack', ['kstack', '0', '0', '1', '0'])
+    check(int(ks[1]) > 0 and int(ks[3]) == 0 and int(kh.get('proc', ks)[3]) == 0, f'/proc/kheap: kernel stacks and process records on-chip only ({ks[1]} bytes of stacks)')
+    check(free >= 40, f'six terminals open: {free} KB of the on-chip kernel heap free (at least 40; three left as much before the rings moved)')
+    cnt = next((l for l in six if l.startswith('spilled ')), '')
+    check(re.fullmatch(r'spilled \d+ bulk-on-chip 0 masked-on-chip \d+ bad-free 0', cnt) is not None, f'/proc/kheap: no bulk allocation fell back on-chip, no external block freed with interrupts masked ({cnt})')
     print(f'{checks - fails} of {checks} checks passed')
     return fails
 

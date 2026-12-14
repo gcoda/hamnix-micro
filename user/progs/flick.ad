@@ -88,7 +88,7 @@ A_BOOKS: uint32 = 5
 A_FILES: uint32 = 6
 A_EDIT: uint32 = 7
 NAPPS: uint32 = 8
-MAX_RUN: uint32 = 10                # the seven other apps and TM_MAX terminals
+MAX_RUN: uint32 = 13                # the seven other apps and TM_MAX terminals
 
 ap_name: Array[8, Ptr[uint8]]
 ap_icon: Array[8, Ptr[uint8]]
@@ -97,8 +97,8 @@ ap_ink: Array[8, uint32]
 
 scr: uint32 = 0
 back: uint32 = 0                    # where an area returns to (home or the app)
-run_app: Array[10, uint32]          # open apps, the most recent first
-run_tm: Array[10, uint32]           # a terminal's own number (lib/flick/term.ad: term_use)
+run_app: Array[13, uint32]          # open apps, the most recent first
+run_tm: Array[13, uint32]           # a terminal's own number (lib/flick/term.ad: term_use)
 run_n: uint32 = 0
 nm_buf: Array[16, uint8]            # run_name's
 sel: int32 = 0                      # keyboard selection on home and in the areas
@@ -364,7 +364,7 @@ def new_term():
         return
     t: int32 = term_free()
     if t < 0:
-        notify("3 terminals are open: close one first")
+        notify("6 terminals are open: close one first")
         return
     term_use(cast[uint32](t))
     if term_start() != 0:
@@ -914,7 +914,7 @@ def draw_apps():
         op_textc(0, W, 242, "tap an app on the home screen", C_DIM)
         return
     op_textc(0, W, SW_HINT, "tap to switch, flick up to close", C_DIM)
-    order: Array[10, uint32]
+    order: Array[13, uint32]
     n: uint32 = card_order(&order[0])
     k: uint32 = 0
     while k < n:
@@ -1139,7 +1139,7 @@ def build():
 # ---- gestures -----------------------------------------------------------------
 # The card under (x, y), the one on top first; -1 for none.
 def card_at(x: int32, y: int32) -> int32:
-    order: Array[10, uint32]
+    order: Array[13, uint32]
     n: uint32 = card_order(&order[0])
     while n > 0:
         n = n - 1

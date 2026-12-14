@@ -50,13 +50,20 @@ TM_DEF: uint32 = 7                  # attribute: fg 7, bg 0 (the window's)
 # parser.  The code below works on the one in use (term_use): its grid
 # through tm_ch/tm_at/tm_par/tm_osc (pointers into its slot's part of the
 # arrays), its other state in the tm_ variables, which term_use keeps in
-# tm_sv while another terminal is in use.  The cap: each terminal takes
-# about 15 KB of the kernel's heap (its shell's kernel stack, two pipes),
-# which on the Teensy is what is left of DTCM (95 KB free on the board with
-# one terminal); three leave 55 KB of it in the kit emulator's session (at
-# least 40 is the rule there), four would leave 40.  Each shell's own 192
-# KB go to the on-chip program memory or, when that is full, the PSRAM.
-TM_MAX: uint32 = 3
+# tm_sv while another terminal is in use.  The cap (three until
+# 2026-12-14): a terminal's two pipe ends are /fd names of flick's, two of
+# the twelve a process has above the standard ones (/fd/4 .. /fd/15), so
+# six.  It keeps no descriptor open (its output's end is opened for each
+# poll, as the keys' is for each write): flick has 16, eleven of them taken
+# for good (0..2, /dev/draw's three, the plumber's five), and Files' copy
+# needs two at once.  Of the kernel a terminal takes 2 of its 32 pipes, a
+# thread slot of 32 and about 7 KB of its on-chip heap (its shell's kernel
+# stack and records: 15 KB until the pipes' rings went to the kernel's pool
+# in PSRAM, mm/slab.ad; on a board without PSRAM 15 KB still, and the
+# fourth or fifth is then refused for lack of it: "hamsh could not be
+# started").  Each shell's own 192 KB go to the on-chip program memory or,
+# when that is full, the PSRAM.
+TM_MAX: uint32 = 6
 
 
 class TermSave:
@@ -85,11 +92,11 @@ class TermSave:
     status: int64
 
 
-tm_sv: Array[3, TermSave]
-tm_chs: Array[5565, uint8]          # TM_MAX x TERM_CELLS
-tm_ats: Array[5565, uint8]
-tm_pars: Array[24, uint32]          # TM_MAX x 8
-tm_oscs: Array[408, uint8]          # TM_MAX x TM_OSC
+tm_sv: Array[6, TermSave]
+tm_chs: Array[11130, uint8]          # TM_MAX x TERM_CELLS
+tm_ats: Array[11130, uint8]
+tm_pars: Array[48, uint32]          # TM_MAX x 8
+tm_oscs: Array[816, uint8]          # TM_MAX x TM_OSC
 tm_cur: uint32 = 0                  # the terminal in use
 tm_used: uint32 = 0                 # it has been started (term_start) and not closed (term_stop)
 tm_want: uint32 = 35                # the rows flick's window has now (term_rows)
@@ -114,7 +121,7 @@ tm_np: uint32 = 0
 tm_priv: uint32 = 0                 # CSI began with '?'
 tm_pid: int32 = -1
 tm_kfd: int32 = -1                  # keys: the /fd name of A's write end (opened for each write)
-tm_ofd: int32 = -1                  # output: B's read end
+tm_ofd: int32 = -1                  # output: the /fd name of B's read end (opened for each poll), -1 once the shell has ended
 tm_dirty: uint32 = 0
 tm_bytes: uint64 = 0                # bytes read from the shell
 tm_status: int64 = -1               # exit status, once it has ended
@@ -739,8 +746,10 @@ def _route(fdnum: int32, name: Ptr[uint8]):
         sys_close(fd)
 
 
-# The first of the two /fd names of terminal s.
+# The first of the two /fd names of terminal s: 10, 8, 6, 4, then 12, 14.
 def _fdname(s: uint32) -> int32:
+    if s >= 4:
+        return 4 + 2 * cast[int32](s)
     return 10 - 2 * cast[int32](s)
 
 
@@ -776,16 +785,11 @@ def term_start() -> int32:
     sys_fdbind(0, kn, DEVFD_PIPE_W, a)
     sys_fdbind(0, kn + 1, DEVFD_PIPE_R, b)
     fp: Array[8, uint8]
-    # the keys' end is opened for each write (the name holds the pipe end
-    # meanwhile): flick has 16 descriptors, ten of them taken for good
-    # (0..2, /dev/draw's three, the plumber's four), and each terminal
-    # keeps one, its output's
+    # both ends are opened for each use, the keys' for a write and the
+    # output's for a poll (the names hold the pipe ends meanwhile): a
+    # terminal keeps none of flick's 16 descriptors (TM_MAX above)
     tm_kfd = kn
-    _fdpath(&fp[0], kn + 1)
-    tm_ofd = sys_open(cast[Ptr[char]](&fp[0]))
-    if tm_ofd < 0:
-        term_stop()
-        return -1
+    tm_ofd = kn + 1
     tm_argv[0] = cast[uint64]("hamsh")
     tm_argv[1] = 0
     ce: Ptr[uint8] = "COLUMNS="
@@ -808,8 +812,8 @@ def term_start() -> int32:
         sys_fdbind(0, 2, DEVFD_PIPE_W, b)
         # none of the terminals' pipe ends in the shell (they would keep
         # another terminal's shell's input open)
-        fk: int32 = _fdname(TM_MAX - 1)
-        while fk <= 11:
+        fk: int32 = 4
+        while fk <= 15:
             sys_fdbind(0, fk, DEVFD_CONS, 0)
             fk = fk + 1
         _route(0, "/fd/0")
@@ -846,17 +850,22 @@ def term_start() -> int32:
 def term_poll() -> uint32:
     if tm_ofd < 0:
         return 0
+    fp: Array[8, uint8]
+    _fdpath(&fp[0], tm_ofd)
+    fd: int32 = sys_open(cast[Ptr[char]](&fp[0]))
+    if fd < 0:
+        return 0
     got: uint32 = 0
     k: uint32 = 0
     while k < 16:
-        n: int64 = sys_read_nb(tm_ofd, &tm_rbuf[0], 256)
+        n: int64 = sys_read_nb(fd, &tm_rbuf[0], 256)
         if n < 0:
             # end of file: every writer has gone, the shell has ended
-            sys_close(tm_ofd)
             tm_ofd = -1
-            return 1
+            got = 1
+            break
         if n == 0:
-            return got
+            break
         i: int64 = 0
         while i < n:
             term_feed(cast[uint32](tm_rbuf[i]))
@@ -864,6 +873,7 @@ def term_poll() -> uint32:
         tm_bytes = tm_bytes + cast[uint64](n)
         got = 1
         k = k + 1
+    sys_close(fd)
     return got
 
 
@@ -953,9 +963,7 @@ def term_stop():
             sys_write(fd, "kill", 4)
             sys_close(fd)
     tm_kfd = -1
-    if tm_ofd >= 0:
-        sys_close(tm_ofd)
-        tm_ofd = -1
+    tm_ofd = -1
     sys_fdbind(0, _fdname(tm_cur), DEVFD_CONS, 0)
     sys_fdbind(0, _fdname(tm_cur) + 1, DEVFD_CONS, 0)
     tm_used = 0                         # (its pid stays until term_reap has it)

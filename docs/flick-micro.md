@@ -157,7 +157,7 @@ test.
 | full frame, RGB565, 320 x 480 | 307,200 | 44 % of the 704 KB program arena, or PSRAM (not fitted on every kit); it does not fit the 172 KB kernel heap |
 | one band of 16 rows, portrait (320 wide) | 10,240 | kernel heap |
 | one band, landscape (480 wide; the console) | 15,360 | kernel heap (the buffer is sized for this) |
-| `/dev/draw` in all: band 15 KB, two display lists of 8 KB (the new one and the one shown), two op tables of 256 x 24 bytes | 44,032 | taken at the first use: from the PSRAM's data heap on a board that has PSRAM (since 2026-12-11), else from the kernel heap |
+| `/dev/draw` in all: band 15 KB, two display lists of 8 KB (the new one and the one shown), two op tables of 256 x 24 bytes | 44,032 | taken at the first use: from the kernel heap's pool in PSRAM on a board that has PSRAM (since 2026-12-11), else from the kernel heap |
 
 What a frame buffer would buy is small: the panel keeps its own picture
 (GRAM), so a frame buffer only saves re-rasterizing the damaged area, and
@@ -243,21 +243,34 @@ place from flash on the Teensy (the serial shell's block is 160 KB at the
 prompt, `tests/imxrt/t41mem.sh`).
 
 **Several terminals** (David, 2026-12-12): the Terminal's tile starts a new
-one each time, up to three, each with its own hamsh, grid, card and title
-("Terminal", "Terminal 2", "Terminal 3": the number stays while it is open;
-a closed one's number is taken again by the next). A fourth is refused with
-the notification "3 terminals are open: close one first". A program sent to
-the terminal (Files, `plumb -p run`) goes to the one in front, or starts
-one. The cap is the kernel heap: each terminal costs about 15 KB of it (its
-shell's 6 KB kernel stack, the pipes, the process), and on the Teensy that
-heap is what is left of DTCM, 95 KB free on the board with one terminal.
-In the kit emulator's session three terminals leave 55 KB free (its rule
-is 40 KB at the fullest point); four would leave 40. Each shell's own 192
-KB block goes to the on-chip program memory and, when that is full, to the
-PSRAM. Each terminal keeps one descriptor of flick's sixteen (its output's
-pipe); its keys' pipe is opened for each write, through an `/fd` name of
-its own (`/fd/10 - 2s` and `/fd/11 - 2s`; a descriptor opened through an
-`/fd` name goes through the name, so two terminals cannot share one).
+one each time, up to six (three until 2026-12-14), each with its own hamsh,
+grid, card and title ("Terminal", "Terminal 2" ... "Terminal 6": the number
+stays while it is open; a closed one's number is taken again by the next).
+A seventh is refused with the notification "6 terminals are open: close one
+first". A program sent to the terminal (Files, `plumb -p run`) goes to the
+one in front, or starts one.
+
+What sets the cap. It was the kernel heap: each terminal cost 15 KB of it
+(its shell's 6 KB kernel stack, the two pipes' rings, the process), and on
+the Teensy that heap is what is left of DTCM. Since 2026-12-14 the rings
+are in the kernel heap's pool in PSRAM (handbook 5.3b) and a terminal
+costs 7 KB on-chip: in the kit emulator six terminals leave 57 KB of it
+free (three left 52 before; the session's rule is 40 KB at its fullest
+point). And it
+was flick's descriptors: each terminal kept one of the sixteen (its
+output's pipe) beside the eleven flick holds for good, and Files' copy
+needs two. Now a terminal keeps none: its output's pipe is opened for each
+poll and its keys' pipe for each write, through `/fd` names of its own (a
+descriptor opened through an `/fd` name goes through the name, so two
+terminals cannot share one). Those names are the cap now: a process has
+sixteen, flick's terminals take two each of the twelve above the standard
+ones (`/fd/10` and `/fd/11` for the first, down to `/fd/4`, then
+`/fd/12` to `/fd/15`), so six. Of the kernel's tables six terminals take
+12 of 32 pipes (16 until 2026-12-14) and 6 of 32 thread slots. Each
+shell's own 192 KB block goes to the on-chip program memory and, when that
+is full, to the PSRAM. On a board without PSRAM a terminal costs 15 KB of
+the on-chip heap as before and the terminal that does not fit is refused
+("Terminal: hamsh could not be started").
 
 ## 6. The on-screen keyboard
 
@@ -678,6 +691,7 @@ grow into: tried, and left.)
 | Files open | the block 40 to 48 KB (its tables and buffers 2.6 KB, the clipboard's 2 KB) |
 | the editor open | the block grows with the text in 8 KB steps, to 64 KB at the most (16 KB of text; its row tables and fields, 1 KB, in front of it); back when it closes |
 | after both close | 48 KB while the clipboard holds something, else 40 KB |
+| since six terminals (2026-12-14) | the grids of five more terminals are flick's static data: the block is 64 KB at home (48 with three, 2026-12-12), 80 with Files or the editor, and `GROW_flick` is 88 KB; all of it in PSRAM where there is some |
 | `/bin/edit` | 1.2 KB of flash; a 10 KB block for the moment it runs |
 | icons (2 at 32 pixels, 12 at 16) | 2.9 KB of the kernel's flash |
 | kernel heap | nothing kept. Reading a folder takes the kernel's listing snapshot (8 KB) for a moment; `fs/hvfs.ad` now takes a quarter of that, down to 512 bytes, when the heap has no 8 KB piece (with the terminal open it has a few KB, in pieces), so folders list then too |
