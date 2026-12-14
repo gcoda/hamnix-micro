@@ -202,6 +202,17 @@ rm -f $B/*.bin
 fi
 if want 3; then
 echo "[test] === 3. static checks on the images"
+# every system call's arguments reach the kernel: the table of stack
+# arguments (kernel/syscall.ad _stack_args_slow) against what each handler
+# uses and what the programs pass (tests/check_syscall_args.py); and the
+# check itself fails when an entry is taken out of the table
+python3 -I tests/check_syscall_args.py . > $B/syscall_args.log 2>&1; sarc=$?
+cat $B/syscall_args.log
+[ $sarc -eq 0 ] && ok "system call arguments: $(sed -n 's/^check_syscall_args: \([0-9]* system calls handled.*\)$/\1/p' $B/syscall_args.log)" || bad "system call arguments: the table of stack arguments and the handlers or the programs disagree ($B/syscall_args.log)"
+rm -rf $B/sa-neg; mkdir -p $B/sa-neg/kernel && sed '/^    if nr == SYS_SEG:$/{N;/bytes in the registers; reach/d}' kernel/syscall.ad > $B/sa-neg/kernel/syscall.ad
+for d in user lib tests demo; do ln -s "$(pwd)/$d" $B/sa-neg/$d; done
+python3 -I tests/check_syscall_args.py $B/sa-neg > $B/syscall_args_neg.log 2>&1; snrc=$?
+[ $snrc -eq 1 ] && grep -q 'FAIL SYS_SEG (530): the handler uses 1 argument(s) after the first, the table fetches 0' $B/syscall_args_neg.log && ok "system call arguments: with seg's entry taken out of the table the check fails and names it (the fault of 2026-12-14)" || bad "system call arguments: the check did not fail on a table without seg's entry ($B/syscall_args_neg.log)"
 for img in hmicro monitor ktest selftest; do
     undef="$("$NM" -u $B/$img.elf | wc -l)"
     [ "$undef" = 0 ] && ok "$img: no undefined symbols" || bad "$img: $undef undefined symbols"

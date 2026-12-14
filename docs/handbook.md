@@ -1425,6 +1425,19 @@ MPU lets that caller touch before the kernel uses it
 (`kernel/uaccess.ad`: `uok`, `ustr`): its own block, plus the flash
 window for reading. Anything else is `-EFAULT`.
 
+How many stack arguments a call takes is a table (`_stack_args_slow` in
+`kernel/syscall.ad`), and a call the table does not name takes none: its
+handler then reads zeros where the program passed values, and nothing
+says so. Three arguments were lost that way until 2026-12-14: `brk`'s
+flag, `hmicro_piece`'s third argument and, since the call was made,
+`hmicro_seg`'s `reach`. `tests/check_syscall_args.py` (in `make test`'s
+static checks) now reads the source and fails when, for any call, the
+handler uses more arguments than the table fetches, a program passes more
+than the table fetches, or the table fetches more than either; an
+argument that programs pass and the handler ignores is printed as a note
+(`mmap`'s offset, `munmap`'s length, `nslabel`'s fourth). The test also
+runs it on a copy with `seg`'s entry taken out, which must fail.
+
 **Numbering.** Calls that Hamnix also has carry Hamnix's native numbers
 (below 256 its classic calls, from 256 its Plan 9-style ones); Hamnix
 Micro's own start at 512. A number the kernel does not know returns
