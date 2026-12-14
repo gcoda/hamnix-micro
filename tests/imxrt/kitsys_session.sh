@@ -62,9 +62,17 @@ seg st48.mp3_s150
 sh 'play -i /sd/mp3/s44.mp3 /sd/mp3/m22v.mp3 "/sd/books/One File.mp3"'
 # an underrun: the second half written 1 s after the first, through the
 # same open file (one stream: two programs that each open /dev/audio are
-# two streams, and the end of one is no underrun)
+# two streams, and the end of one is no underrun).  The second half comes
+# as its first 64 frames, 8 ms of nothing (more than a block of the sink,
+# 5.8 ms) and the rest: the stream ran dry and is not started again on 64
+# frames (drivers/audio/audio.ad, AU_PRIME), so there is one underrun and
+# the half is whole.  hamsh writes a file in pieces of 64 frames anyway;
+# before the driver waited for a block's worth, the sink's interrupt
+# falling between the first of them gave 64 or 192 frames, silence, the
+# rest, and a second underrun: when the sound's clock had slipped against
+# the system's on a busy host (kitsys.sh), 2 of 24 runs.
 sh 'echo capture on > /dev/model/audio'
-sh 'echo rate 44100 > /dev/audioctl; f = open("/dev/audio", "wb") ; f.write(open("/sd/music/part1.raw", "rb").read()) ; sleep 1 ; f.write(open("/sd/music/part2.raw", "rb").read()) ; f.close() ; sleep 1'
+sh 'echo rate 44100 > /dev/audioctl; f = open("/dev/audio", "wb") ; f.write(open("/sd/music/part1.raw", "rb").read()) ; sleep 1 ; b = open("/sd/music/part2.raw", "rb").read() ; f.write(b[:256]) ; sleep 0.008 ; f.write(b[256:]) ; f.close() ; sleep 1'
 seg underrun
 # the mixer (drivers/audio/audio.ad): every open of /dev/audio a stream.
 # Three plays at once, each started a little after the one before; two that

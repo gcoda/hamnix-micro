@@ -153,7 +153,16 @@ In the Plan 9 way it needs no program: `echo vol 40 > /dev/audioctl`,
   written in small pieces: a thread for it would cost kernel heap.
 - **Underruns** play silence and are counted, for the stream and the
   device: an underrun is a silence after which more of the same stream
-  arrives (its writer was late); `silence` counts its frames. A stream
+  is played (its writer was late); `silence` counts its frames. A stream
+  with nothing playing (just begun, or run dry) is not started on less
+  than a block (256 frames): it waits for a block's worth, for its end, or
+  two blocks, whichever comes first. A writer that comes in small pieces
+  (`cat`: 32 frames; hamsh's `file.write`: 64) would else have its first
+  pieces played in a block of their own, silence after them, whenever the
+  sink's interrupt falls between two of them: a click, and a second
+  underrun of under a block (found 2026-12-14: the kit test's underrun
+  part counted 2 underruns in 2 of 24 runs, 192 and 64 frames of the
+  second half played first, then 64 and 192 frames of silence). A stream
   (re)begins with its first write or with a `rate`, `flush` or `title`
   command (every player writes them first), so the end of one file and the
   start of the next is not an underrun, and neither is the end of one
@@ -438,7 +447,10 @@ has ended and its ring has played out.
   `/dev/audioctl`'s stream lines;
   flick's chime over Music (its two notes found in the capture over the
   music's tone); the underrun test writes both halves through one open
-  file (two `cat`s are two streams now).
+  file (two `cat`s are two streams now), the second half as its first 64
+  frames, 8 ms of nothing (longer than a block), and the rest: one
+  underrun, both halves whole (without the wait for a block's worth: two
+  underruns every time).
 - **CPU** (`tests/imxrt/audioload.sh`, A.7, under `-icount`: instructions,
   not the chip): one stream as before (6,169 instructions a block at gain
   1); two streams 21,767 a block (0.62 % of 600 MHz at 44.1 kHz), three

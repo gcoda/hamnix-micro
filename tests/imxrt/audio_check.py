@@ -19,7 +19,9 @@ the frames between the previous count and N.  Checked per part:
   * each channel's tone has its own frequency (zero crossings);
   * a start begins with the MQS driver's DC ramp (0 V up to the middle);
   * the underrun part: both halves arrive whole, with silence between, and
-    /dev/audioctl counts exactly one underrun;
+    /dev/audioctl counts exactly one underrun (the second half is written
+    as 64 frames, a pause longer than a block, and the rest: a stream that
+    ran dry is not started again on less than a block);
   * the model saw no FIFO underflow, no request unserved, no frame sent
     with the SAI set up wrongly;
   * MP3 parts (seg-FILE.mp3, seg-FILE.mp3_tMS for play -t MS, seg-FILE.mp3_sPCT

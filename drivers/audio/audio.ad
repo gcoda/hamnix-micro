@@ -67,9 +67,15 @@
 # calls audio_fill(dst, frames) from its DMA interrupt for every block: the
 # streams are mixed with their gains, summed in 32 bits and clipped to 16;
 # what no stream gives is silence.  A silence after which more of the same
-# stream is written (its writer was late) is an UNDERRUN, counted with its
-# length; the end of a stream is not.  A stream (re)starts with its first
-# write, or with a rate, flush or title command.  Volume changes, pause and
+# stream is played (its writer was late) is an UNDERRUN, counted with its
+# length when the stream plays again; the end of a stream is not.  A stream
+# with nothing playing -- just begun, or run dry -- is not started on less
+# than a block: it waits for a block's worth, for its end, or AU_PRIME
+# blocks, whichever comes first (a writer that comes in small pieces, as
+# hamsh's file.write does, 64 frames at a time, would else have its first
+# pieces played in a block of their own with silence after them, when the
+# sink's interrupt falls between them: a second, short underrun).  A stream
+# (re)starts with its first write, or with a rate, flush or title command.  Volume changes, pause and
 # resume ramp the gain over a few blocks, a flush within one: no clicks
 # inside a stream; a stream comes in at its own first sample.
 #
@@ -100,6 +106,7 @@ AU_CHUNK: uint32 = 32                # frames mixed at a time in 32 bits (the in
 # does not depend on it (PLL4).
 AU_CPU_FLOOR_HZ: uint32 = 132000000
 AU_BIG: uint32 = 256                 # a write of this many frames starts the output at once
+AU_PRIME: uint32 = 2                 # blocks a stream with nothing playing waits for a block's worth
 
 # a stream's flags
 AS_USED: uint32 = 1                  # the slot is taken
@@ -140,6 +147,8 @@ class AuStream:
     underruns: uint64
     silence: uint64
     dry_frames: uint64
+    hold: uint32                     # blocks it has waited for a block's worth (AU_PRIME)
+    pad: uint32
     title: Array[48, uint8]
 
 
@@ -337,9 +346,24 @@ def audio_fill(dst: Ptr[uint32], n: uint32) -> int32:
             if (fl & AS_PAUSED) != 0 and g0 == 0:
                 au_s[i].gcur = 0        # paused and faded out: hold the ring
             elif _q(i) > 0:
-                on[i] = 1
-                nact = nact + 1
-                one = i
+                if _q(i) < n and ((fl & AS_DRY) != 0 or au_s[i].head == au_s[i].sbeg) and (fl & (AS_CLOSED | AS_FLUSH)) == 0 and au_s[i].hold < AU_PRIME:
+                    # nothing of it playing and less than a block there:
+                    # not started on that (the block is silence for it)
+                    au_s[i].hold = au_s[i].hold + 1
+                    waiting = 1
+                else:
+                    au_s[i].hold = 0
+                    if (fl & AS_DRY) != 0:
+                        # it plays again after running dry: an underrun
+                        au_s[i].underruns = au_s[i].underruns + 1
+                        au_s[i].silence = au_s[i].silence + au_s[i].dry_frames
+                        au_underruns = au_underruns + 1
+                        au_silence = au_silence + au_s[i].dry_frames
+                        au_s[i].flags = fl & (0xFFFFFFFF - AS_DRY)
+                        au_s[i].dry_frames = 0
+                    on[i] = 1
+                    nact = nact + 1
+                    one = i
             want[i] = _q(i)
         i = i + 1
     got: uint32 = 0                     # the most frames any stream gave
@@ -406,9 +430,9 @@ def audio_fill(dst: Ptr[uint32], n: uint32) -> int32:
                 fl2 = fl2 & (0xFFFFFFFF - AS_FLUSH)
             if on[i] != 0 and want[i] >= n and _q(i) < au_s[i].low:
                 au_s[i].low = _q(i)
-            if gave[i] < n and (fl2 & (AS_PAUSED | AS_CLOSED)) == 0 and au_s[i].tail != au_s[i].sbeg:
-                # silence where its ring ran dry after it had begun: an
-                # underrun if its writer comes back with more (_push)
+            if gave[i] < n and (fl2 & (AS_PAUSED | AS_CLOSED)) == 0 and au_s[i].head != au_s[i].sbeg:
+                # silence where its ring ran dry after it had begun to
+                # play: an underrun when it plays again (above)
                 fl2 = fl2 | AS_DRY
                 au_s[i].dry_frames = au_s[i].dry_frames + cast[uint64](n - gave[i])
             if (fl2 & AS_WWAIT) != 0 and au_cap - _q(i) >= au_cap / 2:
@@ -762,6 +786,7 @@ def _new_stream(i: uint32):
     au_s[i].sbeg = au_s[i].tail
     au_s[i].flags = au_s[i].flags & (0xFFFFFFFF - AS_DRY)
     au_s[i].dry_frames = 0
+    au_s[i].hold = 0
     au_s[i].low = au_cap
     cpu_irq_restore(irq)
 
@@ -838,14 +863,6 @@ def _push(i: uint32, src: uint64, frames: uint32) -> int64:
             rt_memcpy(ring, src + cast[uint64](k + a) * 4, cast[uint64](m - a) * 4)
         irq: uint32 = cpu_irq_save()
         au_s[i].tail = au_s[i].tail + m
-        fl: uint32 = au_s[i].flags
-        if (fl & AS_DRY) != 0 and au_on != 0:
-            au_s[i].underruns = au_s[i].underruns + 1
-            au_s[i].silence = au_s[i].silence + au_s[i].dry_frames
-            au_underruns = au_underruns + 1
-            au_silence = au_silence + au_s[i].dry_frames
-        au_s[i].flags = fl & (0xFFFFFFFF - AS_DRY)
-        au_s[i].dry_frames = 0
         cpu_irq_restore(irq)
         k = k + m
         _kick_after(i, frames)

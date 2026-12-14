@@ -97,6 +97,24 @@ for f in $B/gen/mp3/*.mp3; do $B/mp3ref/mp3ref "$f" $B/mp3ref/$(basename "$f" .m
 # commands, while the guest waits for them: the checks that depend on how
 # long something played type the action and the observation on one line
 # (kitsys_session.sh, `tapsh`).
+#
+# And one thing more follows the host (2026-12-14).  An idle guest's clock
+# is the host's, and QEMU wakes it for a timer when the host lets QEMU run:
+# on a busy host late, by milliseconds, at times by tens.  The guest's
+# clock has then moved on by the whole of that.  The kernel's tick does not
+# lose it (idle, it is one long count of SysTick, read back afterwards:
+# kernel/tickless.ad), but a periodic timer whose periods ran out meanwhile
+# interrupts once for all of them, and the sound model's bit clock (TIMER0,
+# 2 kHz, so many frames a tick: kitsys/devices.ad) is one: while the guest
+# idles with the sound running, the sound's clock falls behind the
+# system's by the host's lateness.  Measured with six of these runs side by
+# side: the second of silence in the underrun part is 39919 frames on an
+# idle host, every time, and down to 37103 on the busy one (64 ms lost in
+# that second).  So where the sink's blocks fall against the system's
+# clock is not the same from run to run, and no check may depend on it.
+# One did: the underrun part, until the driver stopped starting a dry
+# stream on less than a block (drivers/audio/audio.ad).  The amounts of
+# sound, their order and their content do not depend on it.
 QFLAGS="-M mps2-an500 -nographic -monitor none -serial stdio -no-reboot -icount shift=0,sleep=on"
 rm -f $B/uart.in $B/frames.bin $B/audio.bin; mkfifo $B/uart.in; : > $B/shell.out
 timeout 1800 "$QEMU" $QFLAGS -serial file:$B/frames.bin -serial file:$B/audio.bin -device loader,file=$B/card.img,addr=0x20200000 -kernel $B/hmicro.elf <$B/uart.in >$B/shell.out 2>$B/shell.err &
