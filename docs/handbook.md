@@ -580,7 +580,7 @@ a reply to its caller 256 bytes at a time the same way. An allocation
 asked for in a handler or with interrupts masked is on-chip whatever its
 class, and freeing external memory there is counted as the caller's bug
 (`bad-free` in `/proc/kheap`; the tests want 0). File data, with a second
-pool, comes from it alone and leaves 64 KB of it for the kernel's own bulk
+pool, comes from it alone and leaves a 32nd of it (64 KB of 2 MB) for the kernel's own bulk
 data: a full `/tmp` no longer touches the on-chip heap (5.7). Network
 streams are not here at all: netd is a program and its buffers are in its
 own block.
@@ -875,7 +875,7 @@ So the heap has a **reserve** (`mm/slab.ad`). An allocation for *file
 data* (tmpfs chunks through `mm/page_alloc.ad`, and tmpfs's chunk tables)
 is refused when it would leave less than `km_reserve` bytes free **in one
 piece**. (On a board whose kernel heap has a second pool, 5.3b, file data
-comes from that pool only and must leave 64 KB of it; the on-chip heap is
+comes from that pool only and must leave a 32nd of it; the on-chip heap is
 then not theirs at all, and the reserve there is not needed.) `kernel_init` sets `km_reserve` to what starting one process
 takes: one kernel stack, one argument buffer and 4 KB (8,704 bytes on the
 Feather). The kernel's own allocations are not limited; they are what the
@@ -2683,7 +2683,7 @@ These follow from the design above; the README has the full list.
   that may wait itself, and the other requests on that mount wait behind it.
 * **Files in `/` are RAM and share the kernel heap.** On the Feather a
   few kilobytes of files is a lot. On a Teensy with PSRAM their data is in
-  a quarter of the PSRAM instead (2 or 4 MB, less 64 KB kept for the
+  a quarter of the PSRAM instead (2 or 4 MB, less a 32nd kept for the
   kernel's pipes and 9P messages, which live there too: 5.3b).
 * **A program in PSRAM has its stack there too**, and its whole block:
   one MPU region covers a process. The data cache makes that cheap for a

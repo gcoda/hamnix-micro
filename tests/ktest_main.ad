@@ -508,7 +508,7 @@ def test_pools():
         k = k + 1
     left: uint64 = heap_free_bytes(&xheap)
     pp: uint64 = kmalloc_c(4096, KC_PIPE)
-    check(cast[uint32](nf > 16 and nf < 32 and onchip == 0 and left >= km_xreserve and left < km_xreserve + 8192 + 64 and km_data_refused == ref0 + 1 and kheap.used_bytes == used1), "pools: file data fills the external pool up to the part kept for the kernel (64 KB) and is then refused; none of it on-chip")
+    check(cast[uint32](nf > 16 and nf < 32 and km_xreserve == 8192 and onchip == 0 and left >= km_xreserve and left < km_xreserve + 8192 + 64 and km_data_refused == ref0 + 1 and kheap.used_bytes == used1), "pools: file data fills the external pool up to the part kept for the kernel (a 32nd of it) and is then refused; none of it on-chip")
     check(cast[uint32](pp != 0 and kmem_is_ext(pp) != 0), "pools: ... and a pipe's ring still fits there")
     kfree(pp)
     while nf > 0:

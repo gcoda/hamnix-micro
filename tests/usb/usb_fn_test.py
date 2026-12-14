@@ -494,7 +494,7 @@ try:
         sz = [int(x) for x in re.findall(r"^\s*(\d+)\s", t or "", re.M)]
         bigfile = len(sz) >= 2 and sz[0] == 2 * sz[1] and sz[0] > 256 * 1024
         k = 1
-        while k < 12:                       # until a copy finds no room (the kernel heap takes file data too, after PSRAM)
+        while k < 12:                       # until a copy finds no room (the pool in PSRAM less the 32nd kept for the kernel; the on-chip heap takes no file data then, mm/slab.ad)
             t = uart.sh("cp /bin/hamsh /tmp/fill%d" % k, 60)
             k += 1
             if t is None or "short write" in t or "cannot" in t:

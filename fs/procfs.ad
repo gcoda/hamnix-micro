@@ -876,7 +876,7 @@ def proc_listdir(buf: Ptr[uint8], cap: uint64) -> uint64:
     pb.p = buf
     pb.n = 0
     pb.cap = cap
-    pb_s(&pb, "version\nuptime\ntasks\nmeminfo\nmounts\nrealtime\npower\nscreen\nkeys\nconsole\nstacks\nsvc\nblocks\n9p\nkheap\n")
+    pb_s(&pb, "version\nuptime\ntasks\nmeminfo\nmounts\nrealtime\npower\nscreen\nkeys\nconsole\nstacks\nsvc\nblocks\n9p\n")
     i: uint32 = 0
     while i < THREAD_MAX:
         if threads[i].state != T_UNUSED and (threads[i].flags & (TF_PROC | TF_THREAD)) == TF_PROC:

@@ -253,6 +253,7 @@ def _km_inject() -> uint32:
 
 def kmem_add_data_ram(start: uint64, end: uint64):
     heap_init(&xheap, start, end)
+    km_xreserve = ((end - start) / 32) & 0xFFFFFFFFFFFFF000
     xheap_on = 1
 
 
@@ -292,12 +293,13 @@ def kmem_add_ext(start: uint64, end: uint64):
 
 # File data (tmpfs chunks and tables, the flash file systems' write
 # buffers).  With an external pool it comes from there and from nowhere
-# else, and must leave km_xreserve bytes of it free: the kernel's own bulk
-# data (pipes, 9P messages) lives there too and a file may not take its
-# room; the on-chip heap is then never used for files.  Without one (or for
+# else, and must leave km_xreserve bytes of it free (a 32nd of the pool: 64
+# KB of the 2 MB an 8 MB PSRAM gives): the kernel's own bulk data (pipes,
+# 9P messages) lives there too and a file may not take its room; the
+# on-chip heap is then never used for files.  Without one (or for
 # a request with interrupts masked) it comes from the on-chip heap and must
 # leave the reserve there (above).
-km_xreserve: uint64 = 65536
+km_xreserve: uint64 = 0
 
 
 @noinline

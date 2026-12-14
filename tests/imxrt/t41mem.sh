@@ -246,7 +246,7 @@ if [ "$PS" != 0 ]; then
     # it could grow to 192 KB and no further: a shell is placed where it can
     # grow to its 448 KB first, kernel/proc.ad _block_alloc)
     expect "psram: a second shell (FASTMEM) where it can grow to its 448 KB: the PSRAM, on-chip RAM having no such place beside the first" $S '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram hamsh$'
-    expect "psram: /proc/kheap: the external pool" $S '^external: 10[0-9]{5} bytes, free [0-9]+ in [0-9]+ pieces, the largest [0-9]+; files leave 65536$'
+    expect "psram: /proc/kheap: the external pool" $S '^external: 10[0-9]{5} bytes, free [0-9]+ in [0-9]+ pieces, the largest [0-9]+; files leave 32768$'
     expect "psram: /proc/kheap: a pipe's ring is in the external pool, none of it on-chip" $S '^pipe +0 +[0-9]+ +4112 +1 external$'
     expect "psram: /proc/kheap: the data of files in / is in the external pool, none of it on-chip" $S '^file-data +0 +[0-9]+ +[1-9][0-9]* +[0-9]+ external$'
     expect "psram: /proc/kheap: kernel stacks on-chip only" $S '^kstack +[1-9][0-9]* +[0-9]+ +0 +[0-9]+ on-chip$'
