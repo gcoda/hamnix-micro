@@ -1515,7 +1515,7 @@ def test_proc():
     check(cast[uint32](code == 31), "proc: a heap in the program's own block (mmap, munmap, reuse), 1 MB more from a piece, more than any memory refused")
     code = run_prog("/bin/ptest", "wall", nul, nul)
     printk1("   ptest wall -> %d\n", cast[uint64](code))
-    check(cast[uint32](code == 0), "proc: the allocator's chain: with a child process behind its block a 64 KB program takes 3 MB in 30 allocations from pieces, every piece back with the kernel when freed, 3 MB in one, 60 MB refused")
+    check(cast[uint32](code == 0), "proc: the allocator's chain: a 64 KB program with a child process behind it takes 3 MB in 30 allocations from pieces and gives every piece back; of ProgArenaFailed only the 60 MB it is refused, not its block's tries to grow")
     check(cast[uint32](parena_live() == plive0 and kheap.n_live == klive0), "proc: ... and nothing of it left: no block of the program arena, no kernel memory (the process's table of pieces)")
     # a new program must find nothing in its registers (user/progs/regprobe.S
     # exits with 1 = core register, 2 = FP register, 4 = FPSCR not zero)

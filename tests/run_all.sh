@@ -1167,7 +1167,8 @@ expect "second segment: a freed one is not the process's any more (a fault, stat
 for l in "3000000 bytes in 30 allocations" "every allocation holds what was written, the rest zeros" \
     "allocations outside the block, in pieces /proc/blocks lists" "a system call takes a piece's bytes" \
     "all freed: every piece went back to the kernel" "one allocation of 3000000 bytes, one piece" \
-    "more than the arena holds is refused" "and the allocator goes on"; do
+    "more than the arena holds is refused" "and the allocator goes on" \
+    "ProgArenaFailed counted 1 refusal(s): the 60 MB (and what else was not given), no try"; do
     [ "$(grep -c "^chain: $l\$" $S)" = 2 ] && ok "heap in pieces: $l (alone, and with a child process behind the block)" || bad "heap in pieces: '$l' not printed twice"
 done
 expect "heap in pieces: with a child process behind it the block cannot grow, and the program takes its megabytes all the same" $S '^chain: the block cannot grow: the memory behind it is taken$'
@@ -1175,7 +1176,8 @@ expect "heap in pieces: both runs end with status 0" $S '^chain 0$'
 expect "heap in pieces: ... (the one with the child behind the block)" $S '^wall 0$'
 expect "heap in pieces: another process cannot read a process's piece: it is ended (139), the piece untouched" $S '^guard: another process reading the piece was ended \(139\); the piece is as it was$'
 expect "heap in pieces: ... (status 0)" $S '^guard 0$'
-grep -A1 '^leak: ending with 2 MB in a piece$' $S | grep -q '^pieces: 0 in /proc/blocks$' && ok "heap in pieces: a process that ends holding 2 MB in a piece: given back" || bad "heap in pieces: after a process ended with pieces: $(grep -A1 '^leak: ending' $S | tr '\n' ' ')"
+grep -A2 '^leak: ending with 2 MB in a piece$' $S | grep -q '^pieces: 0 in /proc/blocks$' && ok "heap in pieces: a process that ends holding 2 MB in a piece: given back" || bad "heap in pieces: after a process ended with pieces: $(grep -A2 '^leak: ending' $S | tr '\n' ' ')"
+expect "heap in pieces: 2 MB taken (the block's try to grow, then a piece): nothing counted in ProgArenaFailed" $S '^leak: ProgArenaFailed counted 0 refusal\(s\)$'
 expect "/proc/meminfo: FileMax, the largest file in / (512 chunks of 4 KB here)" $S '^FileMax: +2048 kB$'
 expect "a write past the largest file: the writer is told (EFBIG, once)" $S '^seq: write: file too large \(a file in / is at most the size /proc/meminfo calls FileMax\)$'
 expect "... and the file holds exactly FileMax bytes" $S '^ *2097152$'

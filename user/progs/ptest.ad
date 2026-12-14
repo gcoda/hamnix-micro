@@ -326,6 +326,31 @@ def _blocks_pieces() -> int32:
     return c
 
 
+def _arena_failed() -> uint64:
+    # /proc/meminfo's ProgArenaFailed: what programs asked the program
+    # arena for and could not get at all
+    bf: int32 = sys_open("/proc/meminfo")
+    n: int64 = sys_read(bf, &big[0], 5999)
+    sys_close(bf)
+    key: Ptr[uint8] = "ProgArenaFailed:"
+    k: int64 = 0
+    while k + 16 < n:
+        j: int64 = 0
+        while j < 16 and big[k + j] == key[j]:
+            j = j + 1
+        if j == 16:
+            k = k + 16
+            while k < n and big[k] == 32:
+                k = k + 1
+            v: uint64 = 0
+            while k < n and big[k] >= 48 and big[k] <= 57:
+                v = v * 10 + cast[uint64](big[k] - 48)
+                k = k + 1
+            return v
+        k = k + 1
+    return 999999
+
+
 def put_dec(v: uint64):
     d: Array[24, uint8]
     i: uint32 = 24
@@ -354,6 +379,7 @@ def t_chain(wall: uint32, small: uint32) -> int32:
         one_n = 60000
     e0: int64 = hmicro_syscall(521, 0, 0, 0, 0, 0, 0)
     p0: int32 = _blocks_pieces()        # other processes' pieces
+    f0: uint64 = _arena_failed()
     good: int32 = 0                     # checks that held (a line each)
     pid: int32 = 0
     if wall != 0:
@@ -446,6 +472,18 @@ def t_chain(wall: uint32, small: uint32) -> int32:
         puts("chain: and the allocator goes on\n")
         good = good + 1
     hmicro_free(small)
+    # the blocks that could not grow, the pieces that could not grow where
+    # they lay and the larger sizes tried first are not refusals; the 60 MB
+    # are, and (when memory was short) each allocation that was not made
+    fd2: uint64 = _arena_failed() - f0
+    puts("chain: ProgArenaFailed counted ")
+    put_dec(fd2)
+    puts(" refusal(s)")
+    if fd2 == 1 + (CHAIN_N - got):
+        puts(": the 60 MB (and what else was not given), no try\n")
+        good = good + 1
+    else:
+        puts(": NOT the 60 MB alone\n")
     if pid > 0:
         cp: Array[32, uint8]
         k: uint32 = 0
@@ -471,7 +509,7 @@ def t_chain(wall: uint32, small: uint32) -> int32:
         sys_write(cf, "kill", 4)
         sys_close(cf)
         sys_waitpid(pid)
-    if got == CHAIN_N and good == 7 + cast[int32](wall):
+    if got == CHAIN_N and good == 8 + cast[int32](wall):
         return 0
     return 100 + good
 
@@ -1091,8 +1129,12 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         return 2
     if seq(cmd, "leak") != 0:
         # ends holding memory in pieces: the kernel gives them back
+        lf: uint64 = _arena_failed()
         if hmicro_alloc(2000000) != 0 and _blocks_pieces() >= 1:
             puts("leak: ending with 2 MB in a piece\n")
+        puts("leak: ProgArenaFailed counted ")
+        put_dec(_arena_failed() - lf)
+        puts(" refusal(s)\n")
         return 0
     if seq(cmd, "pieces") != 0:
         puts("pieces: ")

@@ -772,7 +772,7 @@ p9srv_demo
 hamsh$ ls -l /bin | grep -v flash | head -5
 -r-xr-xr-x hmicro 1400	hello
 -r-xr-xr-x hmicro 4476	help
--r-xr-xr-x hmicro 35124	ptest
+-r-xr-xr-x hmicro 36668	ptest
 -r-xr-xr-x hmicro 1576	crel
 -r-xr-xr-x hmicro 1248	halt
 --- status 0

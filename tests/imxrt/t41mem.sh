@@ -254,6 +254,7 @@ else
     expect "heap in pieces: a program with a child process behind its block takes its allocations from pieces (80 KB in the 704 KB arena)" $S '^chain: 80000 bytes in 2 allocations$'
     expect "heap in pieces: ... and one allocation of 60 KB" $S '^chain: one allocation of 60000 bytes, one piece$'
 fi
+expect "heap in pieces: ProgArenaFailed counted the 60 MB asked for on purpose and nothing else (no try: system call 521's flag, 533's least size)" $S '^chain: ProgArenaFailed counted 1 refusal\(s\): the 60 MB'
 expect "heap in pieces: the block could not grow" $S '^chain: the block cannot grow: the memory behind it is taken$'
 expect "heap in pieces: every check of the chain held (status 0): contents, a system call on a piece, every piece given back, too much refused" $S '^wall 0$'
 expect "a second shell runs a script of 402 lines (its tokens and syntax nodes all at once)" $S '^deadend 2400$'

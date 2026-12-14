@@ -552,7 +552,12 @@ asks for more than it needs yet is not a failure), of op 3 only the
 refusal of a new place, and op 1 not at all (the caller moves the piece
 or takes another). `hmicro_brk_try` is `hmicro_brk` for a caller that goes
 on in a piece when the block cannot grow: its refusal is not counted
-either. The allocator, `hmicro_heap` and the shell use it.
+either. The allocator, `hmicro_heap` and the shell use it. (Until the
+day's second commit the flag and op 0's `c` never reached the kernel: the
+system call entry takes every argument after the first from the caller's
+stack and was told of none for 521 and of two for 533. On the board that
+day `ptest wall` counted 9 where 1 is right. `ptest chain`, `wall` and
+`leak` now print what they added to the counter, and the tests check it.)
 
 What else sees a piece (the segment and the others alike):
 
@@ -800,7 +805,8 @@ works from a piece.
 64 KB program, with a child process behind its block; every byte checked;
 a system call given a piece's memory; all freed and every piece back with
 the kernel; one allocation of 3 MB; 60 MB refused and the allocator still
-working), `ptest guard` (a child process that reads the parent's piece
+working; `ProgArenaFailed` read before and after: one refusal, the 60 MB),
+`ptest guard` (a child process that reads the parent's piece
 is ended with status 139) and `ptest leak` (a process ends holding
 2 MB in a piece: none is left in `/proc/blocks`), in `make test` and `make
 test-m4` (one piece, grown in place); `ptest wall` from
