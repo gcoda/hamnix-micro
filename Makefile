@@ -147,8 +147,10 @@ HEAP_p9test  := 8192
 HEAP_adct_files := 8192
 PROGS_HAMNIX := echo cat ls cp rm mkdir wc head grep hamsh mv touch tail sort uniq tr date df free ps kill od tee cut seq vi p9srv_demo
 STACK_hamsh  ?= 65536
-# adderc, the compiler on the device (docs/onboard-compiler.md): its tables are
-# 3.3 MB of .bss; the import walk recurses with a 5 KB frame a level
+# adderc, the compiler on the device (docs/onboard-compiler.md): 1 MB of .bss;
+# its large tables are in a second segment of its own (hmicro_seg) that takes
+# what the program compiled needs (half a megabyte for a small one, 2.1 MB
+# for ls).  The import walk recurses with a 7 KB frame a level
 STACK_adderc    ?= 131072
 GROW_hamsh   ?= 2097152
 # The order of the shell's functions in its file: the language engine's hot
@@ -307,8 +309,12 @@ $(B)/user/adderc.ll: $(B)/adderc/adderc.ad $(HOST_AC) | $(B)/user
 # The programs of adderc's tests (tests/adderc/run.sh), built here the normal way
 # to compare with what adderc makes of them: not in /bin, and not in
 # $(B)/user, whose programs the tests count as /bin's.
-ADCT_BINS := $(patsubst tests/adderc/progs/%.ad,$(B)/adct/%,$(wildcard tests/adderc/progs/*.ad))
+ADCT_BINS := $(patsubst tests/adderc/progs/%.ad,$(B)/adct/%,$(wildcard tests/adderc/progs/*.ad)) $(B)/adct/bench
 $(B)/adct/%.ll: tests/adderc/progs/%.ad $(SRC_USER) $(HOST_AC) $(SRCROOT)
+	@mkdir -p $(B)/adct
+	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(AOPT) $(PROG_AFLAGS) $(abspath $<) $(abspath $@)
+# (the benchmark of tests/adderc/run.sh)
+$(B)/adct/%.ll: tests/adderc/%.ad $(SRC_USER) $(HOST_AC) $(SRCROOT)
 	@mkdir -p $(B)/adct
 	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(AOPT) $(PROG_AFLAGS) $(abspath $<) $(abspath $@)
 

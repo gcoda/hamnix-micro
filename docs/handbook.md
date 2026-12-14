@@ -2519,7 +2519,7 @@ this board. Words instead of a letter say what the situation is.
 | Services | E | E | untested | E; **starting a service not confirmed on the board** |
 | Out-of-memory reserve | E | E | untested | E, **H** (refusal, recovery with `rm`, 14 background jobs refused cleanly) |
 | The editor (`vi`) | E | E | untested | E; not run on the board |
-| Adder compiled on the device: `adderc` (2026-12-13, [`onboard-compiler.md`](onboard-compiler.md)) | E | E (float64 in software) | E in QEMU with its memory and PSRAM; never on the board | – |
+| Adder compiled on the device: `adderc` (2026-12-13; registers and growing tables 2026-12-14, [`onboard-compiler.md`](onboard-compiler.md)) | E | E (float64 in software) | E in QEMU with its memory and PSRAM; the first version on the board 2026-12-13 (hello, two test programs), this one not | – |
 | Display and keyboard stacks | E (fake panel, chip model) | E | – | – |
 | SHT4x sensor as files | E (emulated sensor) | E | – | – |
 | UART receive, DMA driver | – | – | – | M, E, **H** |

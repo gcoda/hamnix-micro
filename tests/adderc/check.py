@@ -11,7 +11,8 @@ device succeeds and its output is byte for byte NAME.h (cmp is silent).
 Then each of TOOLS ("wc seq ..."): adderc compiles user/hamnix/TOOL.ad on the
 device, and every line it is tried with answers the same with /bin/TOOL and
 /tmp/TOOL (output and status; the path of the program itself, where it
-prints it, read as TOOL).  Then the error messages."""
+prints it, read as TOOL).  Then the benchmark (tests/adderc/bench.ad): the
+same lines from both builds.  Then the error messages."""
 import re, sys
 
 out, tools, names = sys.argv[1], sys.argv[2].split(), sys.argv[3:]
@@ -114,6 +115,22 @@ for tl in tools:
         ok("%s compiled on the device answers as /bin/%s on %d lines" % (tl, tl, nsame))
     take("rm ")
 take("cd /")
+# the benchmark: the same lines from the normal toolchain's program and from
+# the one adderc made here
+b = take("adderc /sd/adderc/bench.ad")
+if b is not None:
+    if b[2] == "status 0" and text(b) == "":
+        ok("adderc on the device compiles the benchmark")
+    else:
+        bad("adderc on the device compiling the benchmark: %s (%s)" % (text(b), b[2]))
+b1 = take("/sd/adderc/bench.l")
+b2 = take("/tmp/bench")
+if b1 is not None and b2 is not None:
+    if len(text(b1).split("\n")) == 9 and text(b1) == text(b2) and b1[2] == b2[2] == "status 0":
+        ok("the benchmark compiled on the device prints the normal toolchain's 9 lines")
+    else:
+        bad("the benchmark: adderc's printed\n%s (%s)\nthe normal toolchain's\n%s (%s)" % (text(b2), b2[2], text(b1), b1[2]))
+take("rm ")
 for _ in range(3):
     take("echo ")
 b = take("adderc /tmp/bad.ad")

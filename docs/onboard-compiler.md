@@ -5,8 +5,11 @@
 Roadmap, wave 3: "A small scripting language or Adder on the device: build
 and run programs on the tablet itself: the self-hosting goal". The scripting
 half is hamsh's language engine ([`hamsh-python.md`](hamsh-python.md)); this
-is the compiler half. **Built 2026-12-13, emulators only** (QEMU's two boards
-and the Teensy's memory in QEMU; not yet on the board).
+is the compiler half. **Built 2026-12-13**; that first version ran on the
+Teensy the same day (hello and two of the test programs, each compiled in
+well under a second). **What this page describes is the version of
+2026-12-14** (registers, tables that grow: sections 3 and 4), **emulators
+only** (QEMU's two boards and the Teensy's memory in QEMU).
 
 ```
 hamsh$ adderc hello.ad -o /tmp/hello
@@ -64,7 +67,7 @@ Everything the LLVM lane compiles for thumbv7em, with these exceptions:
 | `extern "C"` functions | there is no C on the device; a call is an error ("no such function") |
 | `asm_volatile("...")` | only `nop`, `dmb`, `dsb`, `isb`, `wfi`, `wfe`, `sev`, `bkpt` (there is no assembler) |
 | `__syscallN` | refused, as on the LLVM lane for this target: use the `sys_*` functions |
-| size | one program with its imports and the run-time: 20480 tokens, 10240 syntax nodes, 4096 SSA values and 128 blocks in one function, 2048 functions, 1024 globals, 128 KB of code. Past a limit adderc says which |
+| size | the tokens, the syntax nodes, one function's SSA values and blocks and the output take what the program needs (section 4) until the memory is used up ("out of memory: the program is too large to compile here"); fixed: 2048 functions, 1024 globals, 1024 struct fields, 256 names in one function. Past a limit adderc says which |
 
 What the LLVM lane refuses for every target (`for` loops, methods and the
 other constructs outside its subset) adderc refuses too, with the function
@@ -98,17 +101,41 @@ arguments where `kernel/syscall.ad` reads them), the heap bounds, the stack
 size, the atomics of `lib/thread.ad`, and the entry point, which turns the
 kernel's (argc, argv, envp) into a call of `hmicro_crt_start`.
 
-**Code.** Every SSA value lives in an 8-byte stack slot; slots are reused once
-a value is dead (liveness over the CFG, then a linear scan); constants and the
-addresses of globals, functions and stack arrays are made again where they
-are used. Values are the IR's 64-bit words; where the back end knows a value
-is a 32-bit one (a narrowing, a narrow load, a comparison) it uses the 32-bit
-instructions (`UDIV`, `SDIV`, `VCVT`). 64-bit division and the 64-bit integer
-<-> float64 conversions are Adder functions in adderc's prelude
+**Code** (Adder's `docs/adderc.md` has the whole of it). Before a
+function's code is written its SSA values are gone over: constants are
+folded, a copy shares its source's place, and what is known of each value's
+size is worked out (how many low bits it has, zero- or sign-extended). The
+IR's values are 64-bit words, but one whose high word is 0, or the sign of
+its low word, or never read, is kept as **one 32-bit word** and its
+operations are the 32-bit ones; the language's 32-bit wrap leaves nearly
+every value of a tool that way, and a `uint64` or `float64` is two words.
+A linear scan over the live intervals gives each value a **register**, r4
+to r11, while there is one, else a stack slot. A compare is done in the
+branch that uses it (`CMP`/`Bcc`, `CBZ`), a sum that is only an address in
+the load or store, a constant as an immediate; a function that names
+globals three times or more keeps the address of .data in r7; the 16-bit
+encodings are used wherever they exist (each function is emitted twice, so
+that near branches get theirs). A caller writes the high word of an argument
+only when the function called reads it. 64-bit division and the 64-bit
+integer <-> float64 conversions are Adder functions in adderc's prelude
 (`adder/adderc/adderc_prelude.ad`), compiled with the program when it needs
-them. No registers are kept across operations yet: the code is correct, not
-fast, and two to three times the size of the normal toolchain's at -O2
-(the test programs: 9.6 to 14 KB against 3.4 to 6.7 KB).
+them; floats are computed in the FPU's registers but kept in core
+registers between operations.
+
+Size and speed (2026-12-14; the first version kept every value in a stack
+slot and was 2 to 8 times the normal toolchain's size):
+
+| | adderc | normal toolchain (clang -O2) |
+|--|--|--|
+| the six test programs | 2.0 to 2.8 KB | 3.4 to 6.6 KB |
+| `ls` | 17.3 KB | 16.8 KB |
+| `grep` | 13.9 KB | 15.1 KB |
+| `sort` | 6.3 KB (was 56.5) | 6.5 KB |
+| 24 tools of `/bin` together | 121 KB (0.76) | 158 KB |
+| `tests/adderc/bench.ad`, instructions (Adder's `scripts/adderc_bench.sh`, qemu-arm) | 5.87 million (was 45.75) | 2.46 million (-Oz: 3.16) |
+
+(The normal toolchain's programs are larger where it inlines and unrolls
+for speed; it stays about twice as fast, most of all in 64-bit arithmetic.)
 
 **The executable** is what `user/rt/prog.ld` makes with ld.lld (handbook 5.4):
 a position-independent ELF (`ET_DYN`, `EM_ARM`), one load segment (code,
@@ -140,25 +167,43 @@ for the tests on the PC).
 
 ## 4. Memory, and time
 
-adderc's tables are .bss sized for the device (the PC's host compiler is
-sized for the whole kernel): 3.36 MB, and a 128 KB stack. The merged source
-and the tokens are dead once the program is parsed, and the code generator's
-tables (the SSA values, the back end's per-value tables, the output image)
-are needed only after that, so the two sets share one arena of about 1 MB.
-The block is then 3.5 MB of data and stack, plus the code where it is copied
-into RAM (369 KB on the QEMU boards; the Teensy runs its 235 KB in place
-from flash):
+adderc's tables are in two places. About 1 MB of .bss holds the ones of a
+fixed size (the PC's host compiler is sized for the whole kernel; these are
+sized for the device), and with the 128 KB stack that is the program's block.
+The large ones (the file being read, the merged text, names, tokens, syntax
+nodes, the call graph and fixups, one function's SSA values, the output)
+are in a **second segment** of its own (`hmicro_seg`, handbook 5.3a), one
+group of arrays after another, and **take the size the program needs**: a
+table that is full grows (a quarter, the tokens and nodes a sixteenth; the
+ones above it move up), and the kernel makes the segment larger. When the
+program is parsed, the text and the tokens are given back. Comments are not
+copied into the merged text. `adderc -v` says how much a compile took:
 
-| Board | block | where |
-|--|--|--|
-| QEMU mps2-an500 / an386 | 3.9 MB in a 4 MB MPU region | the 11 MB program arena |
-| Teensy 4.1 | 3.5 MB in a 4 MB region | PSRAM (`EXTMEM_adderc`): with 8 MB of PSRAM, the one 4 MB-aligned place that is not file data; needs PSRAM |
+| Program | tokens / nodes | tables (the segment) | in all, Teensy (code runs in place) | QEMU boards (code in RAM) |
+|--|--|--|--|--|
+| `hello.ad`, the test programs | 7,200 / 3,200 | 0.5 MB | 1.7 MB | 2.0 MB |
+| `grep` | 14,300 / 7,200 | 0.9 MB | 2.0 MB | 2.4 MB |
+| `ls` | 36,100 / 18,500 | 2.1 MB | 3.3 MB | 3.6 MB |
+| `cpu` | 37,600 / 21,500 | 2.2 MB | | |
+| `flick` | 106,000 / 66,000 | 6.7 MB: too much for 8 MB of PSRAM | | |
 
-Compiling a program of about 120 lines with the run-time (8000 tokens, 3800
-nodes, 106 functions of which 14 are reached) takes 25 million instructions in
-QEMU (`cat /dev/time` around it, `-icount shift=0`): some 40 ms of the
-Teensy's 600 MHz with everything in cache; PSRAM will make it slower, not yet
-measured.
+Before 2026-12-14 everything was a fixed table: 3.36 MB of .bss whatever the
+program, and 20,480 tokens was the limit (`ls` did not fit). The segment is
+asked for 320 KB at once and may reach 4 MB where it lies (more, if the
+kernel finds a place to move it to); on the Teensy both the block
+(`EXTMEM_adderc`) and the segment are in PSRAM, so **adderc needs PSRAM**.
+What does not fit is refused: "adderc: out of memory: the program is too
+large to compile here". `hamsh` (840 KB of program, 1.4 MB of source) is far
+beyond the device and also beyond the front end's fixed tables (it stops at
+"symbol table full"); the largest programs of the tree that compile on the
+PC build of adderc are `hget` (61,700 tokens, 4.9 MB of tables) and `flick`.
+
+Time, in QEMU (`cat /dev/time` around the command, `-icount shift=0`, one
+instruction a nanosecond): a test program of 120 lines with the run-time 21
+million instructions, `grep` 54 million, `ls` 116 million; some 35 to 200 ms
+of the Teensy's 600 MHz with everything in cache. PSRAM will make it
+slower; on the board the first version took well under a second for the
+test programs.
 
 ## 5. How it is built, and kept in step
 
@@ -194,9 +239,13 @@ program does.
    to `/tmp`; that program runs and is byte for byte the PC-adderc one; every
    run prints `NAME.expected` (made from the normal toolchain's output);
 3. tools of `user/hamnix` compiled on the device from their sources on the
-   card (`wc`, `seq`, `tr`, `sort`, and `cat` with its import `lib/perror.ad`,
-   found from the current directory): each answers as its `/bin` build does
-   on the same lines (16 lines in all, error cases among them);
+   card (`wc`, `seq`, `tr`, `sort`, `cat`, `grep` and `ls`, with everything
+   they import in the same tree: `lib/perror.ad`, `lib/regex.ad`,
+   `lib/p9.ad`, the board's `progs.ad`...): each answers as its `/bin` build
+   does on the same lines (26 lines in all, error cases among them);
+3b. `tests/adderc/bench.ad` (a sieve, a sort, CRC-32, recursion, a string
+   search, 64-bit arithmetic, a matrix product) compiled on the device
+   prints the nine checksums of the normal toolchain's build;
 4. error messages give file and line (a syntax error, an unknown function, no
    output name).
 
@@ -206,28 +255,38 @@ memory (`tests/imxrt/t41image.sh`, 7 MB of PSRAM).
 
 ## 7. On the board
 
-Not tried yet. With a card in the Teensy:
+The first version ran on the Teensy 2026-12-13. This one has not; with a
+card in the Teensy (PSRAM fitted):
 
 ```
-hamsh$ adderc -v /sd/hello.ad -o /tmp/hello      # sizes and counts
+hamsh$ adderc -v /sd/hello.ad -o /tmp/hello      # sizes, counts, "517 KB of tables"
 hamsh$ /tmp/hello one two
-hamsh$ cat /proc/blocks                           # adderc ran in psram
+hamsh$ cat /proc/blocks                           # while a long compile runs: adderc twice, block and segment, in psram
 ```
 
 `tests/adderc/progs/*.ad` copied to the card are the programs of the tests;
-each should print its `.expected`. A tool from its source: copy
-`user/hamnix/wc.ad` to `/sd/src/user/hamnix/` and
+each should print its `.expected`. A tool from its source needs the files
+it imports in the same tree (`build/teensy41/root` on the PC has the tree
+with `board/` in place; `tests/adderc/run.sh` copies exactly what `ls` and
+`grep` need: `build/imxrt/t41adderc/closure.txt` lists them):
 
 ```
 hamsh$ cd /sd/src ; adderc user/hamnix/wc.ad -o /tmp/wc ; /tmp/wc /sd/src/user/hamnix/wc.ad
+hamsh$ adderc -v -g 65536 user/hamnix/ls.ad -o /tmp/ls ; /tmp/ls -l /sd/src      # 2.1 MB of tables
+hamsh$ adderc user/hamnix/grep.ad -o /tmp/grep ; /tmp/grep -n while user/hamnix/wc.ad
 ```
 
-(the same three numbers as `/bin/wc` on that file).
+(the same answers as `/bin/wc`, `/bin/ls`, `/bin/grep`). The speed of the
+code: `adderc /sd/bench.ad -o /tmp/bench` (`tests/adderc/bench.ad`), then
+`cat /dev/time ; /tmp/bench ; cat /dev/time` against the normal toolchain's
+`build/teensy41/adct/bench` copied to the card.
 
 ## 8. Left
 
-* registers across operations, compare-and-branch, 32-bit arithmetic where
-  the IR's widths allow it: speed and size;
-* programs with many imports: `ls` (its library closure is more than the 192
-  KB of merged source adderc keeps) does not fit yet;
-* the board; the time a compile takes from PSRAM.
+* floats in the FPU's registers between operations; two-word values in the
+  operations that still go through r0:r1 (shifts, multiplication); the
+  normal toolchain's loop transformations (it is about twice as fast);
+* the front end's fixed tables (functions, globals, one function's names)
+  could grow like the others; a program of `flick`'s size needs more memory
+  than the board has;
+* the board: this version, the time a compile takes from PSRAM.

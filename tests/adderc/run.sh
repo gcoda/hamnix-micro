@@ -11,9 +11,14 @@
 #   2. at the shell of the board's image: each NAME.l and NAME.h runs; adderc in
 #      /bin compiles NAME.ad on the device to /tmp/NAME, which runs and is
 #      byte for byte NAME.h; every run prints tests/adderc/progs/NAME.expected
-#   3. tools of user/hamnix (wc seq tr sort cat, cat with its import
-#      lib/perror.ad) compiled on the device from their sources on the card;
+#   3. tools of user/hamnix (wc seq tr sort cat grep ls, with what they
+#      import: lib/perror.ad, lib/regex.ad, lib/p9.ad, the board's
+#      progs.ad...) compiled on the device from their sources on the card;
 #      each answers as its /bin build does, on the same lines
+#   3b. tests/adderc/bench.ad (loops over arrays, a sort, CRC-32, recursion,
+#      64-bit arithmetic) built the normal way and by adderc on the device:
+#      the same checksums (Adder's scripts/adderc_bench.sh counts the
+#      instructions of the same loops)
 #   4. adderc's error messages name the file and the line
 # On the Cortex-M4F (qemu-m4: single-precision FPU) adderc does float64 in
 # software (--fp32), as the normal toolchain does with compiler-rt.
@@ -49,7 +54,7 @@ args() { case "$1" in adct_files) echo "one two";; esac; }
 aopt() { case "$1" in adct_files) echo "-H 8192";; esac; }
 # a tool's adderc options: what its Makefile variables say (sort grows: the
 # Teensy's GROW_sort)
-topt() { case "$1" in sort) echo "-g 262144";; esac; }
+topt() { case "$1" in sort) echo "-g 262144";; ls) echo "-g 65536";; esac; }
 
 # 1. adderc for the PC, and the programs it writes
 bash "$ADDER/scripts/adderc_host.sh" $O/host -- --board $BOARD $FP \
@@ -66,7 +71,7 @@ if [ $KIND = t41 ]; then
     B=$O; T=build/teensy41; AC="$(cd "$ADDER" && pwd)/build/cutover/host_ac.elf"
     CPU="--target=thumbv7em-none-eabihf -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -mthumb"
     T41_TAG="adderc t41"; T41_SWAPS=""; T41_OBJS=""; T41_PSRAM_MB=7
-    PROGS_IMG="hamsh echo cat cmp wc ls rm seq tr sort adderc"
+    PROGS_IMG="hamsh echo cat cmp wc ls rm seq tr sort grep adderc"
     PROGS_SAVE="$PROGS"; PROGS="$PROGS_IMG"
     . tests/imxrt/t41image.sh
     t41_image > $O/image.log 2>&1 || { bad "the Teensy-memory image ($O/image.log)"; tail -5 $O/image.log; exit 1; }
@@ -81,10 +86,30 @@ for n in $PROGS; do
 done
 # 4. tools of user/hamnix compiled on the device from their sources (with
 # lib/perror.ad for cat), each run beside its /bin build on the same input
-TOOLS="wc seq tr sort cat"
-mmd -i $O/card.img ::adderc/src ::adderc/src/user ::adderc/src/user/hamnix ::adderc/src/lib || bad "card: src"
-for n in $TOOLS; do mcopy -i $O/card.img user/hamnix/$n.ad ::adderc/src/user/hamnix/$n.ad || bad "card: $n.ad"; done
-mcopy -i $O/card.img lib/perror.ad ::adderc/src/lib/perror.ad || bad "card: perror.ad"
+TOOLS="wc seq tr sort cat grep ls"
+# the sources of the tools and of everything they import (the board's
+# progs.ad as board/progs.ad, where the build's source root has it), in the
+# same tree on the card
+python3 -I - $LB/root $TOOLS > $O/closure.txt <<'PY' || bad "the tools' import closure"
+import os, re, sys
+root, seen, todo = sys.argv[1], [], ["user/hamnix/%s.ad" % t for t in sys.argv[2:]]
+while todo:
+    f = todo.pop()
+    if f in seen:
+        continue
+    seen.append(f)
+    for m in re.finditer(r"^(?:from|import)\s+([A-Za-z0-9_.]+)", open(os.path.join(root, f)).read(), re.M):
+        g = m.group(1).replace(".", "/") + ".ad"
+        if os.path.exists(os.path.join(root, g)):
+            todo.append(g)
+print("\n".join(sorted(seen)))
+PY
+mmd -i $O/card.img ::adderc/src || bad "card: src"
+for f in $(cat $O/closure.txt); do
+    d=""
+    for part in $(dirname $f | tr / ' '); do d="$d/$part"; mmd -D s -i $O/card.img ::adderc/src$d 2>/dev/null; done
+    mcopy -i $O/card.img $LB/root/$f ::adderc/src/$f || bad "card: $f"
+done
 toolruns() {  # the lines a tool is tried with: TOOL is replaced by its path
     case "$1" in
     wc)   echo "TOOL < /sd/adderc/adct_mem.ad"; echo "TOOL /sd/adderc/adct_flow.ad /sd/adderc/adct_mem.ad"; echo "echo one two three | TOOL -w";;
@@ -92,8 +117,11 @@ toolruns() {  # the lines a tool is tried with: TOOL is replaced by its path
     tr)   echo "echo Hello World | TOOL a-z A-Z"; echo "echo mississippi | TOOL -s sp"; echo "echo hello there | TOOL -d el"; echo "echo abc | TOOL -c a _";;
     sort) echo "TOOL /sd/adderc/adct_flow.ad"; echo "TOOL -r /sd/adderc/adct_arith.ad"; echo "TOOL -n /sd/adderc/adct_mem.expected";;
     cat)  echo "TOOL /sd/adderc/adct_arith.expected /sd/adderc/adct_flow.expected"; echo "TOOL /sd/adderc/nothing-here"; echo "echo piped | TOOL";;
+    grep) echo "TOOL while /sd/adderc/adct_flow.ad"; echo "TOOL -n -i UINT32 /sd/adderc/adct_arith.ad"; echo "TOOL -c 'def [a-z]*(' /sd/adderc/adct_mem.ad"; echo "TOOL -v -e '^ ' -e '^#' /sd/adderc/adct_flow.ad"; echo "TOOL nothing-like-this /sd/adderc/adct_mem.ad"; echo "echo one two | TOOL 't[a-w]o\$'";;
+    ls)   echo "TOOL /sd/adderc/src"; echo "TOOL -l /sd/adderc/src/lib"; echo "TOOL /sd/adderc/adct_mem.ad /sd/adderc/nothing-here"; echo "TOOL -a /bin";;
     esac
 }
+mcopy -i $O/card.img tests/adderc/bench.ad ::adderc/bench.ad && mcopy -i $O/card.img $LB/adct/bench ::adderc/bench.l || bad "card: bench"
 mcopy -i $O/card.img tests/adderc/progs/adct_mem.expected ::adderc/adct_mem.expected
 mcopy -i $O/card.img tests/adderc/progs/adct_arith.expected ::adderc/adct_arith.expected
 mcopy -i $O/card.img tests/adderc/progs/adct_flow.expected ::adderc/adct_flow.expected
@@ -115,6 +143,11 @@ S=$O/session.ses
         echo "rm /tmp/$n"
     done
     echo "cd /"
+    # the benchmark: the normal toolchain's, then adderc's made here
+    echo "adderc /sd/adderc/bench.ad -o /tmp/bench"
+    echo "/sd/adderc/bench.l"
+    echo "/tmp/bench"
+    echo "rm /tmp/bench"
     # errors name the file and the line
     echo "echo 'def main(argc: int32, argv: Ptr[uint64]) -> int32:' > /tmp/bad.ad"
     echo "echo '    x: int32 = 1' >> /tmp/bad.ad"
