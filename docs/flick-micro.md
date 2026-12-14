@@ -704,10 +704,19 @@ the FT6336U and the CardKB (software I2C devices under the unchanged
 drivers). Model files under `/dev/model/`:
 
 - `touch`: `tap X Y`, `swipe X0 Y0 X1 Y1 [STEPS [MS]]`, `down X Y`,
-  `move X Y`, `up`: a finger on the touch model, moved by a kernel thread
-  at the given pace, read by the real driver's 20 ms poll (so the touch
-  events' times, and a fling's speed, are the pace given: `swipe 100 240
-  160 240 3 15` is 60 px in 45 ms, about 1,000 px a second);
+  `move X Y`, `up`: a finger on the touch model, read by the real driver's
+  20 ms poll. The finger of a tap or a swipe moves by the system's clock,
+  as a finger does: where it is is worked out from the time whenever the
+  driver reads the chip, so the touch events' times, and a fling's speed,
+  are the pace given whatever else has the processor (`swipe 100 240 160
+  240 3 15` is 60 px in 45 ms: flick measures 1,000 or 1,500 px a second,
+  by where the polls fall in it, and flings two or three cards). Until
+  2026-12-14 the writing thread put the finger at each place between
+  sleeps; it has flick's priority, and while flick drew each step waited
+  up to a time slice (10 ms): the 45 ms swipe took 60 to 70, and for about
+  a fifth of the places the 20 ms poll can have in it flick measured 500 px
+  a second, one card: the kit test's fast swipe failed that often, on a
+  busy host or not (3 of 24 runs);
 - `cardkb`: `type TEXT`, `code N`: keys queued in the keyboard model;
 - `panel`: `frame NAME` sends the panel's picture over the second UART
   (to a file), and reading it gives the model's counters.

@@ -535,7 +535,7 @@ def main(fdir, font, shell):
     f = need('fl-fast')
     if f:
         kf = mid(f, order)
-        check(kf is not None and kf <= 4, f'a fast 60-pixel swipe (45 ms, about 1000 pixels a second): flung back two cards or more (two at 1000, three at 1200), from Clock (6) to card {kf}'
+        check(kf in (3, 4), f'a fast 60-pixel swipe (45 ms: 1000 or 1500 pixels a second by where the 20 ms polls fall in it): flung back two cards or three (two from 800, three from 1200), from Clock (6) to card {kf}'
               + (f' ({order[kf]})' if kf is not None else ''))
     f = need('fl-tap')
     if f and kf is not None:

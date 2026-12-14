@@ -537,7 +537,7 @@ frame fl-step
 touch_ swipe 140 240 200 240 6 100      # 60 pixels slowly (100 pixels a second): one more (Clock)
 frame fl-slow
 sh 'echo measure fling-a; cat /dev/draw/ctl; echo swipe 100 240 160 240 3 15 > /dev/model/touch; sleep 1; echo measure fling-b; cat /dev/draw/ctl'
-frame fl-fast                           # 60 pixels in 45 ms (1000 pixels a second): three cards back (two or more)
+frame fl-fast                           # 60 pixels in 45 ms: two or three cards back (1000 or 1500 pixels a second, by where the driver's polls fall in it)
 touch_ tap 160 240                      # the card in the middle: opened
 sh 'sleep 1'
 frame fl-tap

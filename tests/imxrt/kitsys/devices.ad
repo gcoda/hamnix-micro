@@ -30,8 +30,14 @@
 #                      320 x 480: the shell's screen).  A swipe is a press at
 #                      the start, STEPS moves (default 8) MS apart (default
 #                      30 ms: longer than the driver's 20 ms poll, so every
-#                      step is seen), and the lift.  The write returns when
-#                      the gesture is done.  Read: "down 0|1 x X y Y"
+#                      step is seen), and the lift.  The finger of a tap or
+#                      a swipe moves by the system's clock, as a finger
+#                      does: where it is is worked out from the time when
+#                      the driver reads the chip, not put there by the
+#                      writing thread when it next has the processor (it
+#                      shares its priority with the program that draws).
+#                      The write returns when the gesture is done.  Read:
+#                      "down 0|1 x X y Y"
 #   /dev/model/cardkb  type TEXT | code N... | key NAME...: CardKB codes
 #                      queued (NAME: f1..f10, up, down, left, right, enter,
 #                      esc, del, tab, space, or a letter after "fn-" for
@@ -284,27 +290,6 @@ def _panel_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
 
 
 # ---- the touch panel -----------------------------------------------------------
-def _ft_wr(data: Ptr[uint8], n: uint32) -> int32:
-    if ftm_answers() == 0:
-        return -1
-    ftm_start()
-    i: uint32 = 0
-    while i < n:
-        ftm_write(cast[uint32](data[i]))
-        i = i + 1
-    return 0
-
-
-def _ft_rd(data: Ptr[uint8], n: uint32) -> int32:
-    if ftm_answers() == 0:
-        return -1
-    i: uint32 = 0
-    while i < n:
-        data[i] = cast[uint8](ftm_read())
-        i = i + 1
-    return 0
-
-
 tm_x: uint32 = 0
 tm_y: uint32 = 0
 
@@ -321,6 +306,82 @@ def _lift():
     irq: uint32 = cpu_irq_save()
     ftm_lift()
     cpu_irq_restore(irq)
+
+
+# A tap or a swipe under way: the finger went down at (tg_x0, tg_y0) at
+# tick tg_t0, is at step k of tg_steps towards (tg_x1, tg_y1) from
+# tg_t0 + k * tg_ms on, and leaves the glass at tg_t0 + (tg_steps + 1) *
+# tg_ms.  _gesture_now puts it where it is by now; the driver's every
+# transfer calls it first, so a poll sees the finger where it is at that
+# poll.  (Until 2026-12-14 the writing thread moved it between sleeps: with
+# flick drawing at the same priority each step waited for the end of
+# flick's time slice, up to 10 ms, a 45 ms swipe took 60 to 70, and from
+# some places of the driver's poll in it flick measured half the speed.)
+tg_on: uint32 = 0
+tg_t0: uint64 = 0
+tg_x0: int32 = 0
+tg_y0: int32 = 0
+tg_x1: int32 = 0
+tg_y1: int32 = 0
+tg_steps: int32 = 0
+tg_ms: int32 = 0
+tg_k: int32 = 0
+
+
+def _gesture_now():
+    irq: uint32 = cpu_irq_save()
+    if tg_on != 0:
+        k: int32 = cast[int32]((sched_now() - tg_t0) / cast[uint64](tg_ms))
+        if k > tg_steps:
+            _lift()
+            tg_on = 0
+        elif k != tg_k:
+            tg_k = k
+            _press(cast[uint32](tg_x0 + (tg_x1 - tg_x0) * k / tg_steps), cast[uint32](tg_y0 + (tg_y1 - tg_y0) * k / tg_steps))
+    cpu_irq_restore(irq)
+
+
+# The whole gesture, the writer asleep meanwhile; then 40 ms (two polls)
+# for the driver to see the lift.
+def _gesture(x0: int32, y0: int32, x1: int32, y1: int32, steps: int32, ms: int32):
+    irq: uint32 = cpu_irq_save()
+    tg_x0 = x0
+    tg_y0 = y0
+    tg_x1 = x1
+    tg_y1 = y1
+    tg_steps = steps
+    tg_ms = ms
+    tg_k = 0
+    tg_t0 = sched_now()
+    _press(cast[uint32](x0), cast[uint32](y0))
+    tg_on = 1
+    cpu_irq_restore(irq)
+    thread_sleep(cast[uint64]((steps + 1) * ms))
+    _gesture_now()
+    thread_sleep(40)
+
+
+def _ft_wr(data: Ptr[uint8], n: uint32) -> int32:
+    if ftm_answers() == 0:
+        return -1
+    _gesture_now()
+    ftm_start()
+    i: uint32 = 0
+    while i < n:
+        ftm_write(cast[uint32](data[i]))
+        i = i + 1
+    return 0
+
+
+def _ft_rd(data: Ptr[uint8], n: uint32) -> int32:
+    if ftm_answers() == 0:
+        return -1
+    _gesture_now()
+    i: uint32 = 0
+    while i < n:
+        data[i] = cast[uint8](ftm_read())
+        i = i + 1
+    return 0
 
 
 def _num(s: Ptr[DtIn], ok: Ptr[uint32]) -> int32:
@@ -342,10 +403,7 @@ def _touch_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
         y: int32 = _num(&s, &ok[0])
         if ok[0] == 0 or dt_end(&s) == 0:
             return dt_fail(-22, "touch model: tap X Y")
-        _press(cast[uint32](x), cast[uint32](y))
-        thread_sleep(60)
-        _lift()
-        thread_sleep(40)
+        _gesture(x, y, x, y, 1, 30)     # down for 60 ms
     elif dt_word(&s, "swipe") != 0:
         x0: int32 = _num(&s, &ok[0])
         y0: int32 = _num(&s, &ok[0])
@@ -359,15 +417,7 @@ def _touch_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
                 ms = _num(&s, &ok[0])
         if ok[0] == 0 or dt_end(&s) == 0 or steps < 1 or steps > 100 or ms < 1:
             return dt_fail(-22, "touch model: swipe X0 Y0 X1 Y1 [STEPS [MS]]")
-        _press(cast[uint32](x0), cast[uint32](y0))
-        thread_sleep(cast[uint64](ms))
-        k: int32 = 1
-        while k <= steps:
-            _press(cast[uint32](x0 + (x1 - x0) * k / steps), cast[uint32](y0 + (y1 - y0) * k / steps))
-            thread_sleep(cast[uint64](ms))
-            k = k + 1
-        _lift()
-        thread_sleep(40)
+        _gesture(x0, y0, x1, y1, steps, ms)
     elif dt_word(&s, "down") != 0 or dt_word(&s, "move") != 0:
         x2: int32 = _num(&s, &ok[0])
         y2: int32 = _num(&s, &ok[0])
