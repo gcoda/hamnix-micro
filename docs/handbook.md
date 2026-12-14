@@ -528,6 +528,19 @@ segment**: one piece that may move when it grows.
   Without a second range it comes from the one there is. (Until 2026-12-07
   every segment went to PSRAM first: the Python benchmarks b4 and b7 had
   their heaps there, 112 KB and 80 KB, with 250 KB of OCRAM free.)
+* Until 2026-12-14 `reach` did not reach the kernel (section 7): every
+  segment was placed as if it would never grow, and moved when it did. In
+  the image with the Teensy's memory and a 6 MB PSRAM stand-in, the
+  console shell's Python heap (a list of 200,000 appended one by one)
+  started at +0 of the stand-in and moved to +2 MB when it passed 2 MB;
+  now it starts at +2 MB, the only 4 MB-aligned place there, and grows
+  to its 4 MB where it lies. `adderc` compiling `grep` had its tables at
+  +1.5 MB (512 KB) and moved them to +2 MB (1 MB); now they start at
+  +2 MB. A second shell's block is in the PSRAM itself and grows there,
+  as before. Instructions in QEMU are the same (the Python benchmarks
+  58/58, 59/60, 79/79, 105/105, 33/34, 6/6, 50/50, 23/23 million; `adderc`
+  30/30, 66/65, 136/135 million for its benchmark, `grep` and `ls`); on
+  the board a move is a copy through PSRAM, not measured.
 * `-ENOMEM` when there is no memory or every piece of the process is in
   use (the segment is then as it was), `-EINVAL` above 64 MB, `-ENOSYS` on
   a board with no region for it.
@@ -555,9 +568,10 @@ on in a piece when the block cannot grow: its refusal is not counted
 either. The allocator, `hmicro_heap` and the shell use it. (Until the
 day's second commit the flag and op 0's `c` never reached the kernel: the
 system call entry takes every argument after the first from the caller's
-stack and was told of none for 521 and of two for 533. On the board that
-day `ptest wall` counted 9 where 1 is right. `ptest chain`, `wall` and
-`leak` now print what they added to the counter, and the tests check it.)
+stack and was told of none for 521 and of two for 533, section 7. On the
+board that day `ptest wall` counted 9 where 1 is right. `ptest chain`,
+`wall` and `leak` now print what they added to the counter, and the tests
+check it.)
 
 What else sees a piece (the segment and the others alike):
 

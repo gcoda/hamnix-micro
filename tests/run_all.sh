@@ -1160,7 +1160,8 @@ expect "/proc/self/mem: a global read back at its address" $S '^mem: own global 
 expect "/proc/self/mem: kernel RAM gives nothing" $S '^mem: kernel RAM refused$'
 for l in "made, reads as zeros" "a system call takes the segment's bytes" "/proc/self/mem reads it" "/proc/blocks lists it" \
     "grown, contents kept, new bytes zero" "a vfork child shares it, its exec leaves it" "shrunk where it lies" \
-    "more than 64 MB refused" "freed" "gone from /proc/blocks"; do
+    "more than 64 MB refused" "freed" "gone from /proc/blocks" \
+        "placed where it can grow to its reach: 400 KB to 3 MB without moving"; do
     expect "second segment: $l" $S "^seg: $l\$"
 done
 expect "second segment: a freed one is not the process's any more (a fault, status 139)" $S '^segfree 139$'

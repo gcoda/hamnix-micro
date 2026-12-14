@@ -284,7 +284,8 @@ expect "installed: cp /bin/uname /sd/bin/myuname; myuname" $S '^Hamnix Micro$'
 if [ "$PS" != 0 ]; then
     for l in "made, reads as zeros" "a system call takes the segment's bytes" "/proc/self/mem reads it" "/proc/blocks lists it" \
         "grown, contents kept, new bytes zero" "a vfork child shares it, its exec leaves it" "shrunk where it lies" \
-        "more than 64 MB refused" "freed" "gone from /proc/blocks"; do
+        "more than 64 MB refused" "freed" "gone from /proc/blocks" \
+        "placed where it can grow to its reach: 400 KB to 3 MB without moving"; do
         expect "second segment: $l" $S "^seg: $l\$"
     done
     expect "a second shell's Python heap of over 1 MB runs" $S '^big 300000 2100000$'

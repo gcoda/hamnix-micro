@@ -303,6 +303,16 @@ def t_seg() -> int32:
         gone = 0
     if gone != 0:
         puts("seg: gone from /proc/blocks\n")
+    # reach (the call's second argument: it did not reach the kernel until
+    # 2026-12-14): 400 KB that may become 4 MB are put where they can, and
+    # become 3 MB without moving
+    s1: int64 = hmicro_seg(400000, 4194304)
+    s2: int64 = hmicro_seg(3000000, 4194304)
+    if s1 > 0 and s2 == s1:
+        puts("seg: placed where it can grow to its reach: 400 KB to 3 MB without moving\n")
+    elif s1 > 0 and s2 > 0:
+        puts("seg: MOVED when it grew within its reach\n")
+    hmicro_seg(0, 0)
     return 0
 
 

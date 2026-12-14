@@ -665,6 +665,8 @@ def _stack_args_slow(nr: uint32) -> uint32:
         return 3                    # (op in the registers; a, b, c)
     if nr == SYS_BRK:
         return 1                    # (end in the registers; the flags: 1 = a try)
+    if nr == SYS_SEG:
+        return 1                    # (bytes in the registers; reach.  Not fetched until 2026-12-14: read as 0)
     if nr == SYS_NSLABEL:
         return 3
     if nr == SYS_MOUNT:
