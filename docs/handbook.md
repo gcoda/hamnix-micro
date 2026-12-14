@@ -552,7 +552,7 @@ asks for more than it needs yet is not a failure), of op 3 only the
 refusal of a new place, and op 1 not at all (the caller moves the piece
 or takes another). `hmicro_brk_try` is `hmicro_brk` for a caller that goes
 on in a piece when the block cannot grow: its refusal is not counted
-either. The allocator and `hmicro_heap` use it.
+either. The allocator, `hmicro_heap` and the shell use it.
 
 What else sees a piece (the segment and the others alike):
 
@@ -735,9 +735,19 @@ block cannot grow, the array moves to a piece of its own (op 3, which may
 move it again when it grows), its contents with it, and the block goes
 back to the size of the program; `hmicro_heap` returns the new address.
 
+**The shell** keeps its strings in the block (they are reached by address
+and never move) and its other arrays behind them. When the block cannot
+be made large enough, the other arrays go to a piece (`_shm_layout_piece`
+in `user/hamnix/hamsh.ad`; they are reached by index, so a move costs one
+copy); at the top of a command line they come back when the block can
+hold them again. The Python engine's region is still tried in the block
+first and then in the second segment (5.3a), so the shell's arrays do not
+follow a large Python heap into PSRAM; where no second segment can be had
+(the core with one piece) it grows with the arrays.
+
 **Limits.**
 
-* One allocation and one `hmicro_heap` array each need
+* One allocation, one `hmicro_heap` array and the shell's arrays each need
   **one free gap** of the arena at least their size (and a suitable
   address: a piece is k/8 of a power-of-two region aligned to itself). A
   moving array needs the old and the new gap at once.
@@ -759,7 +769,8 @@ back to the size of the program; `hmicro_heap` returns the new address.
 **What became of the `GROW` notes.** They stay, as a hint (5.3): the
 kernel still puts such a program where its block can grow that far, and
 then nothing above happens. They are no longer needed for a program to
-run.
+run: the shell with the memory behind it taken, or put in a dead end,
+works from a piece.
 
 **What it costs** (measured 2026-12-14; the Teensy build unless said).
 
@@ -798,6 +809,19 @@ compared before and after; the kernel tests' arena of 2026-12-12 with the
 shell where the old placement put it (`pieces:` checks); in the
 Teensy-memory images (`tests/imxrt/t41mem.sh`) the chain with the PSRAM
 stand-in (3 MB) and without (80 KB of the 704 KB). Emulators only.
+
+**Tests of the shell in a piece.** In the Teensy-memory image without
+PSRAM the arena of 2026-12-12 is made again with real processes: seven
+small ones are started and four killed so that 128 KB are free at +512 KB
+with a process right behind them; a second shell is put there (nothing
+lets it grow to its 448 KB, so it gets the first gap at 512 KB alignment,
+which is what every shell got before 2026-12-12), runs a script of 402
+lines and prints its sum, its arrays in a piece at +256 KB: `hamsh
+(piece)` in `/proc/blocks`. And `tests/shell/oom_inject.sh` with
+`brkfail-wall`: in the instrumented kernel no block grows at all and
+pieces are given, and the session of loops, lists, dictionaries,
+functions, pipelines, `sort` and `vi` (23 groups) answers exactly as with
+room to grow. Emulators only.
 
 ### 5.4 Loading a program
 
@@ -2757,7 +2781,7 @@ this board. Words instead of a letter say what the situation is.
 | `suspend` | E (time-keeping only) | E | not implemented | E; not run on the board |
 | Files in `/` (tmpfs) | E | E | E in QEMU with its sizes | E, **H** |
 | PSRAM as program memory and file data; `/proc/blocks`, `free` by pool (2026-12-03) | the arena's two ranges in the kernel tests | – | M (FlexSPI2 model: PJRC's sequence and values), E (QEMU with a stand-in below the arena: placement, flick and play running there); never on a chip | – |
-| A heap in pieces: `hmicro_piece`, the allocator's chain, `hmicro_heap` in a piece when the block cannot grow (2026-12-14) | E (five pieces a process) | E (one piece, grown in place) | E in QEMU with its memory, with and without the PSRAM stand-in; never on the board | – |
+| A heap in pieces: `hmicro_piece`, the allocator's chain, `hmicro_heap` and the shell's arrays in a piece when the block cannot grow (2026-12-14) | E (five pieces a process) | E (one piece, grown in place) | E in QEMU with its memory, with and without the PSRAM stand-in; never on the board | – |
 | Data cache on, RAM write-back (2026-12-03) | – | – | M (a model of the M7's cache registers: the enable and clean sequences); never on the board | – (no cache) |
 | Programs from any file system: the board note, `/sd/bin` on `PATH`, refusal with a reason (2026-12-03) | E (the RAM-disk card) | E | E in QEMU with its memory (card, `/tmp`, installed with `cp`) | E (`/tmp`); see [`boards/feather-nrf52840.md`](boards/feather-nrf52840.md) for the board |
 | Files on flash: norfs at `/n/flash`, `/dev/flash`, `mkflashfs` | E (RAM chip model, power cuts at every write) | E | M, E since 2026-12-12 (the chip's last 252 KB: the driver and the code that programs the chip against a model of FlexSPI1 and the chip, the kit's image with `/etc` on it across restarts: [`flash.md`](flash.md) section 10); never on the board | M (QSPI register model), E (Renode with this tree's chip model), **H** with the build before the merge into 0.8 (`5ed0536`): format, persistence across resets and a reflash, 360 rewrites, a full device; a real power cut during a write not tried |

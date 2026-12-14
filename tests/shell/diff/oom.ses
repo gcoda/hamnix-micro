@@ -2,7 +2,8 @@
 # instrumented shell knows) makes the kernel refuse every N-th growth of a
 # block.  The commands between two `echo --group` lines stand on their own:
 # a group in which nothing reported "out of memory" must give exactly what
-# it gives with nothing refused.
+# it gives with nothing refused.  `brkfail-wall`: no block grows, pieces
+# of memory beyond the block are given; then every group must be the same.
 brkfail-0
 keep = 4242 ; keepl = [1, 2, 3] ; keepd = {"a": 1}
 def keepf(a) { return a * 3 }

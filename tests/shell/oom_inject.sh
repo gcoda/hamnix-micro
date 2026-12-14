@@ -18,12 +18,18 @@
 #      looking around, killing a job, removing files, loops and functions
 #      on a small scale all still work, three rounds in a row, with no
 #      "out of memory" at all.
+#   3. tests/shell/diff/oom.ses with `brkfail-wall`: no block grows at all,
+#      as if the memory behind every one were taken, and pieces of memory
+#      beyond the block are given (kernel/proc.ad proc_piece; the handbook,
+#      5.3c).  Every group must give exactly what it gives with room to
+#      grow, with no "out of memory" at all: the shell's arrays, sort's and
+#      vi's heaps live in pieces.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 ADDER="${ADDER:-../adder}"; B=build/oom; D=tests/shell/diff
 mkdir -p $B/run
 make -s SHMEM_STAT=1 SHMEM_SMALL=1 B=$B ADDER=$ADDER > $B/build.log 2>&1 || { tail -5 $B/build.log; echo "[oom] FAIL: build"; exit 1; }
-for n in 0 2 3 5 7 11; do
+for n in 0 2 3 5 7 11 wall; do
     sed "s/@N@/$n/" $D/oom.ses > $B/run/oom-$n.ses
     python3 -I $D/drive.py --qemu $B/hmicro.elf $B/run/oom-$n.ses $B/run/oom-$n.out &
 done
@@ -41,6 +47,10 @@ for n in 2 3 5 7 11; do
 done
 r="$(python3 -I $D/oom_check.py --strict $B/run/nogrow-0.out $B/run/nogrow-1.out)"; rc=$?
 echo "[oom] $([ $rc = 0 ] && echo ok || echo FAIL): no growth at all, three rounds of everyday commands: ${r#oom_check: }"
+[ $rc = 0 ] || failed=$((failed + 1))
+r="$(python3 -I $D/oom_check.py --strict $B/run/oom-0.out $B/run/oom-wall.out)"; rc=$?
+grep -q 'growth is refused from now on' $B/run/oom-wall.out || { rc=1; r="the switch was not set"; }
+echo "[oom] $([ $rc = 0 ] && echo ok || echo FAIL): no block grows, pieces are given (brkfail-wall): ${r#oom_check: }"
 [ $rc = 0 ] || failed=$((failed + 1))
 echo "[oom] $failed failed"
 exit $failed

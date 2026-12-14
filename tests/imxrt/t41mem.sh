@@ -155,11 +155,34 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     # a heap in pieces (docs/handbook.md 5.3c) with the Teensy's MPU plan
     # (regions 10 to 14) and memory: the allocator's chain with a child
     # process behind the block, megabytes with the PSRAM, what 704 KB allow
-    # without
+    # without; then a second shell given more values than its block can
+    # hold: without PSRAM it lies in the 192 KB at the arena's top, a dead
+    # end (where the placement of before 2026-12-12 put every second
+    # shell), and its arrays go to a piece
     if [ "$PS" != 0 ]; then
         sh 'ptest wall ; echo wall $status'
     else
         sh 'ptest wall small ; echo wall $status'
+    fi
+    sh "echo 't = 0' > /tmp/de.hsh ; for i in range(400) { echo 't = t + 1 + 2 + 3' >> /tmp/de.hsh }"
+    sh "echo 'echo deadend \$t' >> /tmp/de.hsh ; echo 'cat /proc/blocks' >> /tmp/de.hsh ; wc -l < /tmp/de.hsh"
+    if [ "$PS" = 0 ]; then
+        # the arena of 2026-12-12 made again with real processes: seven
+        # small ones fill +448 KB to +672 KB, the four at +512 KB to +640 KB
+        # are killed: a second shell is then given the 128 KB at +512 KB (no
+        # place lets it grow to its 448 KB, so it gets the first gap at
+        # 512 KB alignment, as every shell did before 2026-12-12), with a
+        # process right behind it, as netd was
+        for k in 1 2 3 4 5 6 7; do sh 'ptest keep &'; done
+        sh 'echo walls ; cat /proc/blocks'
+        for p in $(tr -d '\r' < $B/shell.out | sed -n '/^walls$/,$p' | awk '$5 == "ptest" && $2 >= "60880000" && $2 < "608a0000" { print $1 }'); do sh "kill $p"; done
+        sleep 0.5
+        sh 'echo walls-left ; cat /proc/blocks'
+    fi
+    sh 'hamsh /tmp/de.hsh'
+    if [ "$PS" = 0 ]; then
+        for p in $(tr -d '\r' < $B/shell.out | sed -n '/^walls-left$/,$p' | awk '$5 == "ptest" { print $1 }' | sort -u); do sh "kill $p"; done
+        sleep 0.5
     fi
     sh 'echo after-pieces ; grep -c "(piece)" /proc/blocks ; grep ProgArenaFailed /proc/meminfo'
     # the kernel's clock in microseconds (system call 531): read directly
@@ -233,10 +256,22 @@ else
 fi
 expect "heap in pieces: the block could not grow" $S '^chain: the block cannot grow: the memory behind it is taken$'
 expect "heap in pieces: every check of the chain held (status 0): contents, a system call on a piece, every piece given back, too much refused" $S '^wall 0$'
+expect "a second shell runs a script of 402 lines (its tokens and syntax nodes all at once)" $S '^deadend 2400$'
+if [ "$PS" = 0 ]; then
+    W="$(sed -n '/^walls-left$/,/^deadend/p' $S)"
+    echo "$W" | grep -qE '^ +[0-9]+ 608a0000 +[0-9]+ ram +ptest$' && ! echo "$W" | grep -qE '^ +[0-9]+ 608[89][0-9a-f]{4} +[0-9]+ ram +ptest$' \
+        && ok "the arena of 2026-12-12: 128 KB free at +512 KB, a process behind them at +640 KB" || bad "the walls are not where the test wants them: $(echo "$W" | grep ptest | tr '\n' ';')"
+    D="$(sed -n '/^deadend 2400$/,/^after-pieces$/p' $S)"
+    echo "$D" | grep -qE '^ +[0-9]+ 60880000 +(1[0-2][0-9]{4}|[0-9]{5}) ram +hamsh$' && ok "... the second shell was put in that dead end (the first gap at 512 KB alignment), its block 128 KB at most" || bad "the second shell is not in the dead end: $(echo "$D" | grep hamsh | tr '\n' ';')"
+    echo "$D" | grep -qE '^ +[0-9]+ 608[0-7][0-9a-f]{4} +[0-9]+ ram +hamsh \(piece\)$' && ok "... and ran from there: its arrays in a piece (before 2026-12-14: hamsh: out of memory)" || bad "the second shell has no piece: $(echo "$D" | grep hamsh | tr '\n' ';')"
+fi
 grep -A1 '^after-pieces$' $S | grep -q '^0$' && ok "heap in pieces: no piece left when the programs have ended" || bad "pieces left: $(grep -A1 '^after-pieces$' $S | tail -1)"
 if [ "$PS" != 0 ]; then
     [ "$(grep -A2 '^after-pieces$' $S | sed -n 's/^ProgArenaFailed: *//p')" = 1 ] && ok "ProgArenaFailed counts one refusal: the 60 MB asked for on purpose (a block that cannot grow, a larger piece than there is room for: not counted)" || bad "ProgArenaFailed after the pieces: $(grep -A2 '^after-pieces$' $S | tail -1)"
 else
+    # (without PSRAM the Python engine of the shell in the dead end asks its
+    # second segment for half as much again before it asks for what it
+    # needs, and in 704 KB the first is refused: counted, as before)
     echo "[t41mem] info: without PSRAM, after the pieces: $(grep -A2 '^after-pieces$' $S | tail -1)"
 fi
 expect "system call 531 (the kernel's clock in microseconds) read directly: no error, 50 ms slept reads 45-90 ms, readings within the millisecond (ptest ticks)" $S '^ticks: ok$'

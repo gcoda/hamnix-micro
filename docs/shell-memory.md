@@ -516,8 +516,8 @@ is what is left of the 96 KB below the program arena, from 57,488 to
   that room (section 9), so a collection is never skipped for lack of it.
 * A program placed behind the shell (a background job, a service) stops
   the shell's block from growing past it. Programs are placed below the
-  shell or at the far end of the arena for that reason, but a full arena
-  is a full arena.
+  shell or at the far end of the arena for that reason. Since 2026-12-14
+  this no longer ends the shell's memory: section 12.
 * The Teensy 4.1 and the QEMU boards use the same code with larger start
   sizes and limits (`boards/*/shell.ad`); they were not measured
   separately. The Teensy has never run at all.
@@ -784,3 +784,70 @@ syntax nodes are memory for as long as it runs (about 37 bytes a node, a
 few nodes a line). A comprehension (`[f(x) for x in xs]`) is an
 expression and is not collected inside.
 
+## 12. When the block cannot grow: the arrays in a piece (2026-12-14)
+
+On 2026-12-12 a shell on the Teensy was put in the 128 KB in front of
+netd: its first `brk` failed and it ended with "hamsh: out of memory",
+with 24 MB free. Better placement fixed that case
+([`handbook.md`](handbook.md) 5.3); what remained was the rule behind it,
+that a shell whose block cannot grow where it lies has no more memory.
+
+Now the heap of section 5 has two forms:
+
+```
+in the block:   | stack | .data .bss | strings | nodes ... tokens, python | room |
+with a piece:   | stack | .data .bss | strings |          a piece: | nodes ... tokens, python | room |
+```
+
+`_shm_layout` first tries the block, as before. When `hmicro_brk` refuses
+(the memory behind the block is taken, or the block's address does not
+suit a larger block), every array but the strings goes to a **piece**: a
+block of the program arena of the shell's own, under its own MPU region
+(`hmicro_piece`, system call 533; [`handbook.md`](handbook.md) 5.3a and
+5.3c). The strings stay in the block, because they are reached by address
+and must not move, and have all of it; the other arrays are reached by
+index, so the move is one copy and `_shm_bind`. The piece grows where it
+lies when it can and is moved by the kernel when it cannot (the arrays'
+addresses follow); the collector's tables are borrowed above the arrays in
+the piece, which then grows only where it lies. At the top of a command
+line (`shm_trim`) the arrays come back into the block when the block can
+be made to hold them, and the piece is given back.
+
+The Python engine's region (the last array) is not moved for its own
+sake: when it needs more than the block can give, it goes to the second
+segment as before, and the other arrays stay in the block. Once the arrays
+are in a piece it grows there with them; on a core with one piece a
+process (QEMU's Cortex-M4F board) that is also what happens when no
+second segment can be had.
+
+What it costs: one failed `brk` at each command line while the shell is in
+a piece (the try to come home), a copy of the arrays at each move (some
+tens of kilobytes at a prompt), and on the Teensy arrays that may lie in
+PSRAM, where a miss of the data cache costs ten times OCRAM's: a piece of
+up to 256 KB goes to on-chip RAM first. "hamsh: out of memory" now means
+what it says: no gap of the arena holds the arrays.
+
+`sort`, `vi`, `ls`, `cp -r`, `tail`, `cut` and `exportfs` (section 6) keep
+their one growing array (`hmicro_heap`); when the block cannot grow, the
+array moves to a piece of its own and `hmicro_heap` returns the new
+address. `ls`, `tail` and `cut` copied "the old buffer" when the address
+changed; they now copy only out of their first, static buffer (the heap
+brings its contents along), and `cp -r` takes its level's address again
+after the level below has returned.
+
+Tested in `tests/shell/oom_inject.sh`: with `brkfail-wall` the
+instrumented kernel lets no block grow and gives pieces, and the session
+of `tests/shell/diff/oom.ses` (23 groups: loops, comprehensions, lists,
+dictionaries, strings, functions, pipelines, `sort`, `vi`, sourced
+scripts, the Python engine) must answer exactly as with room to grow,
+with no "out of memory" anywhere. And in the image with the Teensy's
+memory and no PSRAM (`tests/imxrt/t41mem.sh`) the arena of 2026-12-12 is
+made again with real processes: 128 KB free at +512 KB of the 704 KB, a
+process right behind them. A second shell is put there, as every shell
+was before 2026-12-12, runs a script of 402 lines and prints its sum,
+with `hamsh (piece)` in `/proc/blocks` (a 128 KB piece at +256 KB).
+Emulators only.
+
+The shell's tries to grow its block are `hmicro_brk_try`: a refusal the
+shell answers with a piece is not counted in `/proc/meminfo`'s
+`ProgArenaFailed`.

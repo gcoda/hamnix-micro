@@ -1758,7 +1758,7 @@ cat $B/shelllimits.log
 # Memory refused on purpose (an instrumented image of its own, build/oom).
 ADDER=$ADDER bash tests/shell/oom_inject.sh > $B/oom_inject.log 2>&1; orc=$?
 cat $B/oom_inject.log
-[ $orc -eq 0 ] && ok "memory refused: $(grep -c '^\[oom\] ok' $B/oom_inject.log) runs; errors are reported, nothing faults, what was defined stays; with no growth at all the everyday commands still work" || bad "memory refused: $(grep -c '^\[oom\] FAIL' $B/oom_inject.log) runs failed ($B/oom_inject.log)"
+[ $orc -eq 0 ] && ok "memory refused: $(grep -c '^\[oom\] ok' $B/oom_inject.log) runs; errors are reported, nothing faults, what was defined stays; with no growth at all the everyday commands still work; with no block able to grow and pieces given, every answer is the one with room to grow" || bad "memory refused: $(grep -c '^\[oom\] FAIL' $B/oom_inject.log) runs failed ($B/oom_inject.log)"
 # A long session: 17 jobs in another order every round; nothing leaks, every
 # command prints what it printed the first time (tests/shell/soak.py).
 python3 -I tests/shell/soak.py $B/hmicro.elf $B/soak 5 1 qemu > $B/soak.log 2>&1; src=$?

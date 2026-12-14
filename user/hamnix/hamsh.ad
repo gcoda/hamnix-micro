@@ -327,6 +327,8 @@ MRDONLY_FLAG: int32 = 16
 # variables now.  How small an arena starts and how large it may get is the
 # board's: SH_*_INIT and SH_*_LIMIT in boards/<board>/shell.ad.
 extern def hmicro_brk(end: uint64) -> int64
+extern def hmicro_brk_try(end: uint64) -> int64
+extern def hmicro_piece(op: uint64, a: uint64, b: uint64, c: uint64) -> int64
 extern def hmicro_stack_size() -> uint64
 extern def hmicro_heap_lo() -> uint64
 extern def rt_memmove(dst: uint64, src: uint64, n: uint64) -> uint64
@@ -369,6 +371,10 @@ shm_denied:  int32 = 0            # the system refused memory since the last col
 shm_grows:   uint64 = 0           # times an arena grew
 shm_nomem:   uint64 = 0           # times the system had no memory for it
 shm_peak:    uint64 = 0           # the most heap the session used (bytes)
+shm_px:      uint64 = 0           # the arrays behind the strings are in a piece beyond the block, here (0: in the block)
+shm_pxend:   uint64 = 0           # ... which ends here
+shm_px_moves: uint64 = 0          # times they went there
+shm_nopx:    int32 = 0            # _shm_layout keeps to the block (the Python region's first try: pyport_mem)
 
 
 # The stack is the one thing that cannot grow: it lies at the bottom of the
@@ -473,26 +479,13 @@ def _shm_gc_room() -> uint64:
     return (4 * (2 * shm_ncap[G_NODE] + shm_ncap[G_KID] + 2 * shm_ncap[G_VAL] + shm_ncap[G_ELEM]) + shm_ncap[G_STR] + 23) & 0xFFFFFFFFFFFFFFF8
 
 
-def _shm_layout() -> int32:
-    # Give every group the capacity in shm_ncap.  1, or 0 with nothing
-    # changed when the block cannot be made large enough.
-    at: uint64 = shm_base
-    a: uint64 = 0
-    while a < SHM_NA:
-        shm_naddr[a] = at
-        at = at + _shm_bytes(a, shm_ncap[cast[uint64](shm_arr_g[a])])
-        a = a + 1
-    room: uint64 = _shm_gc_room()
-    if at + room > shm_end:
-        r: int64 = hmicro_brk(at + room)
-        if r < cast[int64](at + room):
-            shm_nomem = shm_nomem + 1
-            return 0
-        shm_end = cast[uint64](r)
-    # Arrays that move down first, lowest first; then those that move up,
-    # highest first.  Each copies what both its old and its new size hold;
-    # neither pass writes over bytes that are still to be moved.
-    a = 0
+def _shm_slide(first: uint64):
+    # The arrays from `first` on go from shm_addr to shm_naddr inside one
+    # stretch of memory.  Those that move down first, lowest first; then
+    # those that move up, highest first.  Each copies what both its old and
+    # its new size hold; neither pass writes over bytes that are still to
+    # be moved.
+    a: uint64 = first
     while a < SHM_NA:
         g: uint64 = cast[uint64](shm_arr_g[a])
         if shm_naddr[a] < shm_addr[a]:
@@ -502,7 +495,7 @@ def _shm_layout() -> int32:
             rt_memmove(shm_naddr[a], shm_addr[a], n)
         a = a + 1
     a = SHM_NA
-    while a > 0:
+    while a > first:
         a = a - 1
         g2: uint64 = cast[uint64](shm_arr_g[a])
         if shm_naddr[a] > shm_addr[a]:
@@ -510,8 +503,12 @@ def _shm_layout() -> int32:
             if _shm_bytes(a, shm_ncap[g2]) < n2:
                 n2 = _shm_bytes(a, shm_ncap[g2])
             rt_memmove(shm_naddr[a], shm_addr[a], n2)
-    # What an array gained reads as zeros, like the static arrays did.
-    a = 0
+
+
+def _shm_commit(top: uint64):
+    # The arrays are at shm_naddr with the capacities shm_ncap.  What an
+    # array gained reads as zeros, like the static arrays did.
+    a: uint64 = 0
     while a < SHM_NA:
         g3: uint64 = cast[uint64](shm_arr_g[a])
         ob: uint64 = _shm_bytes(a, shm_cap[g3])
@@ -524,16 +521,169 @@ def _shm_layout() -> int32:
     while gi < SHM_NG:
         shm_cap[gi] = shm_ncap[gi]
         gi = gi + 1
-    shm_top = at
-    if at - shm_base > shm_peak:
-        shm_peak = at - shm_base
+    shm_top = top
+    used: uint64 = top - shm_base
+    if shm_px != 0:
+        used = _shm_bytes(0, shm_cap[G_STR]) + (top - shm_px)
+    if used > shm_peak:
+        shm_peak = used
     _shm_bind()
+
+
+def _shm_layout_block() -> int32:
+    # Everything in the block.  1, or 0 with nothing changed when the block
+    # cannot be made large enough.
+    at: uint64 = shm_base
+    a: uint64 = 0
+    while a < SHM_NA:
+        shm_naddr[a] = at
+        at = at + _shm_bytes(a, shm_ncap[cast[uint64](shm_arr_g[a])])
+        a = a + 1
+    room: uint64 = _shm_gc_room()
+    if at + room > shm_end:
+        r: int64 = hmicro_brk_try(at + room)
+        if r < cast[int64](at + room):
+            return 0
+        shm_end = cast[uint64](r)
+    _shm_slide(0)
+    _shm_commit(at)
     # Hand back what lies behind (the system keeps a block in steps of an
     # eighth of its MPU region; inside a step this changes nothing).
-    back: int64 = hmicro_brk(at + room)
+    back: int64 = hmicro_brk_try(at + room)
     if back >= cast[int64](at + room):
         shm_end = cast[uint64](back)
     return 1
+
+
+def _shm_px_reach(need: uint64) -> uint64:
+    # How large the piece may become, for the kernel's choice of its place.
+    r: uint64 = need * 4
+    if r < 262144:
+        r = 262144
+    if r > 0x4000000:
+        r = 0x4000000
+    return r
+
+
+def _shm_layout_piece() -> int32:
+    # The strings in the block, every other array in a piece of memory
+    # beyond it (shm_px), which the kernel makes larger where it lies or
+    # moves.  1, or 0 with nothing changed when there is no memory.
+    sb: uint64 = _shm_bytes(0, shm_ncap[G_STR])
+    if shm_base + sb > shm_end:
+        r: int64 = hmicro_brk_try(shm_base + sb)
+        if r < cast[int64](shm_base + sb):
+            return 0
+        shm_end = cast[uint64](r)
+    off: uint64 = 0
+    a: uint64 = 1
+    while a < SHM_NA:
+        off = off + _shm_bytes(a, shm_ncap[cast[uint64](shm_arr_g[a])])
+        a = a + 1
+    need: uint64 = off + _shm_gc_room()
+    px: uint64 = shm_px
+    if px == 0 or px + need > shm_pxend:
+        r2: int64 = hmicro_piece(3, px, need, _shm_px_reach(need))
+        if r2 <= 0:
+            return 0
+        px = cast[uint64](r2)
+    at: uint64 = px
+    shm_naddr[0] = shm_base
+    a = 1
+    while a < SHM_NA:
+        shm_naddr[a] = at
+        at = at + _shm_bytes(a, shm_ncap[cast[uint64](shm_arr_g[a])])
+        a = a + 1
+    if shm_px == 0:
+        # out of the block: two stretches of memory, any order
+        a = 1
+        while a < SHM_NA:
+            g: uint64 = cast[uint64](shm_arr_g[a])
+            n: uint64 = _shm_bytes(a, shm_cap[g])
+            if _shm_bytes(a, shm_ncap[g]) < n:
+                n = _shm_bytes(a, shm_ncap[g])
+            rt_memmove(shm_naddr[a], shm_addr[a], n)
+            a = a + 1
+        shm_px_moves = shm_px_moves + 1
+    else:
+        if px != shm_px:
+            # the kernel moved the piece: the arrays went with it
+            a = 1
+            while a < SHM_NA:
+                shm_addr[a] = shm_addr[a] + cast[uint32](px - shm_px)
+                a = a + 1
+        _shm_slide(1)
+    shm_px = px
+    _shm_commit(at)
+    back: int64 = hmicro_brk_try(shm_base + sb)
+    if back >= cast[int64](shm_base + sb):
+        shm_end = cast[uint64](back)
+    hmicro_piece(1, px, need, 0)         # shorter where it lies, if it is longer than that
+    shm_pxend = px + cast[uint64](hmicro_piece(2, px, 0, 0))
+    return 1
+
+
+def _shm_px_home() -> int32:
+    # The arrays back from the piece into the block, with the capacities
+    # shm_ncap, if the block can be made to hold them.  1: done, the piece
+    # given back.
+    at: uint64 = shm_base
+    a: uint64 = 0
+    while a < SHM_NA:
+        shm_naddr[a] = at
+        at = at + _shm_bytes(a, shm_ncap[cast[uint64](shm_arr_g[a])])
+        a = a + 1
+    room: uint64 = _shm_gc_room()
+    r: int64 = hmicro_brk_try(at + room)
+    if r < cast[int64](at + room):
+        return 0
+    shm_end = cast[uint64](r)
+    a = 1
+    while a < SHM_NA:
+        g: uint64 = cast[uint64](shm_arr_g[a])
+        n: uint64 = _shm_bytes(a, shm_cap[g])
+        nb: uint64 = _shm_bytes(a, shm_ncap[g])
+        if nb < n:
+            n = nb
+        rt_memmove(shm_naddr[a], shm_addr[a], n)
+        rt_memset(shm_naddr[a] + n, 0, nb - n)
+        # (all of it is in place and zeroed: nothing left for _shm_commit)
+        shm_addr[a] = shm_naddr[a]
+        a = a + 1
+    px: uint64 = shm_px
+    shm_px = 0
+    shm_pxend = 0
+    ob: uint64 = _shm_bytes(0, shm_cap[G_STR])
+    nb0: uint64 = _shm_bytes(0, shm_ncap[G_STR])
+    if nb0 > ob:
+        rt_memset(shm_base + ob, 0, nb0 - ob)
+    gi: uint64 = 0
+    while gi < SHM_NG:
+        shm_cap[gi] = shm_ncap[gi]
+        gi = gi + 1
+    shm_top = at
+    _shm_bind()
+    hmicro_piece(1, px, 0, 0)
+    return 1
+
+
+def _shm_layout() -> int32:
+    # Give every group the capacity in shm_ncap.  1, or 0 with nothing
+    # changed when there is no memory for it: in the block while the block
+    # can be made large enough; when it cannot (the memory behind it is
+    # taken, or its address does not suit a larger block), the arrays
+    # behind the strings go to a piece of memory of their own
+    # (_shm_layout_piece), and stay there until they fit the block again
+    # (shm_trim).
+    if shm_px == 0:
+        if _shm_layout_block() != 0:
+            return 1
+        if shm_nopx != 0:
+            return 0
+    if _shm_layout_piece() != 0:
+        return 1
+    shm_nomem = shm_nomem + 1
+    return 0
 
 
 def _shm_limit(g: uint64) -> uint64:
@@ -627,6 +777,17 @@ def shm_tmp(n: uint64) -> uint64:
     # n bytes above the arrays, until the next shm_grow or shm_trim: the
     # collector's tables.  0 when the system has no memory for them.
     need: uint64 = shm_top + ((n + 7) & 0xFFFFFFFFFFFFFFF8)
+    if shm_px != 0:
+        if need > shm_pxend:
+            # (where it lies: the arrays must not move under the collector)
+            rp: int64 = hmicro_piece(1, shm_px, need - shm_px, 0)
+            if rp < cast[int64](need - shm_px):
+                shm_nomem = shm_nomem + 1
+                return 0
+            shm_pxend = shm_px + cast[uint64](rp)
+        if _shm_bytes(0, shm_cap[G_STR]) + (need - shm_px) > shm_peak:
+            shm_peak = _shm_bytes(0, shm_cap[G_STR]) + (need - shm_px)
+        return shm_top
     if need > shm_end:
         r: int64 = hmicro_brk(need)
         if r < cast[int64](need):
@@ -686,6 +847,8 @@ def shm_trim():
         if want < shm_cap[gi] - shm_cap[gi] / 4:
             shm_ncap[gi] = want
         gi = gi + 1
+    if shm_px != 0 and _shm_px_home() != 0:
+        return
     _shm_layout()
 
 
@@ -11887,9 +12050,14 @@ def _builtin_arenas():
     write_cstr1(" gcstrskip=")
     write_cstr1(render_int(cast[int64](gc_str_skipped)))
     write_cstr1(" heap=")
-    write_cstr1(render_int(cast[int64](shm_top - shm_base)))
-    write_cstr1("/")
-    write_cstr1(render_int(cast[int64](shm_end - shm_base)))
+    if shm_px != 0:
+        write_cstr1(render_int(cast[int64](_shm_bytes(0, shm_cap[G_STR]) + (shm_top - shm_px))))
+        write_cstr1("/")
+        write_cstr1(render_int(cast[int64]((shm_end - shm_base) + (shm_pxend - shm_px))))
+    else:
+        write_cstr1(render_int(cast[int64](shm_top - shm_base)))
+        write_cstr1("/")
+        write_cstr1(render_int(cast[int64](shm_end - shm_base)))
     write_cstr1(" peak=")
     write_cstr1(render_int(cast[int64](shm_peak)))
     write_cstr1(" grows=")
@@ -14050,12 +14218,22 @@ def pyport_mem(need: uint64) -> uint64:
         py_seg_base = cast[uint64](r)
         py_seg_cap = need
         return py_seg_base
-    if shm_grow(G_PY, need) != 0:
+    # (in the block if the block can grow for it; the shell's other arrays
+    # do not follow the engine's heap into a piece: shm_nopx)
+    shm_nopx = cast[int32](shm_px == 0)
+    ok: int32 = shm_grow(G_PY, need)
+    shm_nopx = 0
+    if ok != 0:
         return cast[uint64](shm_addr[33])
     if SH_PY_SEG == 0 or need > SH_PY_SEG:
         return 0
     r2: int64 = hmicro_seg(need, SH_PY_SEG)
     if r2 <= 0:
+        # no second segment to be had (a core with one piece a process,
+        # and the arrays have it, or will): with the arrays, then
+        shm_denied = 0
+        if shm_grow(G_PY, need) != 0:
+            return cast[uint64](shm_addr[33])
         return 0
     # the region so far goes with it; the group goes back to nothing
     rt_memmove(cast[uint64](r2), cast[uint64](shm_addr[33]), shm_cap[G_PY])
@@ -14076,7 +14254,10 @@ def pyport_trim():
     if py_seg_base == 0 or hpy_idle() == 0:
         return
     n: uint64 = hpy_rsize()
-    if shm_grow(G_PY, n) != 0:
+    shm_nopx = cast[int32](shm_px == 0)
+    home: int32 = shm_grow(G_PY, n)
+    shm_nopx = 0
+    if home != 0:
         rt_memmove(cast[uint64](shm_addr[33]), py_seg_base, n)
         py_seg_base = 0
         py_seg_cap = 0
