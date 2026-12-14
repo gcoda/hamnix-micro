@@ -343,9 +343,13 @@ sh "echo tap 248 59 > /dev/model/touch; sleep $SETTLE; echo swipe 316 240 100 24
 sh 'echo music-5; cat /dev/audioctl'
 # a notification from another program (/mnt/plumb/notify): posted, with its
 # sound mixed over the music, "Ab tone" (tests/imxrt/audio_check.py, part
-# notify)
-sh 'echo capture on > /dev/model/audio'
-sh 'echo notify Backup done > /mnt/plumb/send ; sleep 1'
+# notify).  The capture is started 0.3 s of the guest's time before the
+# note is posted, on the same line: the check wants the capture's first
+# 64 ms without the chime ("none before"), and with the two on two lines
+# the time between them was the host's typing: 224 to 288 ms as a rule,
+# 64 and 96 ms seen, and once (1 of 6 runs side by side, 2026-12-14) so
+# little that the chime began in the first 64 ms.
+sh 'echo capture on > /dev/model/audio; sleep 0.3; echo notify Backup done > /mnt/plumb/send ; sleep 1'
 seg notify
 # next again: adpcm (1 s); 5 s later adpcm has ended, bad-24bit was
 # skipped, and the rest play on (high-96k, low-8bit, sine-marker: 5.9 s)
