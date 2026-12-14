@@ -534,7 +534,15 @@ sh 'echo pw-end; cat /dev/draw/ctl'
 # (-r 5: its first five screens get a line /dev/draw refuses; flick says
 # so on the console once and shows the reason instead, 2026-12-12: a refused
 # screen was silent, which is how the open apps' bug stayed hidden)
-bg 'flick -d 0 -o 0 -r 5 &'; flickpid4=$BGPID
+# (the shell sleeps a second of the guest's time on the same line: flick
+# writes its line about the refused screen meanwhile, and the shell echoes
+# nothing while it sleeps.  With the sleep on a line of its own flick's line
+# could come while the shell echoed the host's typing of the next command,
+# after a carriage return and inside an escape sequence of the line editor
+# ("...^M^[[flick: /dev/draw refused..."): kitsys.sh's reading of the output
+# then leaves "lick: /dev/draw ..." and the check finds no such line, 1 of 6
+# runs side by side, 2026-12-14)
+bg 'flick -d 0 -o 0 -r 5 &; sleep 1'; flickpid4=$BGPID
 sh 'sleep 1'
 frame all-refused
 sh 'sleep 6'
