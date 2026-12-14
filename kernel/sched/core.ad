@@ -1467,6 +1467,9 @@ def sched_semacquire(addr: uint32, block: uint32, ticks: uint64) -> int32:
         t[0].sem_addr = addr
         sem_blocks = sem_blocks + 1
         r: uint32 = wq_wait(&sem_wq, left)
+        if t[0].sem_addr == 0:
+            cpu_irq_restore(irq)        # a release handed this thread its unit
+            return 1
         t[0].sem_addr = 0
         if r == WAKE_KILLED:
             cpu_irq_restore(irq)
@@ -1475,25 +1478,32 @@ def sched_semacquire(addr: uint32, block: uint32, ticks: uint64) -> int32:
     return 0
 
 
-# Add `count` to the word and wake up to `count` of its waiters (each takes
-# its unit itself, or waits again if another thread was quicker).  Returns
-# the word's new value.  A release that nobody was waiting for wakes the
-# threads that poll (read_nb and yield) instead: a semaphore released is
-# news for such a loop, as a pipe written is (netd's reader thread hands
-# frames to its polling main loop this way).
+# `count` units released: each goes to a thread that waits for the word, the
+# longest waiting first, which then has its unit and is woken (its
+# semacquire returns 1); what is left over is added to the word.  Returns
+# the word's new value.  (Until 2026-12-14 all of count went into the word
+# and the waiters were woken to take their units themselves: the thread
+# that released ran on, and when it acquired again at once -- a QLock taken
+# in a loop, lib/thread.ad -- it took the unit back before the woken waiter
+# ran, which then waited again, for as long as the loop went on.)  A
+# release that nobody was waiting for wakes the threads that poll (read_nb
+# and yield) instead: a semaphore released is news for such a loop, as a
+# pipe written is (netd's reader thread hands frames to its polling main
+# loop this way).
 def sched_semrelease(addr: uint32, count: int32) -> int32:
     w: Ptr[int32] = cast[Ptr[int32]](cast[uint64](addr))
     irq: uint32 = cpu_irq_save()
-    w[0] = w[0] + count
-    v: int32 = w[0]
     woke: int32 = 0
     cur: uint64 = sem_wq.head
     while cur != 0 and woke < count:
         nx: uint64 = thr(cur)[0].next
         if thr(cur)[0].sem_addr == addr:
+            thr(cur)[0].sem_addr = 0    # (sched_semacquire: the unit is this thread's)
             _wake(cur, WAKE_OK)
             woke = woke + 1
         cur = nx
+    w[0] = w[0] + (count - woke)
+    v: int32 = w[0]
     cpu_irq_restore(irq)
     if woke == 0:
         sched_poll_wake()

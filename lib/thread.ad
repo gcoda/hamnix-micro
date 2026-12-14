@@ -30,6 +30,9 @@
 # and a kernel semaphore for those that wait.  Taking a free lock and
 # releasing one nobody waits for are one atomic instruction each and no
 # system call.
+# qunlock with a thread waiting hands the lock to it (the kernel gives the
+# unit it releases to the longest waiter): the thread that unlocked waits
+# its turn when it locks again.
 
 extern def hmicro_syscall(nr: uint64, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uint64, a5: uint64) -> int64
 extern def hmicro_aadd(addr: Ptr[int32], delta: int64) -> int64

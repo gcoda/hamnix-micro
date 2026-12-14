@@ -37,6 +37,7 @@ extern def sys_notify(handler: uint64) -> int32
 extern def sys_noted(action: int32) -> int32
 extern def sys_execve_env(path: Ptr[uint8], argv: Ptr[uint64], envp: Ptr[uint64]) -> int32
 extern def hmicro_seg(bytes: uint64, reach: uint64) -> int64
+extern def hmicro_syscall(nr: uint64, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uint64, a5: uint64) -> int64
 
 fails: uint32 = 0
 lk: QLock
@@ -187,6 +188,44 @@ def t_count(arg: uint64) -> int64:
         qunlock(&lk)
         i = i + 1
     return cast[int64](arg)
+
+
+# A QLock is handed over (lib/thread.ad, the kernel's semrelease).  The hog
+# holds it 5 ms at a time and takes it again without a pause; the other
+# thread asks for it ten times.
+fq: QLock
+fq_stop: volatile uint32 = 0
+fq_holds: volatile uint32 = 0
+fq_maxwait: volatile uint64 = 0
+
+
+def us_now() -> uint64:
+    return cast[uint64](hmicro_syscall(531, 0, 0, 0, 0, 0, 0))
+
+
+def t_hog(arg: uint64) -> int64:
+    while fq_stop == 0 and fq_holds < 200:
+        qlock(&fq)
+        t0: uint64 = us_now()
+        while us_now() - t0 < 5000:
+            t0 = t0
+        fq_holds = fq_holds + 1
+        qunlock(&fq)
+    return 0
+
+
+def t_fair(arg: uint64) -> int64:
+    i: uint32 = 0
+    while i < 10:
+        t0: uint64 = us_now()
+        qlock(&fq)
+        dt: uint64 = us_now() - t0
+        if dt > fq_maxwait:
+            fq_maxwait = dt
+        qunlock(&fq)
+        i = i + 1
+    fq_stop = 1
+    return 0
 
 
 def t_producer(arg: uint64) -> int64:
@@ -481,6 +520,24 @@ def full() -> int32:
     check(cast[uint32](a > 0 and b > 0 and c > 0 and ja == 0 and jb == 0 and jc == 0 and ca == 11 and cb == 22 and cc == 33), "three threads made and joined, each with its own exit code")
     check(cast[uint32](counter == 6000), "6000 increments under one qlock from three threads (yielding inside the lock): none lost")
     check(cast[uint32](canqlock(&lk) == 1 and canqlock(&lk) == 0), "canqlock takes a free lock and refuses a held one")
+    qunlock(&lk)
+    hg: int32 = thr_new(t_hog, 0, 1024)
+    sys_sleep_ms(12)
+    fr: int32 = thr_new(t_fair, 0, 1024)
+    why("thr_new", hg)
+    why("thr_new", fr)
+    if fr > 0:
+        thr_join(fr, cast[Ptr[int64]](0))
+    fq_stop = 1
+    if hg > 0:
+        thr_join(hg, cast[Ptr[int64]](0))
+    puts("thr info: a QLock held 5 ms at a time and taken again at once by one thread, asked for ten times by another: waited at most ")
+    putn(fq_maxwait)
+    puts(" us, ")
+    putn(cast[uint64](fq_holds))
+    puts(" holds of the first meanwhile\n")
+    check(cast[uint32](hg > 0 and fr > 0 and fq_maxwait <= 12000 and fq_holds >= 10 and fq_holds <= 20), "a QLock is handed over: a thread that unlocks and locks again without a pause shares it turn and turn about with one that waits")
+    # 2. producer and consumer through a ring of four with two semaphores
     qunlock(&lk)
     # 2. producer and consumer through a ring of four with two semaphores
     p: int32 = thr_new(t_producer, 0, 1024)
