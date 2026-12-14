@@ -29,7 +29,7 @@
 # Errors are negative errno values, as fs/norfs.ad's.
 
 from drivers.flash.flash import flash_read, flash_prog, flash_erase, fl_sector, fl_present
-from mm.slab import kmalloc, kfree, kmalloc_data
+from mm.slab import kfree, kmalloc_data, kmalloc_c, KC_FS
 from kernel.rt import rt_memcpy, rt_memset
 
 HM_MAGIC: uint32 = 0x53464D48       # "HMFS"
@@ -1289,7 +1289,7 @@ def hm_mount(v: Ptr[HmVol]) -> int32:
     c[0].fblocks = _g32(r, 36)
     v[0].cursor = _g32(r, 40)
     rt_memcpy(cast[uint64](&v[0].w), cast[uint64](c), cast[uint64](sizeof(HmRoot)))
-    v[0].win = cast[Ptr[uint8]](kmalloc((HM_WIN + 7) / 8))
+    v[0].win = cast[Ptr[uint8]](kmalloc_c((HM_WIN + 7) / 8, KC_FS))
     if cast[uint64](v[0].win) == 0:
         hm_nvol = hm_nvol - 1
         _bufs_drop()
@@ -1383,7 +1383,7 @@ def hm_format(v: Ptr[HmVol], bshift: uint32, force: uint32) -> int32:
         _bufs_drop()
         v[0].why = "the device failed"
         return HM_EIO
-    v[0].win = cast[Ptr[uint8]](kmalloc((HM_WIN + 7) / 8))
+    v[0].win = cast[Ptr[uint8]](kmalloc_c((HM_WIN + 7) / 8, KC_FS))
     if cast[uint64](v[0].win) == 0:
         hm_nvol = hm_nvol - 1
         _bufs_drop()
@@ -1662,7 +1662,7 @@ def hm_fsck(v: Ptr[HmVol], out: Ptr[HmCheck]) -> int32:
     if v[0].mounted == 0:
         return HM_ENODEV
     hm_chk = out
-    hm_seen = cast[Ptr[uint8]](kmalloc(cast[uint64]((v[0].c.ninodes + 7) / 8)))
+    hm_seen = cast[Ptr[uint8]](kmalloc_c(cast[uint64]((v[0].c.ninodes + 7) / 8), KC_FS))
     if cast[uint64](hm_seen) != 0:
         rt_memset(cast[uint64](hm_seen), 0, cast[uint64]((v[0].c.ninodes + 7) / 8))
     # pass 1: the trees, with the window over the first blocks (blocks reached twice there)
@@ -2054,7 +2054,7 @@ def hm_open(v: Ptr[HmVol], path: Ptr[uint8], flags: uint32) -> int32:
     h: Ptr[HmHandle] = &hm_h[hi]
     if k == 1 and (flags & HM_WR) != 0 and _open_on(v, ino, 1) != 0:
         return HM_EBUSY
-    im: uint64 = kmalloc(cast[uint64](HM_INO))
+    im: uint64 = kmalloc_c(cast[uint64](HM_INO), KC_FS)
     if im == 0:
         return HM_ENOMEM
     wb: uint64 = 0

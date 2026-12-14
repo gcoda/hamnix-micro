@@ -35,7 +35,7 @@
 #                     faults; Linux's dmesg); write: a line of a program's
 #                     into it (not to the console)
 
-from mm.slab import kmalloc, kfree
+from mm.slab import kfree, kmalloc_c, KC_SCRATCH
 from kernel.power import power_render, power_ctl
 from drivers.tty.console import console_ctl
 from drivers.i2c.i2cfs import i2cfs_init
@@ -51,7 +51,7 @@ PW_TEXT: uint64 = 2048
 
 
 def _pw_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
-    t: uint64 = kmalloc(PW_TEXT)
+    t: uint64 = kmalloc_c(PW_TEXT, KC_SCRATCH)
     if t == 0:
         return -12
     l: uint64 = power_render(cast[Ptr[uint8]](t), PW_TEXT)

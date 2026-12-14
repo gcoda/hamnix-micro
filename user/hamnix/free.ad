@@ -89,7 +89,7 @@ def write_row(name: Ptr[uint8], total: int64, free_kb: int64):
 
 # Hamnix Micro: the whole of /proc/meminfo (about 700 bytes with external
 # RAM); static, so that it is not on the program's small stack.
-mi_buf: Array[1024, uint8]
+mi_buf: Array[1536, uint8]
 
 
 def main() -> int32:
@@ -99,8 +99,8 @@ def main() -> int32:
         return 1
     buf: Ptr[uint8] = &mi_buf[0]
     n: int64 = 0
-    while n < 1024:
-        r: int64 = sys_read(fd, &buf[n], cast[uint64](1024 - n))
+    while n < 1536:
+        r: int64 = sys_read(fd, &buf[n], cast[uint64](1536 - n))
         if r <= 0:
             break
         n = n + r
@@ -126,12 +126,13 @@ def main() -> int32:
     write_dec(free_kb)
     write_str(1, "\n")
     # Hamnix Micro: with external RAM (the Teensy 4.1's PSRAM) the pools it
-    # is made of: the kernel heap, programs in on-chip RAM, programs in
-    # PSRAM, files in / (whose data is then in PSRAM).
+    # is made of: the kernel heap on-chip, the kernel's pool in PSRAM
+    # (pipes, 9P messages, files in /), programs in on-chip RAM, programs
+    # in PSRAM.
     et: int64 = kb_of(buf, nu, "ExtArena:")
     if et >= 0:
         write_row("kernel:        ", kb_of(buf, nu, "KernelHeap:"), kb_of(buf, nu, "KernelHeapFree:"))
+        write_row("kernel-psram:  ", kb_of(buf, nu, "KernelExt:"), kb_of(buf, nu, "KernelExtFree:"))
         write_row("ram:           ", kb_of(buf, nu, "ProgArena:"), kb_of(buf, nu, "ProgArenaFree:"))
         write_row("psram:         ", et, kb_of(buf, nu, "ExtArenaFree:"))
-        write_row("files:         ", kb_of(buf, nu, "ExtFileHeap:"), kb_of(buf, nu, "ExtFileHeapFree:"))
     return 0

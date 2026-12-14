@@ -156,7 +156,7 @@ matter, with the values of the retired 256 KB Feather for a small board:
 | `link.ld` | `__stack_size`: the handler stack (the boot code runs on it first) | 16 / 16 / 2 KB |
 | `fs/hvfs.ad` | directory listing snapshot (the limit: a listing is cut down to its length once made); open files in the system | 8 / 8 / 2 KB; 64 / 64 / 32 |
 | `fs/ns.ad` | bytes of one namespace's mount table (it grows by 64 as binds are made; docs/namespaces.md) | 4 / 4 / 1 KB |
-| `fs/p9c.ad`, `user/progs/exportfs.ad` | one 9P message: the kernel's buffer per mounted server, exportfs's two buffers | 4120 / 4120 / 1048 bytes |
+| `fs/p9c.ad`, `user/progs/exportfs.ad` | one 9P message: the kernel's buffer per mounted server, exportfs's two buffers | 8216 (4120 for the kernel's when its buffer is on-chip: no PSRAM) / 8216 / 1048 bytes |
 | `init/main.ad` | init thread stack | 16 / 16 / 3 KB (2 KB above its guard) |
 | `user/hamnix/hamsh.ad` (`shell.ad`) | the shell's static buffers; its arenas are a heap with start sizes and limits per board ([`shell-memory.md`](shell-memory.md)) | 215 KB / see `shell.ad` / 10 KB static, 6 KB of heap at the prompt |
 | `board.mk` | `GROW_hamsh`: the largest block the shell may grow to | 2 MB / 448 KB / 128 KB |

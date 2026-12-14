@@ -36,6 +36,7 @@ VFS_NR_OPEN: uint32 = 64            # open files, system-wide (static table)
 VFS_DIRBUF: uint64 = 8192           # snapshot of a directory listing (kernel heap, while it is open)
 NS_TAB_MAX: uint32 = 4096           # bytes of entries in one namespace's mount table (kernel heap)
 P9C_MSIZE: uint32 = 8216            # one 9P message: 8192 bytes of data and the largest header
+P9C_MSIZE_FAST: uint32 = 8216       # ... the same when its buffer is in the kernel heap (boards/teensy41: smaller there)
 P9C_MAX: uint32 = 16                # 9P connections (mounted servers) at once; 8 bytes of static data each; 528 of heap from the first use of a slot, the tags and one message buffer more while mounted
 P9C_TAGS: uint32 = 16               # requests in flight on one connection (none takes memory: fs/p9c.ad); 48 bytes of heap each while mounted
 
@@ -44,6 +45,9 @@ P9C_TAGS: uint32 = 16               # requests in flight on one connection (none
 # QEMU boards have none, but keep the code: the kernel tests exercise the
 # program arena's second range here (tests/ktest_main.ad).
 EXT_RAM: uint32 = 1
+# The kernel heap's low-water mark (mm/slab.ad): below it the KP_ANY classes
+# go to the external pool when there is one (here only in the kernel tests).
+KHEAP_WATER: uint32 = 65536
 # Programs (kernel/proc.ad): from what size a program's block goes to the
 # external RAM first (0: there is no external RAM).
 PROC_EXT_MIN: uint32 = 0

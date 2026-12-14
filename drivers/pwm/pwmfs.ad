@@ -36,7 +36,7 @@
 from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, dt_word, dt_num, dt_fail, DtOut, dt_c, dt_s, dt_u
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
 from kernel.rt import rt_memset
-from mm.slab import kmalloc
+from mm.slab import kmalloc_c, KC_DRV
 from drivers.pins import pin_claim, pin_release, PIN_PWM
 
 PWM_UNITS: uint32 = 4
@@ -68,7 +68,7 @@ pwm_lock: Mutex
 
 def _unit(u: uint32) -> Ptr[PwmUnit]:
     if pwm_u[u] == 0:
-        a: uint64 = kmalloc(sizeof(PwmUnit))
+        a: uint64 = kmalloc_c(sizeof(PwmUnit), KC_DRV)
         if a == 0:
             return cast[Ptr[PwmUnit]](0)
         rt_memset(a, 0, sizeof(PwmUnit))

@@ -143,7 +143,7 @@ otherwise). `halt` resets the board (exit status 0).
 | 14 | LPI2C1 on pins 18/19 (`t41_i2c_init`) | a device answering (not used at boot) | driver tested against a model, both NACK behaviours |
 | 15 | LPSPI4 on pins 10-13 (`t41_spi_init`) | a logic analyser (not used at boot; pin 13 is then no longer the LED) | driver tested against a model |
 | 16 | The TRNG behind `/dev/random` (`soc/imxrt1062/trng.ad`, started at boot) | `head -4 /dev/random \| od` prints hex, different every time; `ssh -K` gives no warning | driver tested against a register model (six checks: set-up, ENT word order, block boundaries, ERR, a dead TRNG); sequence as PJRC's core (reset defaults in program mode, then SAMP_MODE 2) |
-| 17 | PSRAM: FlexSPI2 set-up, the chips found, the start-up test (`soc/imxrt1062/psram.ad`) | `psram: N chip(s) ... test passed; X MB for file data, Y MB of program memory`; `cat /proc/meminfo` (Ext lines), `free` | the FlexSPI2 register model (sequence, LUT, probe of one or two chips of either make, a chip left in QPI mode) and PJRC's values one by one (kittest.sh); PJRC's start-up runs the same sequence on every Teensy 4.1 |
+| 17 | PSRAM: FlexSPI2 set-up, the chips found, the start-up test (`soc/imxrt1062/psram.ad`) | `psram: N chip(s) ... test passed; X MB for the kernel (pipes, 9P, files), Y MB of program memory`; `cat /proc/meminfo` (Ext lines), `free` | the FlexSPI2 register model (sequence, LUT, probe of one or two chips of either make, a chip left in QPI mode) and PJRC's values one by one (kittest.sh); PJRC's start-up runs the same sequence on every Teensy 4.1 |
 | 18 | The data cache on, RAM write-back (`dcache_enable`, `MPU_RAM_ATTR`) | `cache: ... data cache on`; `memory speed` lines plausible; programs loaded from the card run (the clean before the I-cache invalidate) | a model of the M7's cache registers (the enable and clean sequences); never on a core: the first thing to switch off (`T41_DCACHE`) if anything is odd |
 | 19 | Programs in PSRAM; programs from the card (`/sd/bin` on `PATH`, the board note) | `cat /proc/blocks` with flick open (it is in `psram`); `cp /bin/uname /sd/bin/u; u`; a program built for another board refused with its reason | QEMU with a stand-in for the PSRAM below the arena (t41mem.sh, kitsys.sh) |
 | 20 | The USB device (`soc/imxrt1062/usbdc.ad`): enumeration, the console on `/dev/ttyACM0`, the program button still entering the bootloader, the functions, the cache with DMA | the eleven steps at the end of section 8a of [`../usb.md`](../usb.md) | a register model of the controller and PHY: the driver alone (usbdctest.sh, 52 checks) and the whole system with a Python host and the Feather's class tests (usbsys.sh) |
@@ -349,13 +349,14 @@ clock, WAIT entries and an estimated current.
 
 * **PSRAM** (`soc/imxrt1062/psram.ad`, set up as PJRC's
   `configure_external_ram`, now including SION on its pads): 0, 8, 16 or
-  32 MB found at start. After the start-up test a quarter is the heap for
-  file data, the rest the program arena's second range
+  32 MB found at start. After the start-up test a quarter is the kernel
+  heap's second pool (pipe rings, 9P messages, file data: handbook 5.3b;
+  emulator only), the rest the program arena's second range
   (`mm/slab.ad kmem_add_ext`). Placement (`kernel/proc.ad _place`): a block
   that is or may grow to 128 KB, and flick, play and edit (`EXTMEM_` in
   `board.mk`), go to PSRAM first; the shell (`FASTMEM_hamsh`) and small
   commands to the 704 KB of OCRAM; either falls back to the other.
-  `/proc/meminfo` has `ExtRAM`, `ExtArena*`, `ExtFileHeap*`; `free` a row per
+  `/proc/meminfo` has `ExtRAM`, `ExtArena*`, `KernelExt*`; `/proc/kheap` the kernel heap by class and pool; `free` a row per
   pool; `/proc/blocks` says where each process is.
 * **The data cache is on** (it was off): OCRAM and PSRAM write-back,
   write-allocate (`MPU_RAM_ATTR`), TCM uncached; loaded code is cleaned out

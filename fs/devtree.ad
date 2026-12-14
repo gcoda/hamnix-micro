@@ -26,7 +26,7 @@
 
 from kernel.rt import rt_memcpy
 from kernel.sched.core import current_thread, Thread
-from mm.slab import kmalloc, kfree
+from mm.slab import kfree, kmalloc_c, KC_TEXT
 from kernel.printk.printk import printk1
 
 DT_MAX: uint32 = 56                 # = the dimension of dt_nodes
@@ -334,7 +334,7 @@ def devtree_text(text: Ptr[uint8], len: uint64, buf: Ptr[uint8], n: uint64, pos:
                 sp[0] = 0
                 sp[1] = 0
             if len > 0:
-                c: uint64 = kmalloc(len)
+                c: uint64 = kmalloc_c(len, KC_TEXT)
                 if c != 0:
                     rt_memcpy(c, cast[uint64](text), len)
                     sp[0] = c

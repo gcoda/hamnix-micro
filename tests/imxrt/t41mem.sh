@@ -158,6 +158,10 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh "echo 'import time' > /tmp/tk.py ; echo 'a = time.ticks_us()' >> /tmp/tk.py ; echo 'time.sleep_ms(50)' >> /tmp/tk.py ; echo 'b = time.ticks_us()' >> /tmp/tk.py ; echo 'c = time.ticks_ms()' >> /tmp/tk.py ; echo 'd = time.ticks_diff(b, a)' >> /tmp/tk.py ; echo 'print(\"slept\", 45000 <= d <= 90000, abs(time.ticks_diff(c * 1000, b)) < 5000)' >> /tmp/tk.py"
     sh 'hamsh /tmp/tk.py'
     sh 'free'
+    # the kernel heap by class and pool (mm/slab.ad): all of it, and a
+    # pipe's ring while the pipe is there
+    sh 'cat /proc/kheap'
+    sh 'cat /proc/kheap | grep pipe'
     sh 'cat /proc/meminfo'
     say 'halt 0\r'
 else
@@ -231,7 +235,8 @@ if [ "$PS" != 0 ]; then
     [[ "$top" == *"hamsh:lib_py_vm__run" ]] && ok "/proc/prof named on the PC (tools/prof.py): most samples in the engine's dispatch loop ($top)" || bad "/proc/prof: the most samples not in hamsh:lib_py_vm__run: $top"
     expect "psram: /proc/meminfo: 7 MB of PSRAM" $S '^ExtRAM: +7168 kB$'
     expect "psram: 6 MB of it program memory" $S '^ExtArena: +6144 kB$'
-    expect "psram: a quarter, in whole MB, for file data (less the heap's own words)" $S '^ExtFileHeap: +102[0-4] kB$'
+    expect "psram: a quarter, in whole MB, the kernel's second pool: pipes, 9P messages, files in / (less the heap's own words)" $S '^KernelExt: +102[0-4] kB$'
+    expect "psram: free shows the kernel's two pools" $S '^kernel-psram: +102[0-4] +[0-9]+$'
     expect "psram: free shows the pools" $S '^psram: +6144 +[0-9]+$'
     expect "psram: free: on-chip program memory" $S '^ram: +704 +[0-9]+$'
     expect "psram: sort (may grow to 256 KB) is placed in PSRAM" $S '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram sort$'
@@ -241,8 +246,17 @@ if [ "$PS" != 0 ]; then
     # it could grow to 192 KB and no further: a shell is placed where it can
     # grow to its 448 KB first, kernel/proc.ad _block_alloc)
     expect "psram: a second shell (FASTMEM) where it can grow to its 448 KB: the PSRAM, on-chip RAM having no such place beside the first" $S '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram hamsh$'
+    expect "psram: /proc/kheap: the external pool" $S '^external: 10[0-9]{5} bytes, free [0-9]+ in [0-9]+ pieces, the largest [0-9]+; files leave 65536$'
+    expect "psram: /proc/kheap: a pipe's ring is in the external pool, none of it on-chip" $S '^pipe +0 +[0-9]+ +4112 +1 external$'
+    expect "psram: /proc/kheap: the data of files in / is in the external pool, none of it on-chip" $S '^file-data +0 +[0-9]+ +[1-9][0-9]* +[0-9]+ external$'
+    expect "psram: /proc/kheap: kernel stacks on-chip only" $S '^kstack +[1-9][0-9]* +[0-9]+ +0 +[0-9]+ on-chip$'
+    expect "psram: /proc/kheap: nothing fell back on-chip, no external block freed with interrupts masked" $S '^spilled [0-9]+ bulk-on-chip 0 masked-on-chip [0-9]+ bad-free 0$'
 else
     expect "no psram: no Ext lines in /proc/meminfo" $S '^ProgArena: +704 kB$'
+    expect "no psram: /proc/kheap: no external pool" $S '^external: none$'
+    expect "no psram: /proc/kheap: a pipe's ring is in the kernel heap, as before" $S '^pipe +4112 +[0-9]+ +0 +1 external$'
+    expect "no psram: /proc/kheap: the data of files in / is in the kernel heap, as before" $S '^file-data +[1-9][0-9]* +[0-9]+ +0 +[0-9]+ external$'
+    expect "no psram: /proc/kheap: nothing counted between the pools" $S '^spilled 0 bulk-on-chip 0 masked-on-chip 0 bad-free 0$'
     grep -q '^ExtRAM:' $S && bad "no psram: an ExtRAM line" || ok "no psram: /proc/meminfo has no ExtRAM line"
     expect "no psram: sort in on-chip RAM" $S '^ +[0-9]+ 60[89a][0-9a-f]{5} +[0-9]+ ram +sort$'
 fi

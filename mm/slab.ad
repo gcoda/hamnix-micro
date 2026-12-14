@@ -12,9 +12,10 @@
 # (kernel/mpu.ad): user stacks and sys_mmap memory come from it.
 
 from mm.parena import parena_init, parena_alloc, parena_alloc_in, parena_alloc_reach, parena_free, parena_reserve, parena_resize, parena_add_range
-from mm.heap import Heap, heap_init, heap_alloc, heap_alloc_aligned, heap_free, heap_block_req, heap_has_block
-from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from mm.heap import Heap, heap_init, heap_alloc, heap_alloc_aligned, heap_free, heap_block_req, heap_has_block, heap_block_size, heap_set_class, heap_block_class, heap_has, heap_free_bytes
+from kernel.cpu import cpu_irq_save, cpu_irq_restore, cpu_ipsr, cpu_basepri, cpu_primask
 from kernel.rt import rt_memset
+from board.config import EXT_RAM, KHEAP_WATER
 
 # Linker-script symbols (boards/*/link.ld).
 extern def __heap_start()
@@ -31,20 +32,172 @@ KM_SITE_TMPFS: uint64 = 10
 KM_SITE_VFS: uint64 = 1
 KM_SITE_PIPE: uint64 = 12
 
+# ---- two pools, and who may use which ------------------------------------
+# kheap is the kernel heap in on-chip RAM: on the Teensy 4.1 what DTCM
+# leaves, 166 KB, never cached, as fast as memory gets.  A board with a
+# large external RAM (the Teensy's PSRAM) gives the kernel a second pool
+# there, xheap (kmem_add_ext: a fixed part of the PSRAM, beside the program
+# arena's range).  It is ten times as large and much slower when the data
+# cache does not hold what is asked for (a 32-byte line is about 0.75 us),
+# and it may be absent.
+#
+# Every allocation says what it is for, a CLASS (KC_ below), and the class
+# says where it may live (kc_policy):
+#
+#   KP_FAST   on-chip only.  Everything an interrupt handler touches, that
+#             is touched with interrupts masked, that a DMA reads or writes,
+#             or that the context switch needs: kernel stacks, the process
+#             records, wait structures, driver rings and bounce buffers,
+#             the console's cells (the kernel prints from handlers), file
+#             system state of the card and the flash (sector buffers of a
+#             DMA, flash programming with interrupts off), the trace and
+#             profile buffers, the text a driver renders for one read.  Also every caller that has not been looked
+#             at: plain kmalloc() is KC_OTHER, on-chip.
+#   KP_BULK   external first, on-chip when there is none or it is full: bulk
+#             data that only a thread touches, with interrupts open, or in
+#             short pieces: pipe rings (kernel/pipe.ad copies 256 bytes per
+#             critical section into or out of external RAM), 9P message
+#             buffers, exec's argument buffer, rfork's copy of the stack, a
+#             directory listing, the text of a /proc or device file while
+#             it is open, /dev/draw's memory, the data of files in /.
+#   KP_ANY    on-chip first; external when the on-chip heap is LOW (less
+#             than KHEAP_WATER bytes free: boards/<board>/config.ad) or has
+#             no block for it.  Small things of thread context only:
+#             namespace tables, a path's copy, a plumber message, a
+#             service's record.
+#
+# An allocation made in a handler or with interrupts masked is on-chip
+# whatever its class (counted: km_ext_ctx), and so is every allocation
+# before the external RAM was added.  Freeing an external block from such a
+# context is a bug in the caller: it is done and counted (km_ext_bad; the
+# tests want 0).  Without external RAM everything is as it was:
+# one heap.
 kheap: Heap
-# A board with a large external RAM (the Teensy 4.1's PSRAM) gives it to the
-# kernel as a second heap for FILE DATA only (kmalloc_data: tmpfs chunks):
-# the data of files in / then no longer competes with kernel stacks and
-# pipes for the small on-chip heap.  Nothing else is put there (it is slower,
-# and nothing time-critical should wait on it).  kmem_add_data_ram.
 xheap: Heap
 xheap_on: uint32 = 0
+
+KP_FAST: uint32 = 0
+KP_BULK: uint32 = 1
+KP_ANY: uint32 = 2
+
+KC_OTHER: uint32 = 0        # plain kmalloc(): not classified, on-chip
+KC_KSTACK: uint32 = 1       # kernel stacks (kernel/sched/core.ad)
+KC_PROC: uint32 = 2         # process records, a thread's error string
+KC_PIPE: uint32 = 3         # pipe rings
+KC_P9MSG: uint32 = 4        # 9P message buffers (fs/p9c.ad)
+KC_P9CONN: uint32 = 5       # 9P connection records and tag tables
+KC_NS: uint32 = 6           # namespace tables (fs/ns.ad)
+KC_ARGS: uint32 = 7         # exec/spawn argument buffers
+KC_RFORK: uint32 = 8        # rfork's copy of the caller's stack
+KC_DIR: uint32 = 9          # directory listings of open directories
+KC_TEXT: uint32 = 10        # text of /proc and device files while open
+KC_CONS: uint32 = 11        # the console's cells and pixel scratch
+KC_FILE: uint32 = 12        # data of files in / and write buffers (kmalloc_data)
+KC_FS: uint32 = 13          # file system state: FAT, norfs, hmfs
+KC_DRV: uint32 = 14         # drivers: rings, bounce buffers, tables
+KC_TRACE: uint32 = 15       # /proc/N/syscall and /proc/prof buffers
+KC_DRAW: uint32 = 16        # /dev/draw's memory (kmalloc_big)
+KC_SMALL: uint32 = 17       # small thread-context objects (paths, plumb, svc)
+KC_SCRATCH: uint32 = 18     # text a device file renders and frees within one read (its driver may fill it with interrupts masked)
+KC_N: uint32 = 19
+
+# Per class: bytes held now in each pool (whole blocks, headers included),
+# blocks held, and the most the class ever held on-chip.  /proc/kheap.
+kc_fast: Array[19, uint32]
+kc_ext: Array[19, uint32]
+kc_live: Array[19, uint32]
+kc_peak: Array[19, uint32]
+km_water: uint64 = 0                # KP_ANY goes external below this many free on-chip bytes
+km_ext_ctx: uint64 = 0              # external-class requests served on-chip: asked in a handler or with interrupts masked
+km_ext_bad: uint64 = 0              # external blocks freed in such a context (a bug in the caller)
+km_spill: uint64 = 0                # KP_ANY requests that went external (the watermark, or no on-chip block)
+km_bulk_fast: uint64 = 0            # KP_BULK requests served on-chip because the external pool had no room
 uheap: Heap
 km_site: uint64 = 0
 km_ready: uint32 = 0
 
 
+@noinline
+def kc_name(cls: uint32) -> Ptr[uint8]:
+    if cls == KC_KSTACK:
+        return "kstack"
+    if cls == KC_PROC:
+        return "proc"
+    if cls == KC_PIPE:
+        return "pipe"
+    if cls == KC_P9MSG:
+        return "9p-msg"
+    if cls == KC_P9CONN:
+        return "9p-conn"
+    if cls == KC_NS:
+        return "namespace"
+    if cls == KC_ARGS:
+        return "args"
+    if cls == KC_RFORK:
+        return "rfork"
+    if cls == KC_DIR:
+        return "dir"
+    if cls == KC_TEXT:
+        return "text"
+    if cls == KC_CONS:
+        return "console"
+    if cls == KC_FILE:
+        return "file-data"
+    if cls == KC_FS:
+        return "fs"
+    if cls == KC_DRV:
+        return "driver"
+    if cls == KC_TRACE:
+        return "trace"
+    if cls == KC_DRAW:
+        return "draw"
+    if cls == KC_SMALL:
+        return "small"
+    if cls == KC_SCRATCH:
+        return "scratch"
+    return "other"
+
+
+def kc_policy(cls: uint32) -> uint32:
+    if cls == KC_PIPE or cls == KC_P9MSG or cls == KC_ARGS or cls == KC_RFORK or cls == KC_DIR or cls == KC_TEXT or cls == KC_FILE or cls == KC_DRAW:
+        return KP_BULK
+    if cls == KC_NS or cls == KC_SMALL:
+        return KP_ANY
+    return KP_FAST
+
+
+# 1 when `addr` is in the external pool (slow memory: kernel/pipe.ad copies
+# in shorter pieces then).
+def kmem_is_ext(addr: uint64) -> uint32:
+    if EXT_RAM != 0 and xheap_on != 0:
+        return heap_has(&xheap, addr)
+    return 0
+
+
+# Whether the caller may be given, or may free, external memory: a thread
+# (or the boot) with interrupts open.
+def _km_ext_ok() -> uint32:
+    if cpu_ipsr() != 0 or cpu_basepri() != 0 or cpu_primask() != 0:
+        return 0
+    return 1
+
+
+def _kc_add(p: uint64, cls: uint32, ext: uint32):
+    heap_set_class(p, cls)
+    sz: uint32 = heap_block_size(p)
+    irq: uint32 = cpu_irq_save()
+    if ext != 0:
+        kc_ext[cls] = kc_ext[cls] + sz
+    else:
+        kc_fast[cls] = kc_fast[cls] + sz
+        if kc_fast[cls] > kc_peak[cls]:
+            kc_peak[cls] = kc_fast[cls]
+    kc_live[cls] = kc_live[cls] + 1
+    cpu_irq_restore(irq)
+
+
 def mm_init():
+    km_water = cast[uint64](KHEAP_WATER)
     heap_init(&kheap, cast[uint64](&__heap_start), cast[uint64](&__heap_end))
     heap_init(&uheap, cast[uint64](&__user_start), cast[uint64](&__user_end))
     parena_init(cast[uint64](&__prog_start), cast[uint64](&__prog_end))
@@ -103,12 +256,29 @@ def kmem_add_data_ram(start: uint64, end: uint64):
     xheap_on = 1
 
 
+# Test hooks (tests/ktest_main.ad): the external pool taken away again
+# (nothing may be left in it), and the low-water mark set; the old mark.
+def kmem_drop_data_ram():
+    xheap_on = 0
+
+
+def km_set_water(bytes: uint64) -> uint64:
+    old: uint64 = km_water
+    km_water = bytes
+    return old
+
+
 # A board's external RAM (the Teensy 4.1's PSRAM, after its start-up test):
-# the first quarter becomes the heap for FILE DATA (above), the rest the
-# program arena's second range (mm/parena.ad), where kernel/proc.ad puts big
-# programs and those that ask for it.  Programs get the larger share: that is
-# what external RAM is for here; one file in / may fill the file-data heap
-# (fs/tmpfs.ad tmpfs_file_cap), and large files belong on the card.  `start` and `end`
+# the first quarter becomes the kernel heap's external pool (the top of this
+# file), the rest the program arena's second range (mm/parena.ad), where
+# kernel/proc.ad puts big programs and those that ask for it.  Programs get
+# the larger share: that is what external RAM is for here; one file in / may
+# fill the pool but for the kernel's part (kmalloc_data; fs/tmpfs.ad
+# tmpfs_file_cap), and large files belong on the card.  A fixed part, not
+# chunks taken from the arena as needed: the arena's blocks are aligned to
+# their MPU region's size, megabytes for a large program, and a kernel chunk
+# in its middle would be in every such program's way for as long as one
+# pipe lived in it.  `start` and `end`
 # are multiples of 1 MB, so the arena's part is aligned for large blocks.
 ext_ram_bytes: uint64 = 0
 
@@ -120,13 +290,29 @@ def kmem_add_ext(start: uint64, end: uint64):
     ext_ram_bytes = end - start
 
 
+# File data (tmpfs chunks and tables, the flash file systems' write
+# buffers).  With an external pool it comes from there and from nowhere
+# else, and must leave km_xreserve bytes of it free: the kernel's own bulk
+# data (pipes, 9P messages) lives there too and a file may not take its
+# room; the on-chip heap is then never used for files.  Without one (or for
+# a request with interrupts masked) it comes from the on-chip heap and must
+# leave the reserve there (above).
+km_xreserve: uint64 = 65536
+
+
+@noinline
 def kmalloc_data(size: uint64) -> uint64:
     if _km_inject() != 0:
         return 0
-    if xheap_on != 0:
-        px: uint64 = heap_alloc(&xheap, size)
+    if EXT_RAM != 0 and xheap_on != 0 and _km_ext_ok() != 0:
+        px: uint64 = 0
+        if heap_free_bytes(&xheap) >= km_xreserve + size + 32:
+            px = heap_alloc(&xheap, size)
         if px != 0:
-            return px
+            _kc_add(px, KC_FILE, 1)
+        else:
+            km_data_refused = km_data_refused + 1
+        return px
     irq: uint32 = cpu_irq_save()
     p: uint64 = heap_alloc(&kheap, size)
     if p != 0 and km_reserve != 0 and heap_has_block(&kheap, km_reserve) == 0:
@@ -134,38 +320,71 @@ def kmalloc_data(size: uint64) -> uint64:
         p = 0
         km_data_refused = km_data_refused + 1
     cpu_irq_restore(irq)
+    if p != 0:
+        _kc_add(p, KC_FILE, 0)
     return p
 
 
+# The allocation behind every other: `size` bytes aligned to `align` for
+# class `cls`, from the pool its policy names (the comment at the top).
+@noinline
+def kmalloc_aligned_c(size: uint64, align: uint64, cls: uint32) -> uint64:
+    if _km_inject() != 0:
+        return 0
+    if cls >= KC_N:
+        cls = KC_OTHER
+    pol: uint32 = KP_FAST
+    if EXT_RAM != 0 and xheap_on != 0:
+        pol = kc_policy(cls)
+        if pol != KP_FAST and _km_ext_ok() == 0:
+            pol = KP_FAST
+            km_ext_ctx = km_ext_ctx + 1
+    p: uint64 = 0
+    if pol == KP_BULK or (pol == KP_ANY and heap_free_bytes(&kheap) < km_water):
+        p = heap_alloc_aligned(&xheap, size, align)
+        if p != 0:
+            if pol == KP_ANY:
+                km_spill = km_spill + 1
+            _kc_add(p, cls, 1)
+            return p
+        if pol == KP_BULK:
+            km_bulk_fast = km_bulk_fast + 1
+    p = heap_alloc_aligned(&kheap, size, align)
+    if p != 0:
+        _kc_add(p, cls, 0)
+        return p
+    if pol == KP_ANY:
+        p = heap_alloc_aligned(&xheap, size, align)
+        if p != 0:
+            km_spill = km_spill + 1
+            _kc_add(p, cls, 1)
+    return p
+
+
+@noinline
+def kmalloc_c(size: uint64, cls: uint32) -> uint64:
+    return kmalloc_aligned_c(size, 16, cls)
+
+
 # A large block that lives as long as the system and that only the
-# processor reads and writes (no DMA): from the board's external data RAM
-# when it has one (the Teensy 4.1's PSRAM: the heap file data is in), else
-# from the kernel heap as before.  For /dev/draw's 44 KB (2026-12-11): on
+# processor reads and writes (no DMA): /dev/draw's 44 KB (2026-12-11).  On
 # the Teensy the kernel heap is what is left of DTCM (166 KB), and with
 # that block in it a session with flick, its terminal and three 9P mounts
 # came within 10 KB of its end, where the next request of 4 KB was refused
 # or not by the order of the blocks (tests/imxrt/kitsys.sh, p9test).
 def kmalloc_big(size: uint64) -> uint64:
-    if xheap_on != 0:
-        px: uint64 = heap_alloc(&xheap, size)
-        if px != 0:
-            return px
-    return kmalloc(size)
+    return kmalloc_c(size, KC_DRAW)
 
 
 def kmalloc(size: uint64) -> uint64:
     if km_site == KM_SITE_TMPFS:
         km_site = KM_SITE_NONE
         return kmalloc_data(size)
-    if _km_inject() != 0:
-        return 0
-    return heap_alloc(&kheap, size)
+    return kmalloc_c(size, KC_OTHER)
 
 
 def kmalloc_aligned(size: uint64, align: uint64) -> uint64:
-    if _km_inject() != 0:
-        return 0
-    return heap_alloc_aligned(&kheap, size, align)
+    return kmalloc_aligned_c(size, align, KC_OTHER)
 
 
 def kzalloc(size: uint64) -> uint64:
@@ -175,11 +394,37 @@ def kzalloc(size: uint64) -> uint64:
     return p
 
 
-def kfree(addr: uint64):
-    if xheap_on != 0 and addr >= cast[uint64](xheap.base) and addr < cast[uint64](xheap.end):
-        heap_free(&xheap, addr)
+def _kc_sub(cls: uint32, sz: uint32, ext: uint32):
+    if cls >= KC_N:
         return
-    heap_free(&kheap, addr)
+    irq: uint32 = cpu_irq_save()
+    if ext != 0:
+        kc_ext[cls] = kc_ext[cls] - sz
+    else:
+        kc_fast[cls] = kc_fast[cls] - sz
+    kc_live[cls] = kc_live[cls] - 1
+    cpu_irq_restore(irq)
+
+
+@noinline
+def kfree(addr: uint64):
+    if addr == 0:
+        return
+    if EXT_RAM != 0 and xheap_on != 0 and heap_has(&xheap, addr) != 0:
+        if _km_ext_ok() == 0:
+            km_ext_bad = km_ext_bad + 1
+        xc: uint32 = heap_block_class(addr)
+        xs: uint32 = heap_block_size(addr)
+        if heap_free(&xheap, addr) == 0:
+            _kc_sub(xc, xs, 1)
+        return
+    if heap_has(&kheap, addr) == 0:
+        heap_free(&kheap, addr)             # not ours: refused and counted there
+        return
+    c: uint32 = heap_block_class(addr)
+    sz: uint32 = heap_block_size(addr)
+    if heap_free(&kheap, addr) == 0:
+        _kc_sub(c, sz, 0)
 
 
 # User arena.

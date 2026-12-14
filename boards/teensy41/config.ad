@@ -41,15 +41,25 @@ TMPFS_NAME_LEN: uint64 = 256        # one path component, NUL included
 VFS_NR_OPEN: uint32 = 64            # open files, system-wide (static table)
 VFS_DIRBUF: uint64 = 8192           # snapshot of a directory listing (kernel heap, while it is open)
 NS_TAB_MAX: uint32 = 4096           # bytes of entries in one namespace's mount table (kernel heap)
-P9C_MSIZE: uint32 = 4120            # one 9P message: 4096 bytes of data and the largest header; a mounted
-                                    # server keeps one such buffer (for the request being sent) in the kernel
-                                    # heap, which is what DTCM leaves
+P9C_MSIZE: uint32 = 8216            # one 9P message: 8192 bytes of data and the largest header; a mounted
+                                    # server keeps one such buffer (for the request being sent) in the
+                                    # kernel's pool in PSRAM (mm/slab.ad KC_P9MSG) ...
+P9C_MSIZE_FAST: uint32 = 4120       # ... and one of this size where the buffer has to come from the
+                                    # on-chip kernel heap, which is what DTCM leaves (no PSRAM, or its
+                                    # pool full): 4096 bytes of data, the size every mount had until
+                                    # 2026-12-14
 P9C_MAX: uint32 = 8                 # 9P connections (mounted servers) at once; 8 bytes of static data each; 528 of heap from the first use of a slot, the tags and one message buffer more while mounted
 P9C_TAGS: uint32 = 16               # requests in flight on one connection (none takes memory: fs/p9c.ad); 48 bytes of heap each while mounted
 
 # Whether the board can have external RAM (PSRAM) for programs and file
 # data (mm/slab.ad kmem_add_ext); without, that code is left out.
 EXT_RAM: uint32 = 1
+# The kernel heap's low-water mark (mm/slab.ad): with less than this free in
+# the on-chip heap, small thread-context allocations (namespace tables,
+# path copies: the KP_ANY classes) are taken from the external pool when
+# there is one.  24 KiB is three process starts (a 6 KiB kernel stack and
+# the small records of each); bulk data is external from the first byte.
+KHEAP_WATER: uint32 = 24576
 # Programs (kernel/proc.ad): from what size a program's block goes to the
 # external RAM first (0: never by size).  Here: a block that is or may grow
 # to 128 KiB goes to PSRAM first where there is some (kernel/proc.ad

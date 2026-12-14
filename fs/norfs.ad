@@ -37,7 +37,7 @@
 # No locking here and no scheduler: fs/norvfs.ad serialises the callers.
 
 from drivers.flash.flash import flash_read, flash_prog, flash_erase, flash_sync, fl_present, fl_size, fl_sector
-from mm.slab import kmalloc, kfree, kmalloc_data
+from mm.slab import kfree, kmalloc_data, kmalloc_c, KC_FS
 from kernel.rt import rt_memcpy, rt_memset
 
 NF_MAGIC: uint32 = 0x53464E48       # "HNFS"
@@ -887,7 +887,7 @@ def _geometry() -> int32:
 
 def _map_new() -> int32:
     n: uint64 = cast[uint64](nf_nsect / 4 + 1)
-    p: uint64 = kmalloc(n)
+    p: uint64 = kmalloc_c(n, KC_FS)
     if p == 0:
         nf_why = "out of memory"
         return NF_ENOMEM

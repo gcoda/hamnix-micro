@@ -1020,8 +1020,9 @@ def _led_main(arg: uint64) -> int64:
 
 # ---- PSRAM (soc/imxrt1062/psram.ad) -----------------------------------------
 # Found at start; when there is some, after a quick test of every 4 KB, it is
-# given to the kernel (mm/slab.ad kmem_add_ext): a quarter holds FILE DATA
-# (files in / no longer share the 170 KB kernel heap with kernel stacks), the
+# given to the kernel (mm/slab.ad kmem_add_ext): a quarter is the kernel
+# heap's second pool (pipe rings, 9P messages, the data of files in /: what
+# need not share the 161 KB on-chip heap with kernel stacks), the
 # rest is the program arena's second range (mm/parena.ad), where
 # kernel/proc.ad puts big programs and those that ask for it (_place).
 # MPU: region 8 (board_mpu_extra) closes the whole FlexSPI2 window at boot;
@@ -1080,7 +1081,7 @@ def _psram_start():
     t41_psram_ok = 1
     kputs("psram: test passed; ")
     kput_u64((n / 4) >> 20)
-    kputs(" MB for file data, ")
+    kputs(" MB for the kernel (pipes, 9P, files), ")
     kput_u64((n - n / 4) >> 20)
     kputs(" MB of program memory\n")
 

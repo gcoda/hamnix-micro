@@ -57,9 +57,9 @@
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import Thread, threads, current_thread, sched_now, sched_kill_pid, sched_note_pid, sched_stop_pid, sched_hang_pid, PF_PARKED, thread_kstack_used, proc_ustack_used, sched_switches, handler_stack_used, handler_stack_size, boot_stack_used, reap_kstack_max, proc_ustack_max, proc_ustack_max_name, KSTACK_DEFAULT, STACK_GUARD, THREAD_MAX, T_UNUSED, T_READY, T_RUNNING, T_BLOCKED, T_ZOMBIE, TF_PROC, TF_USER, TF_THREAD
-from mm.slab import kheap, uheap, km_reserve, km_data_refused, xheap, xheap_on, ext_ram_bytes
+from mm.slab import kheap, uheap, km_reserve, km_data_refused, xheap, xheap_on, ext_ram_bytes, kc_fast, kc_ext, kc_live, kc_peak, kc_name, kc_policy, KC_N, KP_BULK, KP_ANY, km_water, km_ext_ctx, km_ext_bad, km_spill, km_bulk_fast, km_xreserve
 from mm.page_alloc import pa_pages_live, PAGE_SIZE
-from mm.heap import heap_total, heap_free_bytes, heap_largest_free
+from mm.heap import Heap, heap_total, heap_free_bytes, heap_largest_free, heap_free_blocks
 from mm.parena import pa_start, pa_end, pa_used, pa_peak, pa_n_fail, parena_largest_free, pa2_start, pa2_end, parena_used_ext, parena_largest_free_ext, parena_is_ext
 from drivers.rtc.cmos import rtc_read_unix_time, rtc_set_unix_time, rtc_is_set
 from board.board import board_name
@@ -97,6 +97,7 @@ PROC_STACKS: uint32 = 11
 PROC_BLOCKS: uint32 = 14
 PROC_9P: uint32 = 13                # /proc/9p: the kernel's 9P connections (fs/p9c.ad)
 PROC_PROF: uint32 = 15              # /proc/prof: samples of where the time goes (kernel/prof.ad)
+PROC_KHEAP: uint32 = 16             # /proc/kheap: the kernel heap by class and pool (mm/slab.ad)
 proc_keys_fn: Fn[int32, Ptr[uint8], uint64]
 proc_keys_set: uint32 = 0
 
@@ -211,6 +212,8 @@ def proc_lookup(rel: Ptr[uint8]) -> uint32:
         return PROC_9P
     if _streq(rel, "prof") != 0:
         return PROC_PROF
+    if _streq(rel, "kheap") != 0:
+        return PROC_KHEAP
     return 0
 
 
@@ -555,18 +558,106 @@ def _render_meminfo(b: Ptr[PBuf]):
     _kb(b, "ProgArenaFree:", ptotal - pused)
     _kb(b, "ProgArenaPeak:", pa_peak)
     _kb(b, "ProgArenaBlock:", parena_largest_free())
-    # external RAM (the Teensy 4.1's PSRAM): its program arena and the heap
-    # for file data (mm/slab.ad kmem_add_ext); none of these lines without it
+    # external RAM (the Teensy 4.1's PSRAM): its program arena and the
+    # kernel's second pool (mm/slab.ad kmem_add_ext); none of these lines without it
     if EXT_RAM != 0 and ext_ram_bytes != 0:
         _kb(b, "ExtRAM:", ext_ram_bytes)
         _kb(b, "ExtArena:", etotal)
         _kb(b, "ExtArenaFree:", etotal - eused)
         _kb(b, "ExtArenaBlock:", parena_largest_free_ext())
-        _kb(b, "ExtFileHeap:", xtotal)
-        _kb(b, "ExtFileHeapFree:", xfreeb)
+        # the kernel's second pool (mm/slab.ad): pipes, 9P messages, files in /
+        _kb(b, "KernelExt:", xtotal)
+        _kb(b, "KernelExtFree:", xfreeb)
+        _kb(b, "KernelExtPeak:", cast[uint64](xheap.peak_bytes))
     _cl(b, "FileDataRefused:", km_data_refused)
     _cl(b, "KernelHeapFailed:", cast[uint64](kheap.n_fail))
     _cl(b, "ProgArenaFailed:", pa_n_fail)
+
+
+# /proc/kheap: what holds the kernel heap, by class (mm/slab.ad's KC_
+# numbers: who asked), in bytes with block headers: on-chip now, the most it
+# was, in the external pool now, blocks; then where a class may live.  Then
+# the pools and the counters of the rules between them.
+# (pb_u and pb_s copied into every call made this file's /proc/kheap 20 KB
+# of code; called, it is 1.5)
+@noinline
+def _pu(b: Ptr[PBuf], v: uint64, width: uint32):
+    pb_u(b, v, width, 32)
+
+
+@noinline
+def _ps(b: Ptr[PBuf], s: Ptr[uint8]):
+    pb_s(b, s)
+
+
+@noinline
+def _kheap_row(b: Ptr[PBuf], c: uint32):
+    pb_name(b, kc_name(c), 10)
+    _pu(b, cast[uint64](kc_fast[c]), 10)
+    _pu(b, cast[uint64](kc_peak[c]), 9)
+    _pu(b, cast[uint64](kc_ext[c]), 9)
+    _pu(b, cast[uint64](kc_live[c]), 7)
+    pol: uint32 = kc_policy(c)
+    if pol == KP_BULK:
+        _ps(b, " external\n")
+    elif pol == KP_ANY:
+        _ps(b, " on-chip; low: external\n")
+    else:
+        _ps(b, " on-chip\n")
+
+
+# One pool's line: its size, free bytes, pieces and largest piece.
+@noinline
+def _kheap_pool(b: Ptr[PBuf], name: Ptr[uint8], h: Ptr[Heap]):
+    _ps(b, name)
+    _pu(b, heap_total(h), 0)
+    _ps(b, " bytes, free ")
+    _pu(b, heap_free_bytes(h), 0)
+    _ps(b, " in ")
+    _pu(b, heap_free_blocks(h), 0)
+    _ps(b, " pieces, the largest ")
+    _pu(b, heap_largest_free(h), 0)
+
+
+def _render_kheap(b: Ptr[PBuf]):
+    _ps(b, "class        on-chip     peak external blocks where\n")
+    c: uint32 = 0
+    sf: uint64 = 0
+    sx: uint64 = 0
+    sn: uint64 = 0
+    while c < KC_N:
+        if kc_peak[c] != 0 or kc_ext[c] != 0 or kc_live[c] != 0:
+            _kheap_row(b, c)
+            sf = sf + cast[uint64](kc_fast[c])
+            sx = sx + cast[uint64](kc_ext[c])
+            sn = sn + cast[uint64](kc_live[c])
+        c = c + 1
+    pb_name(b, "total", 10)
+    _pu(b, sf, 10)
+    _pu(b, cast[uint64](kheap.peak_bytes), 9)
+    _pu(b, sx, 9)
+    _pu(b, sn, 7)
+    pb_c(b, 10)
+    _kheap_pool(b, "on-chip: ", &kheap)
+    _ps(b, "; low below ")
+    _pu(b, km_water, 0)
+    pb_c(b, 10)
+    if EXT_RAM != 0 and xheap_on != 0:
+        _kheap_pool(b, "external: ", &xheap)
+        _ps(b, "; files leave ")
+        _pu(b, km_xreserve, 0)
+        pb_c(b, 10)
+    else:
+        _ps(b, "external: none\n")
+    _ps(b, "spilled ")
+    _pu(b, km_spill, 0)
+    _ps(b, " bulk-on-chip ")
+    _pu(b, km_bulk_fast, 0)
+    _ps(b, " masked-on-chip ")
+    _pu(b, km_ext_ctx, 0)
+    _ps(b, " bad-free ")
+    _pu(b, km_ext_bad, 0)
+    pb_c(b, 10)
 
 
 # /proc/blocks: where each process's memory is (its block of the program
@@ -765,6 +856,8 @@ def proc_render(which: uint32, buf: Ptr[uint8], cap: uint64) -> uint64:
         _render_stacks(b)
     elif which == PROC_BLOCKS:
         _render_blocks(b)
+    elif which == PROC_KHEAP:
+        _render_kheap(b)
     elif which == PROC_9P:
         _render_9p(b)
     elif which == PROC_PROF:
@@ -783,7 +876,7 @@ def proc_listdir(buf: Ptr[uint8], cap: uint64) -> uint64:
     pb.p = buf
     pb.n = 0
     pb.cap = cap
-    pb_s(&pb, "version\nuptime\ntasks\nmeminfo\nmounts\nrealtime\npower\nscreen\nkeys\nconsole\nstacks\nsvc\nblocks\n9p\n")
+    pb_s(&pb, "version\nuptime\ntasks\nmeminfo\nmounts\nrealtime\npower\nscreen\nkeys\nconsole\nstacks\nsvc\nblocks\n9p\nkheap\n")
     i: uint32 = 0
     while i < THREAD_MAX:
         if threads[i].state != T_UNUSED and (threads[i].flags & (TF_PROC | TF_THREAD)) == TF_PROC:

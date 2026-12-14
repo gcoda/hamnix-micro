@@ -28,7 +28,7 @@
 # the image and the programs' ELF files.
 
 from kernel.cpu import cpu_psp, cpu_ipsr, cpu_irq_save, cpu_irq_restore
-from mm.slab import kmalloc, kfree
+from mm.slab import kmalloc_c, KC_TRACE
 
 PROF_N: uint32 = 4096               # unchecked: this kernel's choice (16 KB of kernel heap while it is on)
 PROF_OUT: uint64 = 8192             # bytes of /proc/prof's text at most (fs/hvfs.ad)
@@ -103,7 +103,7 @@ def prof_ctl(msg: Ptr[uint8], n: uint64) -> int32:
         k = k - 1
     if k == 5 and msg[0] == 115 and msg[1] == 116 and msg[2] == 97 and msg[3] == 114 and msg[4] == 116:     # start
         if prof_buf == 0:
-            b: uint64 = kmalloc(cast[uint64](PROF_N) * 4)
+            b: uint64 = kmalloc_c(cast[uint64](PROF_N) * 4, KC_TRACE)
             if b == 0:
                 return -12
             prof_buf = b

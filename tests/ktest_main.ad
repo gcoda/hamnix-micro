@@ -20,7 +20,7 @@ from kernel.sched.core import sched_kill_group, T_ZOMBIE, Thread, thr, threads, 
 from kernel.sync import Mutex, mutex_init, mutex_lock, mutex_unlock, mutex_trylock, mutex_lock_timeout, Semaphore, sem_init, sem_wait, sem_wait_timeout, sem_post, Cond, cond_init, cond_wait, cond_wait_timeout, cond_signal, cond_broadcast, MsgQueue, mq_init, mq_destroy, mq_send, mq_recv, SYNC_OK, SYNC_TIMEOUT, SYNC_EPERM, SYNC_EDEADLK
 from kernel.trap import trap_count, trap_last_tid, trap_last_kind, trap_last_addr, FAULT_STACK_OVERFLOW, FAULT_ACCESS, FAULT_USAGE
 from kernel.syscall import sys_count, sys_bad_ptr
-from mm.slab import kheap, uheap, kmalloc, kfree, kmalloc_aligned, umalloc_aligned, ufree, km_fail_after
+from mm.slab import kheap, uheap, kmalloc, kfree, kmalloc_aligned, umalloc_aligned, ufree, km_fail_after, xheap, kmalloc_c, kmalloc_data, kmem_add_data_ram, kmem_drop_data_ram, kmem_is_ext, km_set_water, kc_policy, kc_fast, kc_ext, kc_live, km_spill, km_bulk_fast, km_ext_ctx, km_ext_bad, km_xreserve, km_data_refused, KC_N, KC_PIPE, KC_NS, KC_KSTACK, KC_OTHER, KP_FAST, KP_BULK, KP_ANY
 from mm.heap import Heap, heap_free, heap_check, heap_free_blocks, heap_largest_free, heap_total
 from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_write, vfs_lseek, vfs_mkdir, vfs_unlink, vfs_rename, vfs_open_stdio, vfs_open_count, OREAD, OWRITE, ORDWR, OTRUNC, OCREATE, OAPPEND
 from drivers.tty.console import console_rx_enable, console_input, console_set_mode, console_read, con_rx_bytes, con_rx_dropped, con_rx_irqs, CON_RAW, CON_COOKED, console_line_input, console_ctl, _ec_tx, ec_n
@@ -411,6 +411,143 @@ def test_parena2():
     parena_add_range(0, 0)
     parena_init(s0, e0)
     check(cast[uint32](cast[uint64](pa_start) == s0 and cast[uint64](pa_end) == e0 and parena_is_ext(top) == 0), "parena2: the arena as it was, no second range")
+
+
+# ============================================================ 2b. two pools
+# The kernel heap with a second pool in external RAM (mm/slab.ad; the
+# Teensy 4.1's PSRAM).  The stand-in is 256 KB taken from the kernel heap
+# itself, given back at the end.
+def test_pools():
+    printk0("-- 2b. the kernel heap's second pool (PSRAM)\n")
+    XS: uint64 = 262144
+    used0: uint32 = kheap.used_bytes
+    live0: uint32 = kheap.n_live
+    # without it: every class from the one heap, as before
+    p0: uint64 = kmalloc_c(4096, KC_PIPE)
+    n0: uint64 = kmalloc_c(300, KC_NS)
+    check(cast[uint32](p0 != 0 and n0 != 0 and kmem_is_ext(p0) == 0 and kmem_is_ext(n0) == 0 and kc_fast[KC_PIPE] >= 4112 and kc_ext[KC_PIPE] == 0), "pools: no external RAM: a pipe's ring and a namespace table come from the kernel heap, as before")
+    kfree(p0)
+    kfree(n0)
+    xm: uint64 = kmalloc(XS)
+    if xm == 0:
+        return                                  # (the checks below are then missing from the count)
+    kmem_add_data_ram(xm, xm + XS)
+    used1: uint32 = kheap.used_bytes
+    # every class: the on-chip classes never from the external pool, the
+    # bulk classes from it
+    c: uint32 = 0
+    okf: uint32 = 1
+    okb: uint32 = 1
+    oka: uint32 = 1
+    nfast: uint32 = 0
+    while c < KC_N:
+        q: uint64 = kmalloc_c(200, c)
+        pol: uint32 = kc_policy(c)
+        if q == 0:
+            okf = 0
+        elif pol == KP_FAST:
+            nfast = nfast + 1
+            if kmem_is_ext(q) != 0:
+                okf = 0
+        elif pol == KP_BULK:
+            if kmem_is_ext(q) == 0:
+                okb = 0
+        elif kmem_is_ext(q) != 0:
+            oka = 0
+        kfree(q)
+        c = c + 1
+    check(cast[uint32](okf != 0 and nfast >= 9 and kc_policy(KC_KSTACK) == KP_FAST and kc_policy(KC_OTHER) == KP_FAST), "pools: the on-chip classes (kernel stacks, process records, drivers, the console, plain kmalloc ...) are never given external memory")
+    check(okb, "pools: the bulk classes (pipes, 9P messages, argument buffers, listings, file data) come from the external pool")
+    check(cast[uint32](oka != 0 and km_spill == 0), "pools: the small thread-context classes stay on-chip while the heap is not low")
+    # the watermark
+    spill0: uint64 = km_spill
+    w0: uint64 = km_set_water(0x7FFFFFFF)
+    a1: uint64 = kmalloc_c(300, KC_NS)
+    f1: uint64 = kmalloc_c(300, KC_KSTACK)
+    km_set_water(w0)
+    a2: uint64 = kmalloc_c(300, KC_NS)
+    check(cast[uint32](a1 != 0 and kmem_is_ext(a1) != 0 and km_spill == spill0 + 1 and f1 != 0 and kmem_is_ext(f1) == 0 and a2 != 0 and kmem_is_ext(a2) == 0), "pools: with the on-chip heap below its low-water mark a namespace table goes external (counted), a kernel stack does not; above the mark it is on-chip again")
+    kfree(a1)
+    kfree(f1)
+    kfree(a2)
+    # the external pool full: bulk data falls back
+    bf0: uint64 = km_bulk_fast
+    big: uint64 = kmalloc_c(XS + 4096, KC_PIPE)
+    check(cast[uint32](big != 0 and kmem_is_ext(big) == 0 and km_bulk_fast == bf0 + 1), "pools: bulk data the external pool cannot hold comes from the kernel heap (counted)")
+    kfree(big)
+    # interrupts masked: on-chip whatever the class; freeing external
+    # memory there is counted as the caller's bug
+    cx0: uint64 = km_ext_ctx
+    bad0: uint64 = km_ext_bad
+    e1: uint64 = kmalloc_c(4096, KC_PIPE)
+    irq: uint32 = cpu_irq_save()
+    m1: uint64 = kmalloc_c(4096, KC_PIPE)
+    d1: uint64 = kmalloc_data(4096)
+    cpu_irq_restore(irq)
+    check(cast[uint32](m1 != 0 and kmem_is_ext(m1) == 0 and d1 != 0 and kmem_is_ext(d1) == 0 and km_ext_ctx == cx0 + 1 and e1 != 0 and kmem_is_ext(e1) != 0), "pools: asked with interrupts masked, a bulk allocation and file data are on-chip (counted)")
+    irq = cpu_irq_save()
+    kfree(e1)
+    cpu_irq_restore(irq)
+    check(cast[uint32](km_ext_bad == bad0 + 1 and xheap.n_live == 0), "pools: external memory freed with interrupts masked is counted (the tests elsewhere want 0)")
+    kfree(m1)
+    kfree(d1)
+    # file data: external only, and it leaves the kernel's part
+    ref0: uint64 = km_data_refused
+    fd: Array[64, uint64]
+    nf: uint32 = 0
+    while nf < 64:
+        fd[nf] = kmalloc_data(8192)
+        if fd[nf] == 0:
+            break
+        nf = nf + 1
+    onchip: uint32 = 0
+    k: uint32 = 0
+    while k < nf:
+        if kmem_is_ext(fd[k]) == 0:
+            onchip = onchip + 1
+        k = k + 1
+    left: uint64 = heap_free_bytes(&xheap)
+    pp: uint64 = kmalloc_c(4096, KC_PIPE)
+    check(cast[uint32](nf > 16 and nf < 32 and onchip == 0 and left >= km_xreserve and left < km_xreserve + 8192 + 64 and km_data_refused == ref0 + 1 and kheap.used_bytes == used1), "pools: file data fills the external pool up to the part kept for the kernel (64 KB) and is then refused; none of it on-chip")
+    check(cast[uint32](pp != 0 and kmem_is_ext(pp) != 0), "pools: ... and a pipe's ring still fits there")
+    kfree(pp)
+    while nf > 0:
+        nf = nf - 1
+        kfree(fd[nf])
+    # a pipe with its ring in the external pool: bytes in order through
+    # the shorter pieces
+    ps: int32 = pipe_alloc_chan(1)
+    pipe_inc_reader(ps)
+    pipe_inc_writer(ps)
+    okp: uint32 = cast[uint32](ps >= 0 and kc_ext[KC_PIPE] >= 4112 and kc_fast[KC_PIPE] == 0)
+    src: uint64 = kmalloc(3000)
+    dst: uint64 = kmalloc(3000)
+    i: uint32 = 0
+    while i < 3000:
+        cast[Ptr[uint8]](src)[i] = cast[uint8](i * 7 + 3)
+        i = i + 1
+    round: uint32 = 0
+    while round < 3:                            # the third wraps the 4 KB ring
+        if pipe_write(ps, cast[Ptr[uint8]](src), 3000, 0) != 3000 or pipe_read(ps, cast[Ptr[uint8]](dst), 3000, 0) != 3000:
+            okp = 0
+        i = 0
+        while i < 3000:
+            if cast[Ptr[uint8]](dst)[i] != cast[uint8](i * 7 + 3):
+                okp = 0
+            i = i + 1
+        round = round + 1
+    kfree(src)
+    kfree(dst)
+    pipe_close_writer(ps)
+    pipe_close_reader(ps)
+    check(cast[uint32](okp != 0 and pipe_live == 0 and kc_ext[KC_PIPE] == 0), "pools: a pipe's ring in the external pool: 9000 bytes through it in order (256 bytes per critical section), freed with the pipe")
+    check(cast[uint32](xheap.n_live == 0 and xheap.used_bytes == 0 and heap_check(&xheap) == 0 and heap_check(&kheap) == 0), "pools: the external pool empty again, both heaps consistent")
+    kmem_drop_data_ram()
+    kfree(xm)
+    p0 = kmalloc_c(4096, KC_PIPE)
+    check(cast[uint32](p0 != 0 and kmem_is_ext(p0) == 0 and kheap.used_bytes > used0), "pools: the external RAM gone: one heap again")
+    kfree(p0)
+    check(cast[uint32](kheap.used_bytes == used0 and kheap.n_live == live0), "pools: nothing left allocated")
 
 
 def test_threads():
@@ -3056,6 +3193,7 @@ def runner(arg: uint64) -> int64:
     test_boot()
     test_heap()
     test_parena2()
+    test_pools()
     test_threads()
     test_fp_switch()
     test_sync()

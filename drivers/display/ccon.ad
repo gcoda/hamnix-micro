@@ -31,7 +31,7 @@
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, thread_create, thread_sleep, sched_running, WAIT_FOREVER
-from mm.slab import kmalloc, kfree
+from mm.slab import kfree, kmalloc_c, KC_SCRATCH, KC_CONS
 from fs.procfs import proc_screen_fn, proc_screen_set
 from fs.devtree import devtree_add, devtree_text, DtOut, dt_c, dt_s, dt_u, dt_x2, DtIn, dt_in, dt_end, dt_word, dt_num
 from kernel.sync import mutex_lock, mutex_unlock
@@ -640,7 +640,7 @@ def _ctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
 
 def _text_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     cap: uint64 = cast[uint64]((cc_cols + 1) * cc_rows + 16)
-    t: uint64 = kmalloc(cap)
+    t: uint64 = kmalloc_c(cap, KC_SCRATCH)
     if t == 0:
         return -12
     l: uint64 = ccon_text(cast[Ptr[uint8]](t), cap)
@@ -708,8 +708,8 @@ def ccon_start() -> int32:
         cols = CC_COLS_MAX
     if rows > CC_ROWS_MAX:
         rows = CC_ROWS_MAX
-    cells: uint64 = kmalloc(cast[uint64](cols * rows * 2))
-    pix: uint64 = kmalloc(cast[uint64](CC_RUN * CC_CW * CC_CH * 2))
+    cells: uint64 = kmalloc_c(cast[uint64](cols * rows * 2), KC_CONS)
+    pix: uint64 = kmalloc_c(cast[uint64](CC_RUN * CC_CW * CC_CH * 2), KC_CONS)
     if cells == 0 or pix == 0:
         return -1
     wq_init(&cc_wq)
@@ -740,8 +740,8 @@ def ccon_start_later(hw: Fn[int32, uint32]) -> int32:
         cols = CC_COLS_MAX
     if rows > CC_ROWS_MAX:
         rows = CC_ROWS_MAX
-    cells: uint64 = kmalloc(cast[uint64](cols * rows * 2))
-    pix: uint64 = kmalloc(cast[uint64](CC_RUN * CC_CW * CC_CH * 2))
+    cells: uint64 = kmalloc_c(cast[uint64](cols * rows * 2), KC_CONS)
+    pix: uint64 = kmalloc_c(cast[uint64](CC_RUN * CC_CW * CC_CH * 2), KC_CONS)
     if cells == 0 or pix == 0:
         return -1
     cc_hw = hw

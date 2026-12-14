@@ -14,24 +14,34 @@
 # five wait-queue calls Hamnix Micro does not have (prepare/cancel/commit) plus a
 # yield loop on the write side, and its ring is a fixed 128 KiB per pipe.
 # Here both sides sleep on wait queues, the ring is PIPE_CAP bytes from the
-# kernel heap, and every operation is a short critical section (the copy is
-# done in pieces of at most PIPE_COPY bytes, word by word, with interrupts masked).
+# kernel heap (class KC_PIPE: the external pool where a board has one), and
+# every operation is a short critical section (the copy is done in pieces of
+# at most PIPE_COPY bytes, PIPE_COPY_EXT for a ring in external RAM, word by
+# word, with interrupts masked).
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.rt import rt_memcpy
 from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, thread_killed, sched_poll_wake, WAIT_FOREVER
-from mm.slab import kmalloc, kfree
+from mm.slab import kfree, kmalloc_c, KC_PIPE, kmem_is_ext
 from board.config import PIPE_CAP
 
-PIPE_MAX: uint32 = 16
+# Slots, 68 bytes of static data each.  16 until 2026-12-14: flick's six
+# terminals take 12, a mounted exportfs 2, and a pipeline wants its own.
+PIPE_MAX: uint32 = 32
 # PIPE_CAP (a pipe's buffer, a power of two): boards/<board>/config.ad
 PIPE_COPY: uint32 = 1024            # bytes copied per critical section
+# ... and when the ring is in the kernel's external pool (mm/slab.ad: the
+# Teensy's PSRAM, where a 32-byte line that the data cache does not hold
+# takes about 0.75 us to come): 8 lines, some 6 us more with interrupts
+# masked at the worst, where 1024 bytes would be 24.
+PIPE_COPY_EXT: uint32 = 256
 EPIPE: int32 = -32
 EAGAIN: int32 = -11
 
 
 class Pipe:
     buf: uint64                     # ring, or 0 when the slot is free
+    piece: uint32                   # bytes copied per critical section (PIPE_COPY, PIPE_COPY_EXT)
     head: uint32                    # next byte to read
     count: uint32                   # bytes in the ring
     readers: uint32
@@ -43,7 +53,7 @@ class Pipe:
     wr_wq: WaitQueue                # writers waiting for room or for EPIPE
 
 
-pipe_table: Array[16, Pipe]
+pipe_table: Array[32, Pipe]
 pipe_live: uint32 = 0               # slots in use
 
 
@@ -65,7 +75,7 @@ def pipe_valid(slot: int32) -> uint32:
 # A new pipe with no reader and no writer yet; the binds take the
 # references.  Returns the slot, -1 when out of slots or memory.
 def pipe_alloc_chan(owner: uint32) -> int32:
-    b: uint64 = kmalloc(cast[uint64](PIPE_CAP))
+    b: uint64 = kmalloc_c(cast[uint64](PIPE_CAP), KC_PIPE)
     if b == 0:
         return -1
     irq: uint32 = cpu_irq_save()
@@ -78,6 +88,9 @@ def pipe_alloc_chan(owner: uint32) -> int32:
         return -1
     p: Ptr[Pipe] = &pipe_table[i]
     p[0].buf = b
+    p[0].piece = PIPE_COPY
+    if kmem_is_ext(b) != 0:
+        p[0].piece = PIPE_COPY_EXT
     p[0].head = 0
     p[0].count = 0
     p[0].readers = 0
@@ -206,8 +219,8 @@ def pipe_read(slot: int32, dst: Ptr[uint8], n: uint64, nonblock: uint32) -> int6
     while got < n and p[0].count > 0:
         # one piece: up to PIPE_COPY bytes, not across the end of the ring
         k: uint32 = p[0].count
-        if k > PIPE_COPY:
-            k = PIPE_COPY
+        if k > p[0].piece:
+            k = p[0].piece
         if cast[uint64](k) > n - got:
             k = cast[uint32](n - got)
         if k > PIPE_CAP - p[0].head:
@@ -261,8 +274,8 @@ def pipe_write(slot: int32, src: Ptr[uint8], n: uint64, noblock: uint32) -> int6
             continue
         tail: uint32 = (p[0].head + p[0].count) & (PIPE_CAP - 1)
         k: uint32 = PIPE_CAP - p[0].count
-        if k > PIPE_COPY:
-            k = PIPE_COPY
+        if k > p[0].piece:
+            k = p[0].piece
         if cast[uint64](k) > n - done:
             k = cast[uint32](n - done)
         if k > PIPE_CAP - tail:

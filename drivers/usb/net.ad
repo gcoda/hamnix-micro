@@ -33,7 +33,7 @@
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, thread_killed, WAIT_FOREVER
-from mm.slab import kmalloc, kfree
+from mm.slab import kfree, kmalloc_c, KC_DRV
 from fs.devtree import devtree_add, devtree_set_oc, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, dt_x2
 from fs.ns import ns_add, NS_BIND
 from drivers.usb.dc import dc_ep_in, dc_ep_out, dc_ep0_status
@@ -190,8 +190,8 @@ def net_alt(f: uint32, alt: uint32):
     _down()
     if alt == 0:
         return
-    net_rxb = kmalloc(cast[uint64](NTB_MAX))
-    net_txb = kmalloc(cast[uint64](NTB_MAX))
+    net_rxb = kmalloc_c(cast[uint64](NTB_MAX), KC_DRV)
+    net_txb = kmalloc_c(cast[uint64](NTB_MAX), KC_DRV)
     if net_rxb == 0 or net_txb == 0:
         net_nomem = net_nomem + 1
         _down()

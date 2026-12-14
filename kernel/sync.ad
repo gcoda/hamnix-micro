@@ -11,7 +11,7 @@
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.rt import rt_memcpy
 from kernel.sched.core import WaitQueue, Thread, thr, wq_init, wq_wait, wq_wake_one, wq_wake_all, wq_best, wq_wake_thread, sched_set_prio, sched_current, sched_running, sched_in_handler, sched_ticks, sched_deadlock_hook, sched_deadlock_hook_set, WAIT_FOREVER, WAKE_TIMEOUT
-from mm.slab import kmalloc, kfree
+from mm.slab import kfree, kmalloc_c, KC_DRV
 
 SYNC_OK: int32 = 0
 SYNC_TIMEOUT: int32 = -110          # ETIMEDOUT
@@ -234,7 +234,7 @@ class MsgQueue:
 
 
 def mq_init(q: Ptr[MsgQueue], msg_size: uint32, cap: uint32) -> int32:
-    q[0].buf = kmalloc(cast[uint64](msg_size) * cast[uint64](cap))
+    q[0].buf = kmalloc_c(cast[uint64](msg_size) * cast[uint64](cap), KC_DRV)
     if q[0].buf == 0:
         return SYNC_ENOMEM
     q[0].msg_size = msg_size

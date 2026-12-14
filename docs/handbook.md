@@ -302,7 +302,8 @@ tag `feather-legacy`.
 
 ```
 0x70000000 +  PSRAM on FlexSPI2 (0, 8 or 16 MB, found at start: soc/imxrt1062/psram.ad)
-           |    first quarter:  file data of / (mm/slab.ad xheap)
+           |    first quarter:  the kernel heap's second pool (mm/slab.ad xheap):
+           |                    pipes, 9P messages, file data of / (section 5.3b)
            |    the rest:       the program arena's second range (mm/parena.ad)
            |  (the 256 MB window past 32 MB: MPU region 8, no access)
 0x60000000 +  QSPI flash, 8 MB: boot header, kernel code, /bin (run in place)
@@ -313,8 +314,10 @@ tag `feather-legacy`.
 
 Two kinds of RAM for programs, a factor of ten or more apart in speed
 (below). Which a program gets is decided when it is loaded (section 5.3);
-TCM holds everything of the kernel's own, so no kernel stack or kernel
-table is ever in PSRAM. The QEMU images with the Teensy's memory
+TCM holds everything of the kernel's own that an interrupt handler, a DMA
+or the context switch touches, so no kernel stack or kernel table is ever
+in PSRAM; the kernel's bulk data (pipe rings, 9P messages, file data) is
+(section 5.3b). The QEMU images with the Teensy's memory
 (`tests/imxrt/t41image.sh`) put a stand-in for the PSRAM just below their
 arena, because QEMU's board has no memory at 0x70000000; the code that
 uses it is the same.
@@ -408,11 +411,13 @@ immediate coalescing, a 16-byte header per block. Everything the kernel
 allocates at run time comes from it: a kernel stack per thread, pipe
 buffers, the data of files in `/`, a 9P message buffer per mounted server,
 namespace tables, `exec`'s argument buffer, `rfork`'s copy of the caller's
-stack. (File data goes first to a board's heap for it in external RAM, the
-Teensy's PSRAM; one file may then fill that heap, else it has at most the
-board's `TMPFS_MAX_CHUNKS` chunks: `FileMax` in `/proc/meminfo`. A write
-past either is refused, EFBIG at the largest file and ENOSPC when the
-memory is gone, and the writer is told once.)
+stack. On a board with external RAM (the Teensy's PSRAM) it has a second
+pool there and each allocation's class says which pool it may come from
+(section 5.3b). (File data is in that pool where there is one; one file
+may then fill it, else it has at most the board's `TMPFS_MAX_CHUNKS`
+chunks: `FileMax` in `/proc/meminfo`. A write past either is refused,
+EFBIG at the largest file and ENOSPC when the memory is gone, and the
+writer is told once.)
 
 **The program arena** (`mm/parena.ad`): one block per process, first fit
 by address over *aligned* candidates. Its bookkeeping is a table in kernel
@@ -443,7 +448,7 @@ has the heap and the measurements.
 
 **Two ranges** (the Teensy 4.1 with PSRAM). The arena may have a second
 range (`parena_add_range`, through `kmem_add_ext` in `mm/slab.ad`: on the
-Teensy the PSRAM less a quarter that holds file data). Blocks of both
+Teensy the PSRAM less the quarter that is the kernel's second pool). Blocks of both
 share the table; growing, reserves and the free counts keep to the range
 a block lies in. A block is taken from one range first and from the other
 when that has no room (`parena_alloc_in`, `PA_FAST` or `PA_EXT`), and which
@@ -541,6 +546,111 @@ its objects by offset, so a move costs one copy. `ptest seg`, `thrtest seg`
 and the Teensy-memory runs (`tests/imxrt/t41mem.sh` with a PSRAM stand-in,
 and the Python benchmarks in that image: `tests/pycompat/bench.py --check`)
 test it.
+
+### 5.3b The kernel heap's second pool
+
+The Teensy's kernel heap is what DTCM leaves, 161 KB, and it is the one
+memory ceiling of the system that PSRAM had not lifted: every process takes
+a kernel stack from it, every pipe 4 KB, every mounted 9P server a
+message buffer. So where a board has external RAM the kernel heap is two
+pools (`mm/slab.ad`, since 2026-12-14; David: "Overflow to PSRAM is a good
+idea"): the **on-chip** heap as before, and an **external** one in the
+first quarter of the PSRAM (1 MB of the emulator's 7, 2 MB of 8, 4 MB of
+16). That quarter was the heap for file data before; it is a fixed part,
+not chunks taken from the program arena as needed, because the arena
+gives out blocks aligned to their MPU region's size (up to megabytes) and
+a kernel chunk in the middle of it would be in the way of every large
+program for as long as one pipe lived in it.
+
+Every allocation names a **class** (`kmalloc_c(size, KC_...)`), and the
+class says where it may live:
+
+| Policy | Classes | Where |
+|--|--|--|
+| on-chip only | `kstack` (kernel stacks: the context switch saves on them), `proc` (process records, error strings: the scheduler reads them with interrupts masked), `9p-conn` (connection records and tag tables: changed in critical sections), `console` (the panel console's cells and pixel scratch: the kernel prints from handlers), `fs` (FAT's sector buffers, norfs's and hmfs's maps: the card's and the flash's drivers), `driver` (UART rings, GPIO watches, SPI bounce buffers, the USB network buffers and queue heads: interrupt handlers and DMA), `trace` (`/proc/N/syscall`, `/proc/prof`: filled at system-call exit and at the tick), `scratch` (text a driver renders for one read, some with interrupts masked), `other` (plain `kmalloc`: every caller nobody has looked at) | DTCM |
+| external first | `pipe` (rings), `9p-msg` (message buffers), `args` (`exec`'s argument buffer), `rfork` (the copy of the caller's stack), `dir` (the listing of an open directory), `text` (the text of an open `/proc` or device file), `file-data` (files in `/`, the flash file systems' write buffers), `draw` (`/dev/draw`'s 44 KB) | PSRAM; on-chip when there is none or its pool is full |
+| on-chip, external when low | `namespace` (mount tables), `small` (a path's copy, a plumber message, a service's record) | DTCM; PSRAM while the on-chip heap has less than `KHEAP_WATER` free (24 KB on the Teensy: three process starts) or no block for it |
+
+The rule for the middle rows: only threads touch the data, with
+interrupts open. Two cases bend it and are bounded: a pipe copies into and
+out of its ring with interrupts masked, in pieces, and for a ring in
+external RAM the piece is 256 bytes (8 cache lines, about 6 us when none
+of them is in the data cache; 1,024 bytes on-chip); and 9P's reader moves
+a reply to its caller 256 bytes at a time the same way. An allocation
+asked for in a handler or with interrupts masked is on-chip whatever its
+class, and freeing external memory there is counted as the caller's bug
+(`bad-free` in `/proc/kheap`; the tests want 0). File data, with a second
+pool, comes from it alone and leaves 64 KB of it for the kernel's own bulk
+data: a full `/tmp` no longer touches the on-chip heap (5.7). Network
+streams are not here at all: netd is a program and its buffers are in its
+own block.
+
+Without external RAM (a Teensy without the PSRAM chip, the QEMU boards)
+there is one heap and every class comes from it, as before; a kernel
+mount's message buffer is then `P9C_MSIZE_FAST` bytes (4 KB on the
+Teensy) and not `P9C_MSIZE` (8 KB).
+
+**`/proc/kheap`** shows the heap by class: bytes on-chip now, the most
+ever, bytes in the external pool, blocks, the policy; then each pool's
+size, free bytes, pieces and largest piece, and four counters: `spilled`
+(small allocations that went external), `bulk-on-chip` (bulk data the
+external pool had no room for), `masked-on-chip` (asked with interrupts
+masked), `bad-free`. `/proc/meminfo` has `KernelExt`, `KernelExtFree` and
+`KernelExtPeak` beside the `KernelHeap` lines, and `free` a row
+`kernel-psram`. The accounting costs 6 bits of each block's header (no
+bytes), 304 bytes of counters and one short critical section per
+allocation.
+
+**Measured** in the kit emulator (the Teensy's memory, 7 MB of stand-in
+PSRAM, flick; bytes held, block headers included, read from
+`/proc/kheap`; "a → b" is before → now, one number where they are the
+same). The on-chip heap is 164,528 bytes.
+
+| | at the prompt | runlevel 5 (flick) | 1 terminal | 3 terminals | 3 terminals, two `exportfs` mounted | 6 terminals, two mounted |
+|--|--|--|--|--|--|--|
+| kernel stacks | 45,184 | 51,344 | 57,504 | 69,824 | 82,144 | – → 100,624 |
+| process records | 4,480 | 5,040 | 5,600 | 6,720 | 7,840 | – → 9,520 |
+| the console | 6,368 | 6,368 | 6,368 | 6,368 | 6,368 | 6,368 |
+| FAT, 9P connections, namespaces, small | 2,400 | 2,400 | 2,688 | 3,264 | 6,784 | – → 7,648 |
+| pipe rings | 0 | 0 | 8,224 → 0 | 24,672 → 0 | 41,120 → 0 | – → 0 |
+| 9P messages, open `/proc` text | 2,064 → 0 | 2,064 → 0 | 2,064 → 0 | 2,064 → 0 | 10,352 → 0 | – → 0 |
+| **on-chip heap held** | 60,496 → **58,432** | 67,216 → **65,152** | 82,448 → **72,160** | 112,912 → **86,176** | 154,608 → **103,136** | – → **124,160** |
+| **on-chip heap free** | 104,032 → **106,096** | 97,312 → **99,376** | 82,080 → **92,368** | 51,616 → **78,352** | 9,920 → **61,392** | – → **40,368** |
+| largest free piece | 98,976 → 103,072 | 91,808 → 95,904 | 74,400 → 88,736 | 43,680 → 74,400 | 4,768 → 58,016 | – → 36,512 |
+| external pool held | 4,208 → 6,272 | 48,256 → 50,320 | 48,256 → 58,544 | 48,256 → 74,992 | 48,256 → 107,920 | – → 132,592 |
+
+(Before, with three terminals and two mounts, 9.9 KB was free in pieces of
+at most 4.7 KB, and a fourth terminal's shell could not be started even
+with flick's cap lifted: the last column had no "before". Six terminals
+without the mounts leave 57,328 bytes free.) A terminal took 15,232 bytes
+of the on-chip heap and takes 7,008 (a 6 KB kernel stack, the shell's
+record, a namespace table); a mounted `exportfs` took 20,160 and takes
+7,792. What is left on-chip is kernel stacks, four fifths of it. An ssh
+session (sshd, its shell, four pipes: 2 stacks, 2 records, 4 rings, a
+namespace table; counted from `/proc/kheap` on the QEMU board, whose
+stacks are larger, and put in the Teensy's sizes) took 30.2 KB and takes
+13.7; 9P through ssh (`exportfs -r` in place of the shell) the same.
+Emulator only: the board has 8 or 16 MB, and PSRAM's speed is not
+modelled (5.1a).
+
+**Speed.** QEMU's memory is all one speed, so the emulator says how many
+instructions the new rules cost and nothing about PSRAM's cache misses. A
+176 KB file in the kit emulator (-icount, 1 ns an instruction; the second
+run of each):
+
+| | before | pools, 4 KB messages | pools, 8 KB messages, `cp` reading 8 KB |
+|--|--|--|--|
+| `cp` from a mounted `exportfs` to `/tmp` | 3.58 ms | 3.63 ms | 3.64 ms |
+| `cp` from `/tmp` into the mount | 3.93 ms | 4.02 ms | 3.81 ms |
+| `cat FILE \| wc` (128-byte writes) | 7.92 ms | 7.95 ms | 7.95 ms |
+| 9P requests for the two copies | 224 | 224 | 136 |
+
+The 256-byte pieces cost 1 to 2 % in instructions; 8 KB messages save
+four requests in ten and, through pipes on one machine, almost no time
+(the bytes are copied as often). They are worth more over a network
+mount, where a request is a round trip. On the board each 8 KB message
+written into a ring or a buffer that the data cache does not hold costs
+up to 256 line fills, about 0.2 ms: to be measured there.
 
 ### 5.4 Loading a program
 
@@ -764,7 +874,9 @@ not even the `rm` that would give the memory back.
 So the heap has a **reserve** (`mm/slab.ad`). An allocation for *file
 data* (tmpfs chunks through `mm/page_alloc.ad`, and tmpfs's chunk tables)
 is refused when it would leave less than `km_reserve` bytes free **in one
-piece**. `kernel_init` sets `km_reserve` to what starting one process
+piece**. (On a board whose kernel heap has a second pool, 5.3b, file data
+comes from that pool only and must leave 64 KB of it; the on-chip heap is
+then not theirs at all, and the reserve there is not needed.) `kernel_init` sets `km_reserve` to what starting one process
 takes: one kernel stack, one argument buffer and 4 KB (8,704 bytes on the
 Feather). The kernel's own allocations are not limited; they are what the
 reserve is for.
@@ -1275,7 +1387,8 @@ and `/n/flash/etc/hamsh.rc` runs when the shell starts.
 ### 8.4 Pipes and `/fd` names
 
 A pipe (`kernel/pipe.ad`) is a ring in the kernel heap (4 KiB; 1 KiB on
-the Feather; 16 pipes) with reader and writer counts. A reader sees end
+the Feather; 32 pipes, 16 until 2026-12-14; in the heap's external pool
+where a board has one, section 5.3b) with reader and writer counts. A reader sees end
 of file when no writer is left and the ring is empty; a writer gets
 `-EPIPE` when no reader is left.
 
@@ -2570,7 +2683,8 @@ These follow from the design above; the README has the full list.
   that may wait itself, and the other requests on that mount wait behind it.
 * **Files in `/` are RAM and share the kernel heap.** On the Feather a
   few kilobytes of files is a lot. On a Teensy with PSRAM their data is in
-  a quarter of the PSRAM instead (2 or 4 MB).
+  a quarter of the PSRAM instead (2 or 4 MB, less 64 KB kept for the
+  kernel's pipes and 9P messages, which live there too: 5.3b).
 * **A program in PSRAM has its stack there too**, and its whole block:
   one MPU region covers a process. The data cache makes that cheap for a
   small working set; a program that walks megabytes runs at PSRAM speed

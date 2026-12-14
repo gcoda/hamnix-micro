@@ -32,7 +32,7 @@ from kernel.printk.printk import (
     printk_set_level, PRINTK_LEVEL_EMERG,
 )
 from fs.vfs_mount import vfs_mount_fat
-from mm.slab import kmalloc, kfree
+from mm.slab import kmalloc, kfree, kmalloc_c, KC_FS
 from kernel.sched.core import current_task_uid
 from drivers.rtc.cmos import rtc_fat_now, rtc_fat_to_unix
 
@@ -110,7 +110,7 @@ _fat_mem: uint64 = 0
 def _fat_bufs() -> int32:
     if _fat_mem != 0:
         return 0
-    m: uint64 = kmalloc(1936)
+    m: uint64 = kmalloc_c(1936, KC_FS)
     if m == 0:
         return -1
     _fat_mem = m

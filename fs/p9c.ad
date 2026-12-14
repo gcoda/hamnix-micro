@@ -81,8 +81,8 @@ from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, set_curr
 from kernel.rt import rt_memcpy, rt_memset
 from kernel.pipe import pipe_read, pipe_write, pipe_inc_reader, pipe_inc_writer, pipe_close_reader, pipe_close_writer
 from fs.devtree import devtree_read, devtree_write
-from mm.slab import kmalloc, kfree
-from board.config import P9C_MSIZE, P9C_MAX, P9C_TAGS
+from mm.slab import kfree, kmalloc_c, KC_P9CONN, KC_P9MSG, kmem_is_ext
+from board.config import P9C_MSIZE, P9C_MSIZE_FAST, P9C_MAX, P9C_TAGS
 
 # P9C_MSIZE (one message: its data and the largest header), P9C_MAX
 # (connections) and P9C_TAGS (requests at once on one connection):
@@ -825,7 +825,7 @@ def _session(kind: uint32, rp: int32, wp: int32, name: Ptr[uint8]) -> int32:
         set_current_errstr("mount failed: too many 9P connections")
         return P9C_EMFILE
     if p9_cp[free] == 0:
-        nc: uint64 = kmalloc(sizeof(P9Conn))
+        nc: uint64 = kmalloc_c(sizeof(P9Conn), KC_P9CONN)
         if nc == 0:
             set_current_errstr("mount failed: out of memory")
             return P9C_ENOMEM
@@ -835,8 +835,16 @@ def _session(kind: uint32, rp: int32, wp: int32, name: Ptr[uint8]) -> int32:
         wq_init(&cast[Ptr[P9Conn]](nc)[0].wq)
         p9_cp[free] = nc
     c: Ptr[P9Conn] = _conn(free)
-    c[0].buf = kmalloc(cast[uint64](P9C_MSIZE))
-    c[0].tmem = kmalloc(cast[uint64](P9C_TAGS * P9C_TAGREC))
+    # the message buffer: P9C_MSIZE bytes where it comes from the kernel's
+    # external pool (mm/slab.ad: the Teensy's PSRAM), P9C_MSIZE_FAST where
+    # it has to come from the on-chip heap (no PSRAM, or its pool is full)
+    mymsize: uint32 = P9C_MSIZE
+    c[0].buf = kmalloc_c(cast[uint64](P9C_MSIZE), KC_P9MSG)
+    if P9C_MSIZE_FAST < P9C_MSIZE and (c[0].buf == 0 or kmem_is_ext(c[0].buf) == 0):
+        kfree(c[0].buf)
+        mymsize = P9C_MSIZE_FAST
+        c[0].buf = kmalloc_c(cast[uint64](P9C_MSIZE_FAST), KC_P9MSG)
+    c[0].tmem = kmalloc_c(cast[uint64](P9C_TAGS * P9C_TAGREC), KC_P9CONN)
     if c[0].buf == 0 or c[0].tmem == 0:
         kfree(c[0].buf)
         kfree(c[0].tmem)
@@ -855,7 +863,7 @@ def _session(kind: uint32, rp: int32, wp: int32, name: Ptr[uint8]) -> int32:
     c[0].kind = kind
     c[0].rp = rp
     c[0].wp = wp
-    c[0].msize = P9C_MSIZE
+    c[0].msize = mymsize
     c[0].fids = 1
     c[0].dead = 0
     c[0].attached = 0
@@ -895,14 +903,14 @@ def _session(kind: uint32, rp: int32, wp: int32, name: Ptr[uint8]) -> int32:
         return t
     ti: uint32 = cast[uint32](t)
     b: Ptr[uint8] = _tb(c, ti)
-    o: uint32 = _head(c, ti, P9C_TVERSION, P9C_MSIZE)
+    o: uint32 = _head(c, ti, P9C_TVERSION, mymsize)
     _p16(b, 5, P9C_NOTAG)
     o = _pstr(b, o, "9P2000", 6)
     rs: Array[P9C_SMALL, uint8]
     r: int32 = _rpc(c, ti, o, &sent, &rs[0], P9C_SMALL, cast[Ptr[uint8]](0), 0)
     if r >= 0:
         ms: uint32 = _g32(&rs[0], 7)
-        if r < 15 or ms < 256 or ms > P9C_MSIZE or _g16(&rs[0], 11) != 6 or rs[13] != 57 or rs[14] != 80:
+        if r < 15 or ms < 256 or ms > mymsize or _g16(&rs[0], 11) != 6 or rs[13] != 57 or rs[14] != 80:
             set_current_errstr("mount failed: the server does not speak 9P2000")
             r = P9C_EIO
         else:

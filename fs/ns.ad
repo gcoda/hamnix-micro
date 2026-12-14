@@ -45,7 +45,7 @@
 
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
 from kernel.rt import rt_memcpy
-from mm.slab import kmalloc, kfree
+from mm.slab import kfree, kmalloc_c, KC_NS
 from board.config import NS_TAB_MAX
 
 # bind/mount flags: Plan 9's values, as in Hamnix.
@@ -165,7 +165,7 @@ def _eq(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
 
 
 def _tab_new(cap: uint32) -> Ptr[NsTab]:
-    t: Ptr[NsTab] = cast[Ptr[NsTab]](kmalloc(cast[uint64](NS_HDR + cap)))
+    t: Ptr[NsTab] = cast[Ptr[NsTab]](kmalloc_c(cast[uint64](NS_HDR + cap), KC_NS))
     if t != cast[Ptr[NsTab]](0):
         t[0].ref = 1
         t[0].len = 0

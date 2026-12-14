@@ -21,7 +21,7 @@
 # heap, so a board without a display pays nothing for it.
 
 from drivers.display.fb import Fb, fb_glyph, fb_fill, fb_scroll_up, fb_dirty
-from mm.slab import kmalloc
+from mm.slab import kmalloc_c, KC_CONS
 
 extern "C" def hmicro_font8x8(c: uint32) -> Ptr[uint8]
 
@@ -281,7 +281,7 @@ def textcon_text(out: Ptr[uint8], cap: uint64) -> uint64:
 def textcon_init(f: Ptr[Fb], yscale: uint32) -> int32:
     cols: uint32 = f[0].w / 8
     rows: uint32 = f[0].h / (8 * yscale)
-    cells: uint64 = kmalloc(cast[uint64](cols * rows))
+    cells: uint64 = kmalloc_c(cast[uint64](cols * rows), KC_CONS)
     if cells == 0:
         return -1
     i: uint64 = 0

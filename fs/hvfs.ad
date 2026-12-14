@@ -65,7 +65,7 @@ from kernel.sched.core import sched_set_prio, sched_running, Thread, thr, thread
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_lock_timeout, mutex_unlock, memcpy, memset, spinlock_lock, spinlock_unlock
 from kernel.rt import rt_memcpy, rt_memset
 from kernel.prof import prof_ctl, PROF_OUT
-from mm.slab import kmalloc, kfree
+from mm.slab import kfree, kmalloc_c, KC_SMALL, KC_TEXT, KC_TRACE, KC_DIR
 from drivers.tty.console import console_read, console_write, console_owner_gone
 from fs.vfs_mount import vfs_mount, vfs_umount, vfs_fs_kind, vfs_fs_rel, FS_KIND_TMPFS, FS_KIND_DEVFS, FS_KIND_CPIO, FS_KIND_PROCFS, FS_KIND_FAT
 from fs.fat import fat_init, fat_lookup, fat_read, fat_listdir, fat_create, fat_write, fat_delete, fat_mkdir, fat_rmdir, fat_stat
@@ -595,7 +595,7 @@ def _fat_open(rel: Ptr[uint8], mode: uint32, wants_write: uint32) -> int32:
             return _err(EINVAL, "FAT: cannot create the file (new names must be 8.3; is the directory there, is the volume full?)")
         size = 0
     ln: uint32 = _slen(rel)
-    pcopy: uint64 = kmalloc(cast[uint64](ln) + 1)
+    pcopy: uint64 = kmalloc_c(cast[uint64](ln) + 1, KC_SMALL)
     if pcopy == 0:
         return _err(ENOMEM, "out of memory")
     rt_memcpy(pcopy, cast[uint64](rel), cast[uint64](ln) + 1)
@@ -1121,7 +1121,10 @@ def _proc_open(rel0: Ptr[uint8], wants_write: uint32) -> int32:
     pcap: uint64 = PROC_BUF
     if which == PROC_PROF:
         pcap = PROF_OUT
-    pb: uint64 = kmalloc(pcap)
+    pcls: uint32 = KC_TEXT
+    if which == PROC_PROF:
+        pcls = KC_TRACE                 # kernel/prof.ad fills it with interrupts masked
+    pb: uint64 = kmalloc_c(pcap, pcls)
     if pb == 0:
         return _err(ENOMEM, "out of memory")
     pn: uint64 = 0
@@ -1488,10 +1491,10 @@ def _list_key(key: Ptr[uint8], buf: Ptr[uint8], cap: uint64, off: uint64) -> uin
 # listing that does not fit is cut short rather than refused.
 def _open_dir(canon: Ptr[uint8], key: Ptr[uint8]) -> int32:
     cap: uint64 = VFS_DIRBUF
-    buf: uint64 = kmalloc(cap)
+    buf: uint64 = kmalloc_c(cap, KC_DIR)
     while buf == 0 and cap > 512:
         cap = cap / 4
-        buf = kmalloc(cap)
+        buf = kmalloc_c(cap, KC_DIR)
     if buf == 0:
         return _err(ENOMEM, "out of memory")
     bp: Ptr[uint8] = cast[Ptr[uint8]](buf)
@@ -1521,7 +1524,7 @@ def _open_dir(canon: Ptr[uint8], key: Ptr[uint8]) -> int32:
         return _eperm()
     # keep only what the listing needs while the directory is open
     if n + 256 < cap:
-        small: uint64 = kmalloc(n + 1)
+        small: uint64 = kmalloc_c(n + 1, KC_DIR)
         if small != 0:
             rt_memcpy(small, buf, n)
             kfree(buf)
@@ -1592,7 +1595,7 @@ def _p9_list(key: Ptr[uint8], buf: Ptr[uint8], cap: uint64, off: uint64) -> uint
     qt: uint32 = 0
     fid: int32 = p9c_walk(cast[uint32](conn), rel, 0, cast[Ptr[uint32]](0), &qt)
     if fid >= 0:
-        tmp: uint64 = kmalloc(512)
+        tmp: uint64 = kmalloc_c(512, KC_DIR)
         if tmp != 0 and p9c_open(cast[uint32](conn), cast[uint32](fid), 0) == 0:
             tp: Ptr[uint8] = cast[Ptr[uint8]](tmp)
             pos: uint64 = 0

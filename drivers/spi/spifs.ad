@@ -41,7 +41,7 @@
 from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, dt_word, dt_num, dt_fail, DtOut, dt_c, dt_s, dt_u, dt_x2
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
 from kernel.rt import rt_memset, rt_memcpy
-from mm.slab import kmalloc, kfree
+from mm.slab import kfree, kmalloc_c, KC_DRV, KC_SCRATCH
 from drivers.pins import pin_claim, pin_release, PIN_SPI
 
 SPI_KEEP: uint32 = 256              # bytes of a transfer that are kept for a read
@@ -79,7 +79,7 @@ spi_transfers: uint64 = 0           # statistics
 
 def _bus() -> Ptr[SpiBus]:
     if spi_bus == 0:
-        a: uint64 = kmalloc(sizeof(SpiBus))
+        a: uint64 = kmalloc_c(sizeof(SpiBus), KC_DRV)
         if a == 0:
             return cast[Ptr[SpiBus]](0)
         rt_memset(a, 0, sizeof(SpiBus))
@@ -152,7 +152,7 @@ def _transfer(b: Ptr[SpiBus], tx: Ptr[uint8], rx: Ptr[uint8], n: uint64, keep: u
     r: int64 = _up(b)
     if r < 0:
         return r
-    bounce: uint64 = kmalloc(cast[uint64](SPI_CHUNK) * 2)
+    bounce: uint64 = kmalloc_c(cast[uint64](SPI_CHUNK) * 2, KC_DRV)
     if bounce == 0:
         return dt_fail(-12, "spi: out of memory")
     to: Ptr[uint8] = cast[Ptr[uint8]](bounce)
@@ -224,7 +224,7 @@ def _pin_out(o: Ptr[DtOut], p: uint32):
 
 
 def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
-    t: uint64 = kmalloc(320)
+    t: uint64 = kmalloc_c(320, KC_SCRATCH)
     if t == 0:
         return -12
     o: DtOut

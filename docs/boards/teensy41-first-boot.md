@@ -185,7 +185,7 @@ Open the console first: `picocom -b 115200 /dev/ttyUSB0`.
 |--|--|
 | LED on at once, steady | the boot ROM started our image (`vectors.S`, the first instruction) |
 | the banner `Hamnix Micro 0.8 (milestone 8) -- ARM Cortex-M7, Teensy 4.1 (NXP i.MX RT1062)` | the console works |
-| `psram: 1 chip(s): 8 MB (id ...) at 0x70000000`, then `psram: test passed; 2 MB for file data, 6 MB of program memory` (two 8 MB chips: 4 and 12) | the PSRAM works (section 4) |
+| `psram: 1 chip(s): 8 MB (id ...) at 0x70000000`, then `psram: test passed; 2 MB for file data, 6 MB of program memory` (two 8 MB chips: 4 and 12; since 2026-12-14 the line says "for the kernel (pipes, 9P, files)") | the PSRAM works (section 4) |
 | `panel: ST7796 480 x 320 on LPSPI3 ... the console, 80 x 24` | the panel's console was started; the panel itself is reset and woken in the background (it says this even with no panel attached: the bus is write-only) |
 | `panel: read back colmod 0x55 madctl 0x28 (ok)` (about 0.4 s later; `grep 'panel: read' /dev/kmesg`) | the panel took its settings: the write path works. `(MISMATCH)`: it answers with other values (the driver or the wiring of LCD_CS, LCD_RS, SDI, SCK); `(no read line)`: all 00 or FF, SDO is not wired or no panel is there |
 | `keys: CardKB polled at 0x5F on I2C (pins 18/19)` | the keyboard is polled |

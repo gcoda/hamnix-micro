@@ -38,7 +38,7 @@ from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, dt_word, 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, thread_killed, sched_now, WAIT_FOREVER
 from kernel.rt import rt_memset
-from mm.slab import kmalloc
+from mm.slab import kmalloc_c, KC_DRV
 from drivers.pins import pin_owner
 
 gpio_get_fn: Fn[uint32, uint32]             # (pin) -> level
@@ -134,7 +134,7 @@ def _watch(pin: uint32, make: uint32) -> Ptr[GpioWatch]:
     if make == 0:
         return cast[Ptr[GpioWatch]](0)
     if gpio_ev == 0:
-        gpio_ev = kmalloc(cast[uint64](GPIOEV_MAX) * sizeof(GpioWatch))
+        gpio_ev = kmalloc_c(cast[uint64](GPIOEV_MAX) * sizeof(GpioWatch), KC_DRV)
         if gpio_ev == 0:
             return cast[Ptr[GpioWatch]](0)
         i = 0

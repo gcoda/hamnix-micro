@@ -38,7 +38,7 @@ EXPORTFS_WSTACK: uint32 = 4096      # a worker's stack, its 256-byte guard inclu
 PASSWD_MAX_ENTRIES: uint64 = 32     # /etc/passwd entries
 
 # ---- cp, mv, tail, cut, kill -----------------------------------------------------
-CP_BUF: uint64 = 4096               # cp, mv: one read or write
+CP_BUF: uint64 = 8192               # cp, mv: one read or write (a 9P message of the kernel's holds as much: config.ad P9C_MSIZE)
 CP_LIST_CAP: uint64 = 1024          # cp -r: a directory's names, at each of 8 levels
 TAIL_INPUT_MAX: uint64 = 8192       # tail: the end of the input it keeps: in the program ...
 TAIL_KEEP_MAX: uint64 = 65536       # tail: ... and at most, when the lines asked for need it

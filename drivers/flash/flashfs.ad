@@ -40,7 +40,7 @@ from fs.hmfs import HmVol, HmCheck, hm_vol_nor, hm_mount, hm_unmount, hm_format,
 from fs.norfs import nf_mount, nf_unmount, nf_format, nf_probe, nf_sync, nf_info, nf_avail, nf_stat, NfInfo, NfRec, nf_mounted, nf_why, nf_nsect, nf_free, nf_D, T_DIR
 from fs.ns import ns_add, ns_remove, NS_BIND, MBEFORE, MCREATE
 from fs.procfs import proc_flash_mounted
-from mm.slab import kmalloc, kfree
+from mm.slab import kfree, kmalloc_c, KC_SCRATCH
 from kernel.print import kputs, kput_u64
 
 FFS_TEXT: uint64 = 640
@@ -116,7 +116,7 @@ def _line(o: Ptr[DtOut], a: Ptr[uint8], v: uint64):
 
 def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     ii: NfInfo
-    t: uint64 = kmalloc(FFS_TEXT)
+    t: uint64 = kmalloc_c(FFS_TEXT, KC_SCRATCH)
     if t == 0:
         return -12
     o: DtOut

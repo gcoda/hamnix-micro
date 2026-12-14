@@ -30,7 +30,7 @@ from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, thread_killed, thread_yield, WAIT_FOREVER
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
 from kernel.rt import rt_memcpy
-from mm.slab import kmalloc, kfree
+from mm.slab import kfree, kmalloc_c, KC_DRV
 from drivers.pins import pin_claim, pin_release, PIN_UART
 
 # The receive ring, from the heap while the port is on.  A reader may be
@@ -110,7 +110,7 @@ def _on() -> int64:
     if pin_claim(uart_rx_pin, PIN_UART) < 0:
         pin_release(uart_tx_pin, PIN_UART)
         return dt_fail(-16, "uart: the RX pin is in use by another driver")
-    r: uint64 = kmalloc(cast[uint64](UARTFS_RING))
+    r: uint64 = kmalloc_c(cast[uint64](UARTFS_RING), KC_DRV)
     if r == 0:
         pin_release(uart_tx_pin, PIN_UART)
         pin_release(uart_rx_pin, PIN_UART)

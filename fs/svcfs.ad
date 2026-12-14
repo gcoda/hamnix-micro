@@ -35,7 +35,7 @@
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import sched_now, set_current_errstr
-from mm.slab import kmalloc, kfree
+from mm.slab import kfree, kmalloc_c, KC_SMALL
 
 SVCP_MAX: uint32 = 8
 SVCP_EXEC: uint32 = 64
@@ -113,7 +113,7 @@ def svc_publish(name: Ptr[uint8], payload: Ptr[uint8]) -> int32:
         if k == SVCP_MAX:
             set_current_errstr("svc: too many published services")
             return -1
-        m: uint64 = kmalloc(sizeof(SvcRec))
+        m: uint64 = kmalloc_c(sizeof(SvcRec), KC_SMALL)
         if m == 0:
             set_current_errstr("svc: out of memory")
             return -1

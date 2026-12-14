@@ -55,7 +55,7 @@ from board.board import board_code_loaded, board_xip_lo, board_xip_hi, BOARD_TAG
 from board.config import PROC_ARG_MAX, PROC_EXT_MIN
 from kernel.mpu import mpu_proc_rasr, mpu_proc_rbar, mpu_seg_rasr, mpu_seg_rbar, mpu_seg_rn
 from kernel.sched.core import Thread, thr, threads, current_thread, sched_current, sched_mpu_apply, thread_create_proc, thread_start, thread_set_name, thread_by_tid, thread_wait, thread_exit, set_current_errstr, wq_wait, wq_wake_all, thread_killed, thread_dying, note_reset, T_UNUSED, T_ZOMBIE, THREAD_MAX, TF_PROC, TF_THREAD, TF_DETACHED, PF_VFORK, PF_HELD, PF_VFDONE, PF_WAITING, PF_HANG, PF_STOPPED, WAIT_FOREVER
-from mm.slab import kmalloc, kfree, palloc_in, palloc_reach, pfree, presize, preserve
+from mm.slab import kfree, palloc_in, palloc_reach, pfree, presize, preserve, kmalloc_c, KC_ARGS, KC_RFORK
 from mm.parena import PA_FAST, PA_EXT, PA_FAST_ONLY, parena_is_ext
 from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_lseek, vfs_fstat, vfs_rom_addr, vfs_ns_split, vfs_ns_prepare, vfs_ns_adopt, vfs_ns_discard, OREAD, ENOMEM, EFAULT, EINVAL, ENOSYS
 from kernel.ustat import ustat_brk
@@ -931,7 +931,7 @@ def _spawn_args(path: Ptr[uint8], a: Ptr[Args], prio: uint32, flags: uint32) -> 
 # entries).  Used to start the first process and by the tests.
 def proc_spawn(path: Ptr[uint8], argc: uint32, argv: Ptr[uint64], prio: uint32) -> int32:
     a: Args
-    a.buf = kmalloc(cast[uint64](PROC_ARG_MAX))
+    a.buf = kmalloc_c(cast[uint64](PROC_ARG_MAX), KC_ARGS)
     if a.buf == 0:
         return _fail(ENOMEM, "spawn: out of memory")
     a.len = 0
@@ -954,7 +954,7 @@ def proc_spawn(path: Ptr[uint8], argc: uint32, argv: Ptr[uint64], prio: uint32) 
 # The system call: spawn(path, argv) from a process or an in-image thread.
 def proc_sys_spawn(path: Ptr[uint8], argv: uint64) -> int32:
     a: Args
-    a.buf = kmalloc(cast[uint64](PROC_ARG_MAX))
+    a.buf = kmalloc_c(cast[uint64](PROC_ARG_MAX), KC_ARGS)
     if a.buf == 0:
         return _fail(ENOMEM, "spawn: out of memory")
     a.len = 0
@@ -985,7 +985,7 @@ def proc_exec(path: Ptr[uint8], argv: uint64, envp: uint64) -> int32:
     if t[0].px[0].nthr > 1:
         return _fail(EINVAL, "exec: the process has other threads")
     a: Args
-    a.buf = kmalloc(cast[uint64](PROC_ARG_MAX))
+    a.buf = kmalloc_c(cast[uint64](PROC_ARG_MAX), KC_ARGS)
     if a.buf == 0:
         return _fail(ENOMEM, "exec: out of memory")
     a.len = 0
@@ -1132,7 +1132,7 @@ def proc_rfork(flags: uint32) -> int32:
     if top <= frame:
         return _fail(EINVAL, "rfork: the caller is not running on its own stack")
     slen: uint32 = top - frame
-    snap: uint64 = kmalloc(cast[uint64](slen))
+    snap: uint64 = kmalloc_c(cast[uint64](slen), KC_RFORK)
     if snap == 0:
         return _fail(ENOMEM, "rfork: out of memory for the stack copy")
     dflag: uint32 = 0

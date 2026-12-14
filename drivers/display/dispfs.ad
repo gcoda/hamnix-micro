@@ -15,7 +15,7 @@
 #                      Readable and writable at any position (lseek); a write
 #                      is shown at the next refresh, which it also requests.
 
-from mm.slab import kmalloc, kfree
+from mm.slab import kfree, kmalloc_c, KC_SCRATCH
 from kernel.rt import rt_memcpy
 from drivers.display.fb import fb_dirty
 from drivers.display.dispcon import dispcon_putc, dispcon_text, dispcon_kick, dc_fb, dc_panel, dc_flushes
@@ -68,7 +68,7 @@ def _ctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
 
 def _text_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     cap: uint64 = cast[uint64](tc_cols + 1) * cast[uint64](tc_rows) + 16
-    t: uint64 = kmalloc(cap)
+    t: uint64 = kmalloc_c(cap, KC_SCRATCH)
     if t == 0:
         return -12
     l: uint64 = dispcon_text(cast[Ptr[uint8]](t), cap)
