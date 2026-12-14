@@ -136,13 +136,20 @@ frame apps-3
 touch_ down 220 240
 touch_ move 180 240
 # one step measured inside one command line: the counters just before and
-# just after (the move is 30 ms; a commit of the once-a-second refresh may
-# fall into it: the gens say how many commits there were)
+# just after (the move is 30 ms)
 # (and 0.3 s of guest time before the second reading, so the step's commit
 # is over: since 2026-12-11 the panel's bytes go through the LPSPI model,
 # and the reading once fell into the middle of the drawing: 56320 pixels
 # in 0 commits)
-sh 'echo measure step-a; cat /dev/draw/ctl; echo move 140 240 > /dev/model/touch; sleep 0.3; echo measure step-b; cat /dev/draw/ctl'
+# The step begins 0.3 s after a second of the system's clock began (the
+# guest sleeps until then: /dev/ticks) and is over 0.4 s later.  flick
+# redraws what a new second changes when it next wakes, by an input or
+# after 250 ms at most; a step that began before it had came out in ONE
+# commit with the second's changes in it, 130336 pixels for the step's
+# 122880, more than the 128000 allowed (1 of 24 runs; 4 of 200 steps begun
+# at any time).  Begun here, the second's commit is over and the next is
+# 0.3 s away.
+sh 't = int(open("/dev/ticks").read()) ; w = 1300 - t % 1000 ; s = str(w // 1000) + "." + str(1000 + w % 1000)[1:] ; sleep $s ; echo measure step-a; cat /dev/draw/ctl; echo move 140 240 > /dev/model/touch; sleep 0.3; echo measure step-b; cat /dev/draw/ctl'
 frame apps-scroll
 touch_ up                               # they come to rest: System in the middle
 pix scroll-snap

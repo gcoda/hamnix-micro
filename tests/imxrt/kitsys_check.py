@@ -896,13 +896,13 @@ def main(fdir, font, shell):
     if 'home' in px and 'idle-1s' in px:
         d = px['idle-1s'][0] - px['home'][0]
         check(0 < d <= 2 * 1200, f'a second on home sends only the clock and memory text of the bar: {d} pixels')
-    def step(a, b, what, limit):
+    def step(a, b, what, limit, commits=0):
         if a not in px or b not in px:
             check(False, f'{what}: not measured')
             return
         d, g = px[b][0] - px[a][0], px[b][3] - px[a][3]
         print(f'    {what}: {d} px in {g} commits, {d * 16 / 15000:.1f} ms at 15 MHz')
-        check(g >= 1 and 0 < d <= limit * g, f'{what}: {d} pixels in {g} commit(s), at most {limit} each')
+        check(g >= 1 and (commits == 0 or g == commits) and 0 < d <= limit * g, f'{what}: {d} pixels in {g} commit(s), at most {limit} each' + (f', {commits} commit(s)' if commits else ''))
     step('pill-a', 'pill-b', 'one step of the edge-swipe pill', 6000)
     if 'pill-b' in px and 'notifications' in px:
         d = px['notifications'][0] - px['pill-b'][0]
@@ -910,7 +910,7 @@ def main(fdir, font, shell):
     step('osk-0', 'osk-down', 'a key of the on-screen keyboard pressed (the key and its balloon)', 6000)
     step('osk-down', 'osk-up', 'the key lifted (the key, the balloon gone) and its character echoed', 8000)
     step('osk-preshift', 'osk-shift', 'shift tapped (the letter labels change, the keys do not)', 24000)
-    step('step-a', 'step-b', 'one scroll step of the switcher (the card band, 320 x 389)', 320 * 400)
+    step('step-a', 'step-b', 'one scroll step of the switcher (the card band, 320 x 389), begun 0.3 s into a second', 320 * 400, 1)
     step('lift-a', 'lift-b', 'one step of a card lifted by the finger (the card\'s band)', 320 * 440)
     step('fling-a', 'fling-b', 'a fast 60-pixel swipe: the row following the finger, then flung on over two cards or more and slowing to rest (at most 3 frames)', 320 * 400)
     step('close-a', 'close-b', 'a card let go past the threshold: it flies off (2 frames), the row closes up (2 frames), at rest', 320 * 440)
