@@ -130,8 +130,8 @@ sw_drag: uint32 = 0                 # the finger is scrolling the cards
 # each, /dev/draw/event): flick draws at 7-9 frames a second while the row
 # moves, so its own clock at the read would be up to a frame late.
 SW_STEP: int32 = 20
-SW_FLING_V: int32 = 500
-SW_CARD_V: int32 = 300
+SW_FLING_V: int32 = 800
+SW_CARD_V: int32 = 400
 SW_VEL_MS: uint32 = 40
 hs_x: Array[8, int32]               # the finger's last places (x) and their times, oldest first
 hs_t: Array[8, uint32]

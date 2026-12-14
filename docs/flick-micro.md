@@ -53,8 +53,10 @@ touch panel's polling thread runs above the programs (priority 3, programs
 4): below them it was not run while flick drew, and the end of a quick
 swipe was seen a frame late, the lift at a place the finger had already
 left (found in the emulator, 2026-12-13). Constants in `user/progs/flick.ad`:
-`SW_STEP` 20, `SW_FLING_V` 500, `SW_CARD_V` 300, `SW_VEL_MS` 40 (emulator
-only; to be tuned on the glass).
+`SW_STEP` 20, `SW_FLING_V` 800, `SW_CARD_V` 400, `SW_VEL_MS` 40. On the
+glass, 2026-12-13, David: one card was a little tricky to get on this small
+screen at 500 and 300; the one-card range is now wider (a swipe flings two
+cards from 800 pixels a second, three from 1200).
 
 In an app every key goes to the app (the terminal needs Esc, the arrows and
 Ctrl, which the CardKB makes as Fn + a letter), so the shell's own keys are
