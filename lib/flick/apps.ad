@@ -10,7 +10,7 @@
 #   Clock        the time (the real time once it is set, else the time up)
 #   Calculator   integer arithmetic on 64 bits: + - * / %, tap or type
 
-from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textc, op_textn, op_big, op_bigc, op_icon, put_u, put_s, put_hms, slen
+from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textc, op_textn, op_big, op_bigc, op_bigc_each, op_icon, put_u, put_s, put_hms, slen
 from lib.tz import TzInfo
 from lib.tzsys import tz_system_hms
 
@@ -233,7 +233,8 @@ def clk_refresh():
 
 def clk_draw(x0: int32, y0: int32):
     op_icon(x0 + 144, y0 + 60, "clock", AP_ACC)
-    op_bigc(x0, 320, y0 + 150, 6, &ck_txt[0], AP_TXT)
+    # a digit an op: a second repaints the digits that changed (36 x 78 each)
+    op_bigc_each(x0, 320, y0 + 150, 6, &ck_txt[0], AP_TXT)
     if ck_real != 0:
         op_textc(x0, 320, y0 + 250, "UTC", AP_DIM)
     else:

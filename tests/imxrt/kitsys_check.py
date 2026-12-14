@@ -916,9 +916,62 @@ def main(fdir, font, shell):
     step('osk-down', 'osk-up', 'the key lifted (the key, the balloon gone) and its character echoed', 8000)
     step('osk-preshift', 'osk-shift', 'shift tapped (the letter labels change, the keys do not)', 24000)
     step('step-a', 'step-b', 'one scroll step of the switcher (the card band, 320 x 389), begun 0.3 s into a second', 320 * 400, 1)
-    step('lift-a', 'lift-b', 'one step of a card lifted by the finger (the card\'s band)', 320 * 440)
+    step('lift-a', 'lift-b', 'one step of a card lifted by the finger (the card\'s band), begun 0.3 s into a second', 320 * 440, 1)
     step('fling-a', 'fling-b', 'a fast 60-pixel swipe: the row following the finger, then flung on over two cards or more and slowing to rest (at most 3 frames)', 320 * 400)
     step('close-a', 'close-b', 'a card let go past the threshold: it flies off (2 frames), the row closes up (2 frames), at rest', 320 * 440)
+    # What shows the time goes on by itself, once a second (flick's main
+    # loop): the Clock app, System's numbers, the notifications' ages.  Each
+    # is photographed twice, 2 s of the guest's time apart, 0.5 s into a
+    # second (kitsys_session.sh, twosec), with Music not open: from
+    # 2026-12-02 to 2026-12-14 these were drawn again only when Music posted
+    # a note, and the Clock app's time stood still.  And what the two
+    # seconds sent: the list is built again and /dev/draw sends what differs.
+    def hms(t):
+        m = re.fullmatch(r'(\d+):(\d\d):(\d\d)', t)
+        return None if m is None else int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3])
+    def bar_s(f):
+        return hms(read_cells(f, 6, 4, 7, BAR))
+    def big_time(f):
+        return ''.join(next((c for c in '0123456789:' if glyph_at(f, 16 + i * 36, 170, c, TXT, 6)), '?') for i in range(8))
+    fa, fb = F('clock'), need('clock-2')
+    if fa and fb:
+        ta, tb = big_time(fa), big_time(fb)
+        check(hms(ta) is not None and hms(tb) == hms(ta) + 2 and hms(ta) % 360000 == bar_s(fa) % 360000 and hms(tb) % 360000 == bar_s(fb) % 360000,
+              f'clock, Music not open: its time goes on by itself, {ta} and 2 s later {tb}, each the status bar\'s')
+    # a digit is 36 x 78 = 2808 pixels and an op of its own: a second sends
+    # the digits that changed and the bar's clock (546): 3354 as a rule,
+    # 6162 with the tens, 11778 at a minute (m:59 -> m+1:00 is one rectangle
+    # over four cells).  The whole text, 288 x 78, would be 23010.
+    step('clock', 'clock-2', 'two seconds of the Clock app (the digits that changed and the bar\'s clock, not the whole time)', 4 * 2808 + 1200, 2)
+    fa, fb = F('system'), need('system-2')
+    if fa and fb:
+        ua, ub = read_cells(fa, 136, 146, 8, BG), read_cells(fb, 136, 146, 8, BG)
+        ga, gb = read_cells(fa, 136, 314, 10, BG), read_cells(fb, 136, 314, 10, BG)
+        check(hms(ua) is not None and hms(ub) == hms(ua) + 2 and hms(ua) == bar_s(fa) and hms(ub) == bar_s(fb),
+              f'system: the uptime is read again every second: {ua} and 2 s later {ub}, each the status bar\'s')
+        check(ga.isdigit() and gb.isdigit() and int(gb) == int(ga) + 2, f'system: "Frames drawn" too: {ga} and 2 s later {gb} (a commit a second)')
+    # the rows that changed (uptime; frames, pixels, last frame; at times the
+    # memory's) and the bar: 3400 to 4900 measured
+    step('system', 'system-2', 'two seconds of the System app (the rows that changed)', 320 * 40, 2)
+    # the same with the clock set (the session's end): the bar shows hours
+    # and minutes and changes once a minute, so nothing else draws the
+    # screen again in these seconds
+    fa, fb = need('zone-notes'), need('zone-notes-2')
+    if fa and fb:
+        names = [read_cells(fa, 62, 32 + i * 62 + 12, 40, SURF) for i in range(3)]
+        ages = [(read_cells(fa, 62, 32 + i * 62 + 30, 12, SURF), read_cells(fb, 62, 32 + i * 62 + 30, 12, SURF)) for i in range(3)]
+        young = [(a, b) for a, b in ages if re.fullmatch(r'\d+ s ago', a) and int(a.split()[0]) <= 57]
+        check(names[0] == 'Age check' and len(young) >= 1 and all(b == f'{int(a.split()[0]) + 2} s ago' for a, b in young),
+              f'notifications, the clock set (the bar reads "{read_cells(fa, 6, 4, 7, BAR)}"): every age under a minute goes on by itself, 2 s in 2 s ({names[:2]}, {ages[:2]})')
+    # an age is at most 10 characters, 60 x 13, a row every 62 pixels: two
+    # notes here, 624 each when the digits stay as many
+    step('zone-notes', 'zone-notes-2', 'two seconds of the notifications (the ages; the bar\'s clock too if the minute ends)', 4000, 2)
+    fa, fb = need('zone-clock'), need('zone-clock-2')
+    if fa and fb:
+        ta, tb = big_time(fa), big_time(fb)
+        check(hms(ta) is not None and hms(tb) == hms(ta) + 2 and ta[:5] == read_cells(fa, 6, 4, 7, BAR),
+              f'clock, the clock set: the time of day goes on by itself, {ta} and 2 s later {tb}; the bar reads "{read_cells(fa, 6, 4, 7, BAR)}"')
+    step('zone-clock', 'zone-clock-2', 'two seconds of the Clock app, the clock set (the digits that changed)', 4 * 2808 + 1200, 2)
     k = next((i for i, l in enumerate(sl) if l.strip() == 'after-terms'), None)
     procs = []
     if k is not None:

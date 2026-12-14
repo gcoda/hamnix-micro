@@ -17,6 +17,15 @@ bg() { local c0 i=0; c0=$(njobs); sh "$1"; while [ "$(njobs)" -le "$c0" ] && [ $
 # kitsys.sh runs QEMU with -icount), not the host's typing and polling,
 # which can take seconds on a loaded machine while the sound plays on
 tapsh() { local x=$1 y=$2; shift 2; sh "echo tap $x $y > /dev/model/touch; $*"; }
+# Two seconds of a screen that shows the time: frame NAME and the counters,
+# 2 s of the guest's time later frame NAME-2 and the counters, all on one
+# line.  It begins 0.5 s after a second of the system's clock began (the
+# guest sleeps until then: /dev/ticks), as the switcher's scroll step below
+# begins at 0.3 s: flick draws what a new second changes when it next wakes,
+# 250 ms after the second at most, so at 0.5 s that commit is over and the
+# next is half a second away, and the second reading falls at 2.5 s: exactly
+# two seconds' commits lie between the two, whenever the host types the line.
+twosec() { sh "t = int(open(\"/dev/ticks\").read()) ; w = 1500 - t % 1000 ; s = str(w // 1000) + \".\" + str(1000 + w % 1000)[1:] ; sleep \$s ; echo frame $1 > /dev/model/panel; echo measure $1; cat /dev/draw/ctl; sleep 2; echo frame $1-2 > /dev/model/panel; echo measure $1-2; cat /dev/draw/ctl"; }
 
 # the shell's first lines on the panel: printed while the panel was being
 # reset and woken (386 ms of waits in the display thread), drawn once it was.
@@ -132,7 +141,7 @@ touch_ swipe 160 476 160 200            # a full swipe up from the bottom: home,
 frame home-running
 touch_ tap 160 68                       # System
 sh 'sleep 1'
-frame system
+twosec system                           # its numbers are read again every second (frames system, system-2)
 touch_ swipe 160 476 160 200            # home (a full swipe up)
 touch_ tap 266 68                       # Clock: three apps open
 sh 'sleep 1'
@@ -297,7 +306,9 @@ frame calc-tap
 key f4
 touch_ tap 266 68                       # Clock (open since before: to the front)
 sh 'sleep 1'
-frame clock
+# the clock goes on by itself, Music not opened yet (frames clock, clock-2).
+# From 2026-12-02 to 2026-12-14 it stood still until Music posted a note.
+twosec clock
 key f2                                  # F2: notifications
 frame notifications-2
 key f1
@@ -568,7 +579,11 @@ touch_ swipe 260 240 60 240 4 10        # 200 pixels in 40 ms to the left: to th
 frame fl-end
 touch_ down 160 300                     # the last card (Terminal) lifted
 touch_ move 160 280
-sh 'echo measure lift-a; cat /dev/draw/ctl; echo move 160 260 > /dev/model/touch; sleep 0.5; echo measure lift-b; cat /dev/draw/ctl'
+# (the step begins 0.3 s into a second and is over 0.5 s later, as the scroll
+# step above: with System and Clock among the cards a new second changes
+# their cards as well as the bar, and a move drawn in one commit with that
+# was 113243 pixels for the step's 99176, the move before it 151040)
+sh 't = int(open("/dev/ticks").read()) ; w = 1300 - t % 1000 ; s = str(w // 1000) + "." + str(1000 + w % 1000)[1:] ; sleep $s ; echo measure lift-a; cat /dev/draw/ctl; echo move 160 260 > /dev/model/touch; sleep 0.5; echo measure lift-b; cat /dev/draw/ctl'
 frame all-lift40
 touch_ move 160 160
 frame all-lift140
@@ -716,6 +731,18 @@ frame rld-boot
 # 20:30:10 UTC on 2026-12-12 is 14:30 in US Central
 sh "echo 'CST6CDT,M3.2.0,M11.1.0' > /dev/timezone ; echo 1797107410 > /dev/time ; sleep 2"
 frame zone-home
+# With the clock set the bar shows hours and minutes and changes once a
+# minute: what goes on every second must do so without it.  A note's age
+# (its "3 s ago" was only drawn again when something else changed the
+# screen) and the Clock app's time of day (frames zone-notes, zone-notes-2,
+# zone-clock, zone-clock-2)
+sh "echo notify Age check > /mnt/plumb/send ; sleep $SETTLE"
+key f2
+twosec zone-notes
+key f1
+touch_ tap 266 68                       # Clock
+twosec zone-clock
+key f4
 sh 'init default 3 ; init 3'
 sh 'sleep 1'
 sh 'echo rld-end ; init default ; runlevel ; svc status flick'

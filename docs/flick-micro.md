@@ -222,6 +222,18 @@ section 1.2) carries through:
   at `/dev/draw`, so a program written for `/dev/draw` runs full-screen
   alone and in a window under flick, unchanged. `cat /dev/draw/scene` shows
   the composed screen either way.
+- **What shows the time is drawn again once a second** while the screen is
+  on (flick's main loop, at its first wake after the second began: 250 ms
+  later at most): the bar's clock and free memory; the Clock app; the System
+  app, its numbers read again; in the open apps, the cards of those two
+  when they are open; the notifications' "12 s ago". flick builds the whole
+  list again and `/dev/draw` sends what differs, op by op, so the cost is
+  the text that changed (section 8). The Clock app's time is an op a
+  character for that reason: a second sends one digit's cell, 36 x 78, and
+  not the whole time, 288 x 78. (From 2026-12-02 to 2026-12-14 all of this
+  but the bar ran only when Music posted a notification, by a mistake of
+  indentation: the Clock app's time stood still. Fixed and in the kit test
+  2026-12-14, emulator only.)
 
 ## 5. The terminal
 
@@ -741,6 +753,18 @@ and the editor have their part of the session and of the checks in files of
 their own (`tests/imxrt/kitsys_files.sh`, `kitsys_files_check.py`);
 `KITSYS_SESSION=FILE` runs a part alone (it then checks nothing).
 
+What goes on by itself is photographed twice, 2 s of the guest's time apart
+(`twosec` in the session: System and Clock before Music is ever opened;
+at the end, with the clock set, so that the bar changes only once a minute,
+the notifications and Clock again): the times read from the pixels are 2 s
+on, and the two seconds were two commits of no more than the changed text.
+(A note's age was drawn again in the meantime only when something else
+changed the screen: every second while the bar shows seconds, once a minute
+with the clock set.) As the
+other timed steps, it is one line and begins at a fixed place in a second
+(0.5 s, slept to in the guest by `/dev/ticks`), so the host's load does not
+move it against flick's once-a-second drawing.
+
 The emulator is QEMU's Cortex-M7 board (the kit's chip is not modelled;
 Renode is used for the Feather only). The panel model takes bytes as fast
 as the driver sends them, so times below are computed from what was sent,
@@ -770,6 +794,10 @@ What a step sends to the panel (`/dev/draw/ctl`'s pixel counter; SPI time at
 |--|--|--|
 | the whole screen (the first frame) | 153,600 | 164 ms |
 | one second on home: the clock and free memory in the bar | 858 | 0.9 ms |
+| one second in the Clock app: one digit (36 x 78) and the bar's clock (two digits with the tens: 6,162; at a minute 11,778) | 3,354 | 3.6 ms |
+| one second in the System app: the rows that changed (uptime; frames, pixels, last frame; at times the memory's) and the bar | 3,400 to 5,200 | 3.6 to 5.5 ms |
+| one second in the notifications, one note: its age and the bar's clock (six notes: 10,593, 11 ms: more changes than the four damage rectangles, so ages are sent with what lies between them) | 1,170 | 1.2 ms |
+| one second in the open apps, System's card in the middle and the Clock's beside it (the changes are more than the four damage rectangles: some are sent as one) | 10,000 to 12,200 | 11 to 13 ms |
 | one step of the edge-swipe pill | 2,992 | 3.2 ms |
 | home to notifications | 125,058 | 133 ms |
 | home to the terminal (with the on-screen keyboard) | about 158,000 | 169 ms |
@@ -782,8 +810,8 @@ What a step sends to the panel (`/dev/draw/ctl`'s pixel counter; SPI time at
 | open apps: the entry animation, one step of the four corners (a separate run) | about 13,600 | 15 ms |
 | an app to open apps: the animation and the switcher | about 163,000 | 174 ms |
 | open apps: one step of a card dragged up (the card's band: its old and new place) | 99,176 | 106 ms |
-| open apps: a card let go past 80 px: two frames of flight, two of the row closing up, at rest (7 commits with the bar's clock) | 442,505 | 472 ms |
-| open apps: a fast 60 px swipe, three cards flung: two steps following the finger, two frames of the fling (9/16 and 14/16 of the way), at rest (5 commits, about 98,000 each) | 491,426 | 524 ms (315 ms after the lift) |
+| open apps: a card let go past 80 px: two frames of flight, two of the row closing up, at rest (6 or 7 commits with the one or two seconds that fall in the 2 s measured; a second is the bar's clock and, since 2026-12-14, System's and the Clock's cards drawn again, about 10,500 with all nine apps open; it was 546 and the whole 442,505) | 454,037 to 472,925 | 484 to 504 ms |
+| open apps: a fast 60 px swipe, three cards flung: two steps following the finger, two frames of the fling (9/16 and 14/16 of the way), at rest (5 commits, about 98,000 each; with the second that falls in it, as above: 492,456 to 497,576) | 491,426 | 524 ms (315 ms after the lift) |
 
 So the shell is idle-cheap and every gesture's feedback is a few
 milliseconds; switching screens costs most of a full frame, about 0.13 s at
