@@ -16,7 +16,7 @@
 # (kernel/block/blk.ad), so `register_blockdev("sd0", sd_capacity(), ...)`
 # is all the FAT code needs.
 
-from soc.imxrt.usdhc import usdhc_init, usdhc_cmd, usdhc_rsp, usdhc_read_data, usdhc_write_data, usdhc_set_clock, usdhc_bus_width4, USDHC_RSP_NONE, USDHC_RSP_R1, USDHC_RSP_R1B, USDHC_RSP_R2, USDHC_RSP_R3, USDHC_DATA_READ, USDHC_DATA_WRITE, USDHC_DATA_MULTI, USDHC_E_TIMEOUT
+from soc.imxrt.usdhc import usdhc_init, usdhc_cmd, usdhc_rsp, usdhc_read_data, usdhc_write_data, usdhc_set_clock, usdhc_bus_width4, usdhc_dat0, usdhc_clocks80, USDHC_RSP_NONE, USDHC_RSP_R1, USDHC_RSP_R1B, USDHC_RSP_R2, USDHC_RSP_R3, USDHC_DATA_READ, USDHC_DATA_WRITE, USDHC_DATA_MULTI, USDHC_E_TIMEOUT
 from soc.imxrt.delay import delay_us
 
 SD_R1_ERRORS: uint32 = 0xFDF98008    # unchecked: SD spec card status error bits (31-26, 24-19, 16, 15, 3)
@@ -30,6 +30,8 @@ SD_MAX_MULTI: uint32 = 65535         # unchecked: BLK_ATT.BLKCNT is 16 bits
 SD_E_NOCARD: int32 = -10             # unchecked: result code
 SD_E_UNUSABLE: int32 = -11           # unchecked: result code
 SD_E_CMD: int32 = -12                # unchecked: result code
+SD_E_STUCK: int32 = -13              # unchecked: result code; the card holds DATA0 low and does not let go
+SD_BUSY_MS: uint32 = 1000            # unchecked: driver policy -- how long sd_init waits for a card left busy (the specification's longest write busy: 250 ms, 500 ms for SDXC)
 
 sd_base: uint64 = 0
 sd_root_hz: uint32 = 0
@@ -105,6 +107,73 @@ def sd_csd_sectors(csd: Ptr[uint32]) -> uint64:
     return 0
 
 
+# ---- a card left in the middle of something --------------------------------
+# The card keeps its power when the processor is reset (the program button,
+# a fault, `halt`), and its state with it: sd_init may find it receiving
+# the blocks of a write that never came to an end (the "rcv" state), sending
+# those of a read ("data"), or programming, with DATA0 held low ("prg").
+# The specification lets GO_IDLE_STATE (CMD0) end all of these, but a card
+# that is busy programming may not listen to it, and a card in a transfer is
+# only surely out of it after STOP_TRANSMISSION (CMD12).  So, after the
+# controller's own reset and its 80 clocks, and before CMD0:
+#   1. CMD12.  A card in rcv or data answers and leaves the transfer (from
+#      rcv through prg: busy); any other card does not answer, and the
+#      CMD0 that follows forgets the complaint.
+#   2. DATA0 is waited for, SD_BUSY_MS at most in all, with 80 clocks every
+#      millisecond (the controller sends none between commands).
+#   3. If the card was busy and CMD12 was not answered, CMD12 once more (a
+#      card that hears nothing while busy), and DATA0 again.
+# A card that still holds DATA0 low is given up (SD_E_STUCK); while it does,
+# the next sd_init looks at DATA0 after one CMD12 and does not wait again
+# (sd_stuck), so asking every second for a card costs a millisecond, not a
+# second.  What was found is left in sd_left_busy_ms and sd_left_stop for
+# the caller to report.
+sd_left_busy_ms: uint32 = 0          # the last sd_init waited this long for DATA0
+sd_left_stop: uint32 = 0             # ... and its CMD12 was answered: the card was in a transfer
+sd_stuck: uint32 = 0                 # the last sd_init gave up on DATA0
+sd_recoveries: uint32 = 0            # sd_inits that found the card busy or in a transfer
+
+
+# Milliseconds waited, or -1: DATA0 still low after `ms`.
+def _sd_wait_dat0(ms: uint32) -> int32:
+    t: uint32 = 0
+    while usdhc_dat0(sd_base) == 0:
+        if t >= ms:
+            return -1
+        usdhc_clocks80(sd_base)
+        delay_us(1000)
+        t = t + 1
+    return cast[int32](t)
+
+
+def _sd_recover() -> int32:
+    sd_left_busy_ms = 0
+    sd_left_stop = 0
+    budget: uint32 = SD_BUSY_MS
+    if sd_stuck != 0:
+        budget = 1
+    if usdhc_cmd(sd_base, 12, 0, USDHC_RSP_R1, 0) == 0:
+        sd_left_stop = 1
+    w: int32 = _sd_wait_dat0(budget)
+    if w > 0 and sd_left_stop == 0:
+        if usdhc_cmd(sd_base, 12, 0, USDHC_RSP_R1, 0) == 0:
+            sd_left_stop = 1
+        w2: int32 = _sd_wait_dat0(budget - cast[uint32](w))
+        if w2 < 0:
+            w = -1
+        else:
+            w = w + w2
+    if w < 0:
+        sd_left_busy_ms = budget
+        sd_stuck = 1
+        return SD_E_STUCK
+    sd_stuck = 0
+    sd_left_busy_ms = cast[uint32](w)
+    if w > 0 or sd_left_stop != 0:
+        sd_recoveries = sd_recoveries + 1
+    return 0
+
+
 def _sd_rd4(dst: Ptr[uint32]):
     i: uint32 = 0
     while i < 4:
@@ -125,6 +194,9 @@ def sd_init(base: uint64, root_hz: uint32) -> int32:
     if e != 0:
         return _sd_fail(0, e)
     delay_us(1000)                                   # power ramp, >= 1 ms
+    e = _sd_recover()                                # a card the last reset left busy or in a transfer
+    if e != 0:
+        return _sd_fail(12, e)
     usdhc_cmd(base, 0, 0, USDHC_RSP_NONE, 0)          # GO_IDLE_STATE
     delay_us(1000)
     e = usdhc_cmd(base, 8, 0x1AA, USDHC_RSP_R1, 0)    # SEND_IF_COND: 2.7-3.6 V, pattern AA

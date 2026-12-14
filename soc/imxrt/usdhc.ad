@@ -176,6 +176,21 @@ def usdhc_init(base: uint64, root_hz: uint32) -> int32:
     return USDHC_OK
 
 
+# DATA0's level: 0 while a card holds it low (busy: it is programming what
+# it was sent), 1 when it is released (the line is pulled up, so an empty
+# socket reads 1 too).
+def usdhc_dat0(base: uint64) -> uint32:
+    return (reg_rd(base + USDHC_PRES_STATE) & USDHC_PRES_STATE_DAT0) >> 24
+
+
+# 80 clocks to the card with no command (INITA), as at the end of
+# usdhc_init.  The controller stops the clock between commands; a card that
+# was left busy is given clocks to finish with (drivers/sd/sd.ad).
+def usdhc_clocks80(base: uint64) -> int32:
+    reg_wr(base + USDHC_SYS_CTRL, reg_rd(base + USDHC_SYS_CTRL) | USDHC_SYS_CTRL_INITA | USDHC_SYS_CTRL_LOW)
+    return _usdhc_wait_clear(base, USDHC_SYS_CTRL, USDHC_SYS_CTRL_INITA, USDHC_CMD_TIMEOUT_US)
+
+
 def usdhc_bus_width4(base: uint64):
     pc: uint32 = reg_rd(base + USDHC_PROT_CTRL) & (0xFFFFFFFF ^ USDHC_PROT_CTRL_DTW)
     reg_wr(base + USDHC_PROT_CTRL, pc | 0x2)                 # DTW = 01b, 4-bit

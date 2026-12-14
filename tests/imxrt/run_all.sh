@@ -45,6 +45,9 @@
 #      itself (check_ramfunc.py, after step 4); the kit's image with the
 #      driver over the model, the chip kept from one emulator to the next
 #                                                              (etc_test.py)
+#  9e. the card that keeps its power through a reset of the processor: the
+#      uSDHC and SD drivers against a model of the controller and of a card
+#      left in a write, a read, busy or stuck (sdtest.sh)
 #  10. what playback costs, in instructions under -icount     (audioload.sh)
 #  11. the USB device controller driver against the register model of the
 #      RT1062's controller: register level, the test playing core and
@@ -143,6 +146,7 @@ etcsys() {
     python3 -I tests/imxrt/etc_test.py build/imxrt/etcsys $B
 }
 step etc etcsys
+step sdtest bash tests/imxrt/sdtest.sh
 step audioload bash tests/imxrt/audioload.sh
 step usbdc bash tests/imxrt/usbdctest.sh
 step usbsys bash tests/imxrt/usbsys.sh

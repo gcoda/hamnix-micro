@@ -11,7 +11,9 @@
 # the panel model where its chip select comes from.
 # GPT1, FlexPWM1, DCDC, the GPC, the TRNG and the core's cache registers
 # (cache_model.ad) are models of their own; a test may plug in one more
-# (m_ext_*: the USB controller's).  An access anywhere else is counted as
+# (m_ext_*: the USB controller's).  uSDHC1 and the card in its socket are
+# usdhc_model.ad (a socket without a card until a test gives it one).  An
+# access anywhere else is counted as
 # unmodelled (a test fails on it) and reads 0; it never reaches the bus.
 
 from tests.imxrt.models.lpuart_model import mu_rd, mu_wr
@@ -28,6 +30,7 @@ from tests.imxrt.models.trng_model import tm_rd, tm_wr
 from tests.imxrt.models.snvs_model import msn_rd, msn_wr
 from tests.imxrt.models.flexnor_model import mfn_rd, mfn_wr
 from tests.imxrt.models.cache_model import mc_in, mc_rd, mc_wr
+from tests.imxrt.models.usdhc_model import muh_rd, muh_wr
 from tests.imxrt.models.edma_model import mdm_rd, mdm_wr, mdm_rd16, mdm_wr16, mmx_rd, mmx_wr, mdm_request, mdm_wr_fn
 
 M_LPUART6: uint64 = 0x40198000
@@ -51,6 +54,7 @@ M_DMAMUX: uint64 = 0x400EC000
 M_TRNG: uint64 = 0x400CC000
 M_SNVS: uint64 = 0x400D4000
 M_FLEXSPI1: uint64 = 0x402A8000        # the system's own flash chip: programming and erasing it (flexnor_model.ad)
+M_USDHC1: uint64 = 0x402C0000
 M_PLL_AUDIO: uint64 = 0x400D8070      # reads LOCK while powered and enabled
 M_SRC_SAI3_TX: uint32 = 84            # SAI3's transmit request at the DMAMUX
 
@@ -161,6 +165,8 @@ def reg_rd(addr: uint64) -> uint32:
         return msn_rd(addr - M_SNVS)
     if addr >= M_FLEXSPI1 and addr < M_FLEXSPI1 + 0x300:
         return mfn_rd(addr - M_FLEXSPI1)
+    if addr >= M_USDHC1 and addr < M_USDHC1 + 0xD0:
+        return muh_rd(addr - M_USDHC1)
     if mc_in(addr) != 0:
         return mc_rd(addr)
     p: Ptr[uint32] = _mem(addr)
@@ -233,6 +239,9 @@ def reg_wr(addr: uint64, v: uint32):
         return
     if addr >= M_FLEXSPI1 and addr < M_FLEXSPI1 + 0x300:
         mfn_wr(addr - M_FLEXSPI1, v)
+        return
+    if addr >= M_USDHC1 and addr < M_USDHC1 + 0xD0:
+        muh_wr(addr - M_USDHC1, v)
         return
     if mc_in(addr) != 0:
         mc_wr(addr, v)

@@ -1,0 +1,303 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# The card driver and a card that a reset of the processor left in the middle
+# of something (QEMU mps2-an500; tests/imxrt/sdtest.sh): soc/imxrt/usdhc.ad
+# and drivers/sd/sd.ad, compiled unchanged, against the model of uSDHC1 and
+# a card that keeps its state through the reset
+# (tests/imxrt/models/usdhc_model.ad).  The card stays powered when the
+# Teensy is reset by its program button, a fault or `halt`; what it was
+# doing then, it is still doing when sd_init next speaks to it.
+#
+# Each case resets the controller as the chip's reset does (muh_chip_reset),
+# leaves the card as said, and runs sd_init: it must identify the card and
+# read what is on it, or give up in a bounded time, which is printed (the
+# models' clock: every delay_us of the driver advances it).
+#
+# Output: "PASS name" / "FAIL name" per check, "INFO" facts, then the exit
+# status line.
+
+from kernel.start import hmicro_start
+from kernel.fault import hmicro_fault
+from kernel.print import kputs, kputc, kput_u64
+from soc.imxrt.reg import reg_rd, reg_wr, m_unmodelled
+from soc.imxrt.delay import model_time_us, delay_us
+from soc.imxrt.usdhc import usdhc_cmd, USDHC_RSP_R1, USDHC_DATA_READ, USDHC_DATA_WRITE, USDHC_DATA_MULTI, USDHC_DATA_BUFF_ACC_PORT
+from drivers.sd.sd import sd_init, sd_read, sd_write, sd_capacity, sd_alive, sd_hc, sd_last_cmd, sd_last_error, sd_left_busy_ms, sd_left_stop, sd_stuck, sd_recoveries, SD_E_STUCK, SD_E_NOCARD, SD_BUSY_MS
+from tests.imxrt.models.usdhc_model import muc_attach, muc_power, muc_leave, muc_busy, muh_chip_reset, muc_state, muc_quirks, muc_prog_us, muc_cmds, muc_cmd_busy, muc_writes, muc_cmd12, muc_cmd0, muh_inita, muh_other, muh_stale, muh_resets, muc_present, MUC_TRAN, MUC_RCV, MUC_PRG, MUC_DATA, MUC_Q_BUSY_DEAF, MUC_Q_DATA_DEAF, MUC_Q_BUSY_CLOCKED, MUC_Q_RCV_HOLDS, MUC_DEAD
+
+USDHC1_T: uint64 = 0x402C0000
+ROOT_HZ: uint32 = 198000000
+CARD_SECTORS: uint32 = 1024
+
+card: Array[524288, uint8]
+buf: Array[4096, uint8]
+failures: uint32 = 0
+
+
+def check(ok: uint32, name: Ptr[uint8]):
+    if ok != 0:
+        kputs("PASS ")
+    else:
+        kputs("FAIL ")
+        failures = failures + 1
+    kputs(name)
+    kputc(10)
+
+
+def info(name: Ptr[uint8], v: uint64):
+    kputs("INFO ")
+    kputs(name)
+    kputs(" ")
+    kput_u64(v)
+    kputc(10)
+
+
+def pat(lba: uint32, off: uint32) -> uint8:
+    return cast[uint8]((lba * 31 + off * 7 + 1) & 255)
+
+
+def card_fill():
+    l: uint32 = 0
+    while l < CARD_SECTORS:
+        o: uint32 = 0
+        while o < 512:
+            card[l * 512 + o] = pat(l, o)
+            o = o + 1
+        l = l + 1
+
+
+# 1 if `n` blocks in buf hold the pattern of lba.. (xor x).
+def holds(lba: uint32, n: uint32, x: uint32) -> uint32:
+    b: uint32 = 0
+    while b < n:
+        o: uint32 = 0
+        while o < 512:
+            if cast[uint32](buf[b * 512 + o]) != (cast[uint32](pat(lba + b, o)) ^ x):
+                return 0
+            o = o + 1
+        b = b + 1
+    return 1
+
+
+def fill(lba: uint32, n: uint32, x: uint32):
+    b: uint32 = 0
+    while b < n:
+        o: uint32 = 0
+        while o < 512:
+            buf[b * 512 + o] = cast[uint8](cast[uint32](pat(lba + b, o)) ^ x)
+            o = o + 1
+        b = b + 1
+
+
+# sd_init after a reset of the processor; the result, and how long it took
+# in the models' milliseconds (init_ms).
+init_ms: uint64 = 0
+
+
+def boot() -> int32:
+    muh_chip_reset()
+    t0: uint64 = model_time_us
+    r: int32 = sd_init(USDHC1_T, ROOT_HZ)
+    init_ms = (model_time_us - t0) / 1000
+    return r
+
+
+def result(what: Ptr[uint8], r: int32):
+    kputs("INFO ")
+    kputs(what)
+    kputs(": sd_init ")
+    if r < 0:
+        kputs("-")
+        kput_u64(cast[uint64](cast[int64](0) - cast[int64](r)))
+        kputs(" at CMD")
+        kput_u64(cast[uint64](sd_last_cmd))
+    else:
+        kputs("0")
+    kputs(" after ")
+    kput_u64(init_ms)
+    kputs(" ms; DATA0 waited for ")
+    kput_u64(cast[uint64](sd_left_busy_ms))
+    kputs(" ms, CMD12 answered ")
+    kput_u64(cast[uint64](sd_left_stop))
+    kputs("\n")
+
+
+# The card works: a block read, a block written and read back.
+def works(lba: uint32) -> uint32:
+    if sd_read(cast[uint64](lba), 2, cast[uint64](&buf[0])) != 0:
+        return 0
+    if holds(lba, 2, 0) == 0:
+        return 0
+    fill(lba + 4, 1, 0x3C)
+    if sd_write(cast[uint64](lba + 4), 1, cast[uint64](&buf[0])) != 0:
+        return 0
+    buf[0] = 0
+    if sd_read(cast[uint64](lba + 4), 1, cast[uint64](&buf[0])) != 0:
+        return 0
+    r: uint32 = holds(lba + 4, 1, 0x3C)
+    fill(lba + 4, 1, 0)
+    if sd_write(cast[uint64](lba + 4), 1, cast[uint64](&buf[0])) != 0:
+        return 0
+    return r
+
+
+# A write of 8 blocks at lba begun as sd_write begins it, cut by the
+# processor's reset after `words` words of data.
+def cut_write(lba: uint32, words: uint32) -> int32:
+    e: int32 = usdhc_cmd(USDHC1_T, 25, lba, USDHC_RSP_R1 | USDHC_DATA_WRITE | USDHC_DATA_MULTI, 8)
+    if e != 0:
+        return e
+    k: uint32 = 0
+    while k < words:
+        reg_wr(USDHC1_T + USDHC_DATA_BUFF_ACC_PORT, 0xDEAD0000 | k)
+        k = k + 1
+    return 0
+
+
+def test_normal():
+    muc_attach(&card[0], 0)
+    r: int32 = boot()
+    result("an empty socket", r)
+    check(cast[uint32](r == SD_E_NOCARD and init_ms < 10 and sd_left_busy_ms == 0 and sd_left_stop == 0), "an empty socket: no card, in under 10 ms")
+    muc_attach(&card[0], CARD_SECTORS)
+    muc_power()
+    r = boot()
+    result("a card just powered", r)
+    check(cast[uint32](r == 0 and sd_capacity() == cast[uint64](CARD_SECTORS) and sd_hc == 1), "a card just powered: identified, 1024 sectors, high capacity")
+    check(cast[uint32](sd_left_busy_ms == 0 and sd_left_stop == 0 and sd_recoveries == 0 and init_ms < 20), "... nothing to recover, in under 20 ms")
+    check(works(10), "... read, written and read back")
+    fill(100, 8, 0xA5)
+    w: int32 = sd_write(100, 8, cast[uint64](&buf[0]))
+    buf[5] = 0
+    rd: int32 = sd_read(100, 8, cast[uint64](&buf[0]))
+    check(cast[uint32](w == 0 and rd == 0 and holds(100, 8, 0xA5) != 0 and muc_state == MUC_TRAN and muc_busy() == 0), "... eight blocks in one write and one read; the card is in the transfer state, not busy, afterwards")
+    check(cast[uint32](muc_cmd_busy == 0), "... no command but CMD12 and CMD13 was sent while the card held DATA0 low")
+
+
+def test_cut():
+    # the reset in the data of a multi-block write: one block and a half sent
+    muc_quirks = 0
+    check(cast[uint32](cut_write(200, 192) == 0 and muc_state == MUC_RCV and muc_writes > 0), "a write of eight blocks begun: the card receives")
+    n0: uint32 = sd_recoveries
+    r: int32 = boot()
+    result("reset in a multi-block write", r)
+    check(cast[uint32](r == 0 and sd_left_stop == 1 and sd_recoveries == n0 + 1 and init_ms < 50), "reset in a multi-block write: CMD12 answered, the card identified, in under 50 ms")
+    check(works(10), "... and it reads and writes")
+    whole: uint32 = cast[uint32](sd_read(200, 1, cast[uint64](&buf[0])) == 0 and buf[0] == 0x00 and buf[1] == 0x00 and buf[2] == 0xAD and buf[3] == 0xDE)
+    half: uint32 = cast[uint32](sd_read(201, 1, cast[uint64](&buf[0])) == 0 and holds(201, 1, 0) != 0)
+    check(whole & half, "... the block that was sent whole is on the card, the half block is not")
+    # a card that only CMD12 takes out of a transfer (CMD0 not heard there)
+    muc_quirks = MUC_Q_DATA_DEAF
+    cut_write(300, 64)
+    r = boot()
+    result("the same, a card that hears only CMD12 in a transfer", r)
+    check(cast[uint32](r == 0 and sd_left_stop == 1 and works(10) != 0), "reset in a multi-block write, a card that hears only CMD12 in a transfer: identified, reads and writes")
+    # ... and holds DATA0 low from the middle of the block until CMD12
+    muc_quirks = MUC_Q_DATA_DEAF | MUC_Q_RCV_HOLDS
+    cut_write(300, 64)
+    muc_leave(MUC_RCV, 1)
+    check(muc_busy(), "a card left in the middle of a block holds DATA0 low")
+    r = boot()
+    result("the same, DATA0 held low until CMD12", r)
+    check(cast[uint32](r == 0 and sd_left_stop == 1 and works(10) != 0 and init_ms < 50), "... DATA0 held low until CMD12: identified, reads and writes, in under 50 ms")
+    # the reset in a multi-block read
+    muc_quirks = MUC_Q_DATA_DEAF
+    e: int32 = usdhc_cmd(USDHC1_T, 18, 400, USDHC_RSP_R1 | USDHC_DATA_READ | USDHC_DATA_MULTI, 8)
+    reg_rd(USDHC1_T + USDHC_DATA_BUFF_ACC_PORT)
+    check(cast[uint32](e == 0 and muc_state == MUC_DATA), "a read of eight blocks begun: the card sends")
+    r = boot()
+    result("reset in a multi-block read", r)
+    check(cast[uint32](r == 0 and sd_left_stop == 1 and works(10) != 0), "reset in a multi-block read: CMD12 answered, identified, reads and writes")
+    muc_quirks = 0
+
+
+def test_busy():
+    # the reset while the card programs: busy for 300 ms more, deaf meanwhile
+    muc_quirks = MUC_Q_BUSY_DEAF
+    muc_prog_us = 300000
+    muc_leave(MUC_PRG, 0)
+    c0: uint32 = muc_cmd_busy
+    r: int32 = boot()
+    result("reset while the card programs (300 ms left, deaf while busy)", r)
+    check(cast[uint32](r == 0 and sd_left_busy_ms >= 295 and sd_left_busy_ms <= 305 and init_ms < 350), "reset while the card programs, 300 ms left, nothing heard meanwhile: DATA0 waited for, then identified")
+    check(cast[uint32](muc_cmd_busy == c0), "... CMD0 and the rest sent only after DATA0 was released")
+    muc_prog_us = 2000
+    check(works(10), "... and it reads and writes")
+    # in a multi-block write, deaf while busy: CMD12, busy, the rest
+    muc_quirks = MUC_Q_BUSY_DEAF | MUC_Q_DATA_DEAF
+    muc_prog_us = 120000
+    cut_write(500, 128)
+    r = boot()
+    result("reset in a multi-block write, 120 ms of programming after CMD12", r)
+    check(cast[uint32](r == 0 and sd_left_stop == 1 and sd_left_busy_ms >= 115 and sd_left_busy_ms <= 125), "reset in a multi-block write, the card busy 120 ms after CMD12 and deaf meanwhile: waited for, identified")
+    muc_prog_us = 2000
+    check(works(10), "... and it reads and writes")
+    # busy that only ends with clocks: 200 ms worth at 80 clocks a millisecond
+    muc_quirks = MUC_Q_BUSY_DEAF | MUC_Q_BUSY_CLOCKED
+    muc_prog_us = 320000                # 16000 clocks
+    muc_leave(MUC_PRG, 0)
+    i0: uint32 = muh_inita
+    r = boot()
+    result("reset while the card programs, a card that needs clocks to finish", r)
+    check(cast[uint32](r == 0 and sd_left_busy_ms > 100 and sd_left_busy_ms < 400 and muh_inita - i0 > 100), "reset while the card programs, a card that finishes only while clocked: clocks sent, identified")
+    muc_prog_us = 2000
+    muc_quirks = 0
+    check(works(10), "... and it reads and writes")
+    # a card that follows the specification to the letter: CMD0 heard in prg
+    muc_prog_us = 300000
+    muc_leave(MUC_PRG, 0)
+    r = boot()
+    result("reset while the card programs, a card that hears CMD0 while busy", r)
+    check(cast[uint32](r == 0 and sd_left_busy_ms >= 295), "... a card that would hear CMD0 while busy is waited for all the same")
+    muc_prog_us = 2000
+
+
+def test_stuck():
+    # a card that holds DATA0 low for ever and answers nothing
+    muc_quirks = MUC_DEAD
+    r: int32 = boot()
+    result("a card that holds DATA0 low for ever", r)
+    check(cast[uint32](r == SD_E_STUCK and sd_last_cmd == 12 and sd_stuck == 1 and init_ms >= cast[uint64](SD_BUSY_MS) and init_ms < cast[uint64](SD_BUSY_MS) + 250),
+          "a card that holds DATA0 low for ever: given up after the busy time, in a bounded time")
+    check(cast[uint32](sd_read(10, 1, cast[uint64](&buf[0])) == -1 and sd_alive(0) == 0), "... reads fail without a command; the card is not there")
+    r = boot()
+    result("asked again while it still does", r)
+    check(cast[uint32](r == SD_E_STUCK and init_ms < 10), "... asked again while it still does: no second wait (under 10 ms)")
+    # it lets go (another card, or this one after all)
+    muc_quirks = 0
+    muc_power()
+    r = boot()
+    result("the card answers again", r)
+    check(cast[uint32](r == 0 and sd_stuck == 0 and works(10) != 0), "... when DATA0 is released the card is identified, reads and writes")
+    # the controller itself left busy (it is reset by sd_init)
+    r0: uint32 = muh_resets
+    muh_chip_reset()
+    muh_stale = 1
+    t0: uint64 = model_time_us
+    r = sd_init(USDHC1_T, ROOT_HZ)
+    init_ms = (model_time_us - t0) / 1000
+    result("the controller left with a transfer active", r)
+    check(cast[uint32](r == 0 and muh_resets == r0 + 1 and works(10) != 0), "the controller left with a transfer active: reset by sd_init (RSTA), the card identified")
+    # a card pulled: every wait of a read and a write ends
+    muc_present = 0
+    t0 = model_time_us
+    rr: int32 = sd_read(10, 4, cast[uint64](&buf[0]))
+    ww: int32 = sd_write(10, 4, cast[uint64](&buf[0]))
+    a: uint32 = sd_alive(1000)
+    ms: uint64 = (model_time_us - t0) / 1000
+    info("a read, a write and sd_alive of a card that was pulled, ms", ms)
+    check(cast[uint32](rr == -1 and ww == -1 and a == 0 and ms < 1500), "a card pulled: a read, a write and the question whether it is there fail in a bounded time")
+    muc_present = 1
+
+
+def main() -> int32:
+    kputs("\nHamnix Micro SD card recovery test (uSDHC and card model, QEMU mps2-an500)\n")
+    card_fill()
+    test_normal()
+    test_cut()
+    test_busy()
+    test_stuck()
+    check(cast[uint32](muh_other == 0 and m_unmodelled == 0), "every register access was to a register the models have")
+    info("commands the card saw", cast[uint64](muc_cmds))
+    info("model microseconds in all", model_time_us)
+    return cast[int32](failures)

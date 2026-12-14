@@ -425,3 +425,36 @@ clock, WAIT entries and an estimated current.
   what DTCM leaves, 182,592 -> 180,304 bytes), and 1.5 KB of that heap
   while the system runs (usb.md, section 5).
 
+### The card through a reset (2026-12-14; emulator only)
+
+The card keeps its 3.3 V while the processor is reset (the program button,
+`halt`, `halt loader`, a fault), and its state with it. A reset in the
+middle of a write leaves it receiving blocks that never come (the "rcv"
+state of the SD specification) or programming, with DATA0 held low; the
+next boot's first commands then meet a card that is not idle.
+
+* **At the boot** (`drivers/sd/sd.ad`, `_sd_recover`): after the
+  controller's reset (SYS_CTRL RSTA) and its 80 clocks, and before CMD0,
+  the driver sends CMD12 (STOP_TRANSMISSION; a card in a transfer answers
+  and leaves it, any other ignores it), then waits for DATA0 to go high, one
+  second at most, with 80 clocks every millisecond; if the card was busy and
+  had not answered, CMD12 once more. Only then CMD0 and the identification
+  as before. A card just powered costs one unanswered command more (160
+  microseconds at 400 kHz). A card that keeps DATA0 low for the whole
+  second is given up (error 13 at CMD12); while it does that, looking for
+  it again costs a millisecond, not a second.
+* **Every wait is bounded**, as before this change (each is a count of
+  microseconds: 100 ms for a command or a line, 500 ms for a data block
+  or a busy, a second for ACMD41 and now for DATA0). None runs with
+  interrupts masked.
+* **Test** (`make test-teensy`, `sdtest`): the drivers against
+  `tests/imxrt/models/usdhc_model.ad`: a card left in a multi-block write
+  or read, one that hears only CMD12 there, one busy and deaf for 300 ms,
+  one that needs clocks to finish, one stuck for ever, an empty socket,
+  the controller left busy. The driver as it was, against the same model,
+  did not hang: it reported no card within milliseconds for every card
+  that did not take CMD0 at once, until the power was taken away.
+* **Not known**: what real cards do. The model is this tree's reading of
+  the specification with the behaviours cards are reported to have; no
+  card was looked at with an analyser.
+

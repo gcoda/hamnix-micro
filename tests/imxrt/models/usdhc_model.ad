@@ -1,0 +1,591 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Model of the i.MX RT1062's uSDHC1 with an SD card in its socket, for the
+# card driver's tests (soc/imxrt/usdhc.ad, drivers/sd/sd.ad): the registers
+# the driver uses, and a card that keeps its state while the processor is
+# reset -- the card stays powered through a soft reset of the chip, so the
+# next boot may find it in the middle of a write (tests/imxrt/sdtest.sh,
+# tests/imxrt/sdsys.sh).  My reading of the RT1060 reference manual's uSDHC
+# chapter and of the SD Physical Layer Simplified Specification (card states
+# and the commands each takes, 4.8 and table 4-35; busy on DAT0, 4.3.4); not
+# an independent oracle (QEMU's models are that for the normal paths:
+# tests/imxrt/usdhc_qemu.sh).
+#
+# The controller
+#   SYS_CTRL    RSTA clears every register of the model and the transfer in
+#               progress, RSTC the command half, RSTD the data half; INITA
+#               sends 80 clocks; all clear themselves.  The low four bits
+#               read 1111.
+#   PRES_STATE  CIHB and CDIHB (the latter while a data phase or an R1b busy
+#               runs), SDSTB (always), BREN/BWEN, DAT0's level in bit 24
+#               (low while the card is busy), the other data lines high.
+#   CMD_XFR_TYP a write sends the command.  An answered command sets CC; an
+#               unanswered one CTOE, MUH_CTO_US later (64 clocks at 400 kHz).
+#   data        512-byte blocks through DATA_BUFF_ACC_PORT, BRR/BWR as the
+#               driver expects them, TC at the end (after the card's busy
+#               time for a write).
+#   muh_stale   (a test sets it) CIHB and CDIHB read 1, as a transfer cut
+#               short would leave them, until RSTA: a driver that starts
+#               without resetting the controller waits for them in vain.
+#
+# The card (SDHC: block addresses, CSD version 2.0; its blocks are the memory
+# muc_attach is given)
+#   states      idle ready ident stby tran data rcv prg, as the card status
+#               reports them (bits 12:9).  Each command is taken only in the
+#               states the specification lists; elsewhere it is not answered
+#               and ILLEGAL_COMMAND shows in the next R1.  Addressed commands
+#               are answered only with the card's own address.
+#   busy        after a block was written and after CMD12 in rcv the card is
+#               in prg and holds DAT0 low for muc_prog_us (model time).
+#   left        what the processor's reset left it in is whatever state it
+#               was in: muh_chip_reset() resets the controller only.  A test
+#               may put it there directly (muc_leave).
+#   quirks      (muc_quirks; what real cards are reported to do beyond the
+#               letter of the specification)
+#                 MUC_Q_BUSY_DEAF     no command is answered or taken while
+#                                     DAT0 is low, CMD0 included
+#                 MUC_Q_DATA_DEAF     in data and rcv only CMD12 and CMD13
+#                                     are taken: CMD0 does not end a transfer
+#                 MUC_Q_BUSY_CLOCKED  the busy time runs only while the host
+#                                     sends clocks (80 per INITA, 136 per
+#                                     command): muc_prog_us / 20 clocks
+#                 MUC_Q_RCV_HOLDS     in rcv, left in the middle of a block,
+#                                     DAT0 stays low until CMD12
+#               MUC_DEAD: a card that answers nothing and holds DAT0 low for
+#               ever.
+# Counters a test reads: muc_cmds, muc_cmd_busy (commands other than CMD12
+# and CMD13 sent while DAT0 was low: a host should wait), muc_writes,
+# muh_inita, muh_other (accesses to registers the model does not have).
+
+# The model's clock: microseconds, moved on by the models' delay_us
+# (tests/imxrt/models/delay.ad calls muh_advance).  Not that file's own
+# counter: an image that keeps the real delay.ad (tests/imxrt/usbsys.sh) has
+# this model too, through reg.ad, with a socket that stays empty.
+muh_us: uint64 = 0
+
+
+def muh_advance(us: uint32):
+    muh_us = muh_us + cast[uint64](us)
+
+MUH_BLK_ATT: uint64 = 0x04
+MUH_CMD_ARG: uint64 = 0x08
+MUH_CMD_XFR_TYP: uint64 = 0x0C
+MUH_CMD_RSP0: uint64 = 0x10
+MUH_DATA_PORT: uint64 = 0x20
+MUH_PRES_STATE: uint64 = 0x24
+MUH_PROT_CTRL: uint64 = 0x28
+MUH_SYS_CTRL: uint64 = 0x2C
+MUH_INT_STATUS: uint64 = 0x30
+MUH_INT_STATUS_EN: uint64 = 0x34
+MUH_INT_SIGNAL_EN: uint64 = 0x38
+MUH_WTMK_LVL: uint64 = 0x44
+MUH_MIX_CTRL: uint64 = 0x48
+
+MUH_INT_CC: uint32 = 0x1
+MUH_INT_TC: uint32 = 0x2
+MUH_INT_BWR: uint32 = 0x10
+MUH_INT_BRR: uint32 = 0x20
+MUH_INT_CTOE: uint32 = 0x10000
+MUH_INT_DTOE: uint32 = 0x100000
+MUH_CTO_US: uint64 = 160
+
+MUC_IDLE: uint32 = 0
+MUC_READY: uint32 = 1
+MUC_IDENT: uint32 = 2
+MUC_STBY: uint32 = 3
+MUC_TRAN: uint32 = 4
+MUC_DATA: uint32 = 5
+MUC_RCV: uint32 = 6
+MUC_PRG: uint32 = 7
+
+MUC_Q_BUSY_DEAF: uint32 = 1
+MUC_Q_DATA_DEAF: uint32 = 2
+MUC_Q_BUSY_CLOCKED: uint32 = 4
+MUC_Q_RCV_HOLDS: uint32 = 8
+MUC_DEAD: uint32 = 0x80
+
+MUC_ST_ILLEGAL: uint32 = 0x400000
+MUC_ST_READY: uint32 = 0x100
+MUC_ST_APP: uint32 = 0x20
+
+# ---- the controller ------------------------------------------------------------
+muh_blk: uint32 = 0
+muh_arg: uint32 = 0
+muh_rsp: Array[4, uint32]
+muh_prot: uint32 = 0
+muh_sys: uint32 = 0x8080
+muh_int: uint32 = 0
+muh_int_en: uint32 = 0
+muh_wml: uint32 = 0
+muh_mix: uint32 = 0x80000000
+muh_cto_at: uint64 = 0                  # an unanswered command: CTOE from this time on
+muh_cto: uint32 = 0
+muh_dir: uint32 = 0                     # the data phase: 0 none, 1 read, 2 write
+muh_left: uint32 = 0                    # blocks still to move
+muh_w: uint32 = 0                       # words of the block in muh_buf moved so far
+muh_lba: uint32 = 0
+muh_tc_wait: uint32 = 0                 # TC when the card's busy time is over
+muh_r1b: uint32 = 0                     # an R1b command's busy is being waited for
+muh_buf: Array[512, uint8]
+muh_stale: uint32 = 0
+muh_inita: uint32 = 0
+muh_other: uint32 = 0
+muh_resets: uint32 = 0                  # RSTA written
+
+# ---- the card --------------------------------------------------------------------
+muc_present: uint32 = 0
+muc_mem: Ptr[uint8]
+muc_sectors: uint32 = 0
+muc_state: uint32 = 0
+muc_rca: uint32 = 0
+muc_next_rca: uint32 = 0x4567
+muc_status: uint32 = 0                  # error bits waiting for the next R1
+muc_app: uint32 = 0                     # CMD55 came before
+muc_busy_until: uint64 = 0              # prg: DAT0 low until then ...
+muc_busy_clk: uint32 = 0                # ... or for this many clocks (MUC_Q_BUSY_CLOCKED)
+muc_holds: uint32 = 0                   # rcv left mid-block: DAT0 low until CMD12 (MUC_Q_RCV_HOLDS)
+muc_prog_us: uint64 = 2000
+muc_quirks: uint32 = 0
+muc_ocr_polls: uint32 = 0               # ACMD41s answered "not ready" so far
+muc_cmds: uint32 = 0
+muc_cmd_busy: uint32 = 0
+muc_writes: uint32 = 0                  # blocks written to the card's memory
+muc_cmd12: uint32 = 0                   # CMD12s the card took
+muc_cmd0: uint32 = 0                    # CMD0s the card took
+
+
+def muc_attach(mem: Ptr[uint8], sectors: uint32):
+    muc_mem = mem
+    muc_sectors = sectors
+    muc_present = cast[uint32](sectors != 0)
+
+
+# A card just powered: idle, no address.
+def muc_power():
+    muc_state = MUC_IDLE
+    muc_rca = 0
+    muc_status = 0
+    muc_app = 0
+    muc_busy_until = 0
+    muc_busy_clk = 0
+    muc_holds = 0
+    muc_ocr_polls = 0
+
+
+def _muc_busy_start():
+    muc_state = MUC_PRG
+    if (muc_quirks & MUC_Q_BUSY_CLOCKED) != 0:
+        muc_busy_clk = cast[uint32](muc_prog_us / 20)
+        muc_busy_until = 0
+    else:
+        muc_busy_until = muh_us + muc_prog_us
+
+
+# The card as a reset of the processor left it: in rcv (a multi-block write
+# under way: `mid` 1 in the middle of a block) or in prg, busy.
+def muc_leave(state: uint32, mid: uint32):
+    if muc_rca == 0:
+        muc_rca = muc_next_rca          # (it was identified before the reset)
+        muc_next_rca = muc_next_rca + 1
+    if state == MUC_PRG:
+        _muc_busy_start()
+        return
+    muc_state = state
+    muc_holds = 0
+    if state == MUC_RCV and mid != 0 and (muc_quirks & MUC_Q_RCV_HOLDS) != 0:
+        muc_holds = 1
+
+
+def _muc_clocks(n: uint32):
+    if muc_state == MUC_PRG and (muc_quirks & MUC_Q_BUSY_CLOCKED) != 0:
+        if muc_busy_clk > n:
+            muc_busy_clk = muc_busy_clk - n
+        else:
+            muc_busy_clk = 0
+
+
+# 1 while the card holds DAT0 low.  The end of the busy time is the end of
+# prg.
+def muc_busy() -> uint32:
+    if muc_present == 0:
+        return 0
+    if (muc_quirks & MUC_DEAD) != 0:
+        return 1
+    if muc_state == MUC_PRG:
+        if (muc_quirks & MUC_Q_BUSY_CLOCKED) != 0:
+            if muc_busy_clk != 0:
+                return 1
+        elif muh_us < muc_busy_until:
+            return 1
+        muc_state = MUC_TRAN
+        return 0
+    if muc_state == MUC_RCV and muc_holds != 0:
+        return 1
+    return 0
+
+
+def _muc_r1() -> uint32:
+    v: uint32 = (muc_state << 9) | muc_status
+    if muc_state == MUC_TRAN or muc_state == MUC_STBY or muc_state == MUC_RCV:
+        v = v | MUC_ST_READY
+    if muc_app != 0:
+        v = v | MUC_ST_APP
+    muc_status = 0
+    return v
+
+
+def _muc_illegal() -> uint32:
+    muc_status = muc_status | MUC_ST_ILLEGAL
+    muc_app = 0
+    return 0
+
+
+def _muc_addressed(arg: uint32) -> uint32:
+    return cast[uint32]((arg >> 16) == muc_rca)
+
+
+# The card takes command `idx`.  1: answered, the response in muh_rsp[0]
+# (R2: all four words); 0: not answered.  *data: 1 a read follows, 2 a write.
+def _muc_cmd(idx: uint32, arg: uint32, data: Ptr[uint32]) -> uint32:
+    data[0] = 0
+    if muc_present == 0 or (muc_quirks & MUC_DEAD) != 0:
+        return 0
+    muc_cmds = muc_cmds + 1
+    busy: uint32 = muc_busy()
+    if busy != 0 and idx != 12 and idx != 13:
+        muc_cmd_busy = muc_cmd_busy + 1
+    _muc_clocks(136)
+    if busy != 0 and (muc_quirks & MUC_Q_BUSY_DEAF) != 0:
+        return 0
+    st: uint32 = muc_state
+    app: uint32 = muc_app
+    if idx != 55:
+        muc_app = 0
+    if (st == MUC_DATA or st == MUC_RCV) and (muc_quirks & MUC_Q_DATA_DEAF) != 0 and idx != 12 and idx != 13:
+        return 0
+    if idx == 0:
+        muc_power()
+        muc_cmd0 = muc_cmd0 + 1
+        return 0                        # (no response)
+    if app != 0 and idx == 41:
+        if st != MUC_IDLE:
+            return _muc_illegal()
+        muh_rsp[0] = 0x00FF8000
+        if muc_ocr_polls >= 2:
+            muh_rsp[0] = 0xC0FF8000     # power-up done, high capacity
+            muc_state = MUC_READY
+        muc_ocr_polls = muc_ocr_polls + 1
+        return 1
+    if app != 0 and idx == 6:
+        if st != MUC_TRAN:
+            return _muc_illegal()
+        muh_rsp[0] = _muc_r1()
+        return 1
+    if idx == 8:
+        if st != MUC_IDLE:
+            return _muc_illegal()
+        muh_rsp[0] = arg & 0xFFF
+        return 1
+    if idx == 55:
+        if st == MUC_READY or st == MUC_IDENT or _muc_addressed(arg) == 0:
+            return _muc_illegal()
+        muc_app = 1
+        muh_rsp[0] = _muc_r1()
+        return 1
+    if idx == 2:
+        if st != MUC_READY:
+            return _muc_illegal()
+        muh_rsp[0] = 0x00000001
+        muh_rsp[1] = 0x4C454400
+        muh_rsp[2] = 0x4D4D4F44
+        muh_rsp[3] = 0x00AA5858
+        muc_state = MUC_IDENT
+        return 1
+    if idx == 3:
+        if st != MUC_IDENT and st != MUC_STBY:
+            return _muc_illegal()
+        muc_rca = muc_next_rca
+        muc_next_rca = muc_next_rca + 1
+        muc_state = MUC_STBY
+        muh_rsp[0] = (muc_rca << 16) | (MUC_IDENT << 9)
+        return 1
+    if idx == 9:
+        if st != MUC_STBY or _muc_addressed(arg) == 0:
+            return _muc_illegal()
+        # CSD 2.0: structure 1 in bits 127:126, C_SIZE in 69:48 (the
+        # controller drops the CRC byte: bit n is bit n - 8 of the words)
+        muh_rsp[0] = 0
+        muh_rsp[1] = (muc_sectors / 1024 - 1) << 8
+        muh_rsp[2] = 0
+        muh_rsp[3] = 1 << 22
+        return 1
+    if idx == 7:
+        if _muc_addressed(arg) == 0:
+            if st == MUC_TRAN:
+                muc_state = MUC_STBY
+            return 0
+        if st != MUC_STBY:
+            return _muc_illegal()
+        muh_rsp[0] = _muc_r1()
+        muc_state = MUC_TRAN
+        return 1
+    if idx == 13:
+        if st == MUC_IDLE or st == MUC_READY or st == MUC_IDENT or _muc_addressed(arg) == 0:
+            return _muc_illegal()
+        muh_rsp[0] = _muc_r1()
+        return 1
+    if idx == 12:
+        if st == MUC_DATA:
+            muh_rsp[0] = _muc_r1()
+            muc_state = MUC_TRAN
+            muc_cmd12 = muc_cmd12 + 1
+            return 1
+        if st == MUC_RCV:
+            muh_rsp[0] = _muc_r1()
+            muc_holds = 0
+            _muc_busy_start()
+            muc_cmd12 = muc_cmd12 + 1
+            return 1
+        return _muc_illegal()
+    if idx == 16:
+        if st != MUC_TRAN:
+            return _muc_illegal()
+        muh_rsp[0] = _muc_r1()
+        return 1
+    if idx == 17 or idx == 18 or idx == 24 or idx == 25:
+        if st != MUC_TRAN:
+            return _muc_illegal()
+        if arg >= muc_sectors:
+            muc_status = muc_status | 0x80000000    # OUT_OF_RANGE
+            muh_rsp[0] = _muc_r1()
+            return 1
+        muh_rsp[0] = _muc_r1()
+        if idx == 17 or idx == 18:
+            muc_state = MUC_DATA
+            data[0] = 1
+        else:
+            muc_state = MUC_RCV
+            data[0] = 2
+        return 1
+    return _muc_illegal()
+
+
+# ---- the controller's side of a data phase -------------------------------------
+def _muh_load():
+    i: uint32 = 0
+    while i < 512:
+        if muh_lba < muc_sectors:
+            muh_buf[i] = muc_mem[cast[uint64](muh_lba) * 512 + cast[uint64](i)]
+        else:
+            muh_buf[i] = 0
+        i = i + 1
+    muh_w = 0
+
+
+def _muh_data_end():
+    muh_dir = 0
+    muh_left = 0
+    muh_w = 0
+
+
+def _muh_port_rd() -> uint32:
+    if muh_dir != 1 or muc_state != MUC_DATA:
+        muh_other = muh_other + 1
+        return 0
+    o: uint32 = muh_w * 4
+    v: uint32 = cast[uint32](muh_buf[o]) | (cast[uint32](muh_buf[o + 1]) << 8) | (cast[uint32](muh_buf[o + 2]) << 16) | (cast[uint32](muh_buf[o + 3]) << 24)
+    muh_w = muh_w + 1
+    if muh_w == 128:
+        muh_left = muh_left - 1
+        muh_lba = muh_lba + 1
+        if muh_left != 0:
+            _muh_load()
+        else:
+            # the last block: a single read ends in tran; an open-ended one
+            # stays in data until CMD12 (the controller counted the blocks)
+            if (muh_mix & 0x20) == 0:
+                muc_state = MUC_TRAN
+            _muh_data_end()
+            muh_int = muh_int | MUH_INT_TC
+    return v
+
+
+def _muh_port_wr(v: uint32):
+    if muh_dir != 2 or muc_state != MUC_RCV:
+        muh_other = muh_other + 1
+        return
+    o: uint32 = muh_w * 4
+    muh_buf[o] = cast[uint8](v)
+    muh_buf[o + 1] = cast[uint8](v >> 8)
+    muh_buf[o + 2] = cast[uint8](v >> 16)
+    muh_buf[o + 3] = cast[uint8](v >> 24)
+    muh_w = muh_w + 1
+    if muh_w == 128:
+        i: uint32 = 0
+        while i < 512:
+            if muh_lba < muc_sectors:
+                muc_mem[cast[uint64](muh_lba) * 512 + cast[uint64](i)] = muh_buf[i]
+            i = i + 1
+        muc_writes = muc_writes + 1
+        muh_left = muh_left - 1
+        muh_lba = muh_lba + 1
+        muh_w = 0
+        if muh_left == 0:
+            if (muh_mix & 0x20) == 0:
+                _muc_busy_start()       # a single block: programmed now
+                muh_tc_wait = 1
+            else:
+                muh_int = muh_int | MUH_INT_TC      # more may follow: rcv until CMD12
+            muh_dir = 0
+
+
+def _muh_send(xfr: uint32):
+    idx: uint32 = (xfr >> 24) & 0x3F
+    rsptyp: uint32 = (xfr >> 16) & 3
+    d: uint32 = 0
+    muh_cto = 0
+    answered: uint32 = _muc_cmd(idx, muh_arg, &d)
+    if rsptyp == 0:
+        muh_int = muh_int | MUH_INT_CC
+        return
+    if answered == 0:
+        muh_cto = 1
+        muh_cto_at = muh_us + MUH_CTO_US
+        return
+    muh_int = muh_int | MUH_INT_CC
+    if rsptyp == 3:
+        muh_r1b = 1
+    if d != 0 and (xfr & 0x200000) != 0:
+        muh_dir = d
+        muh_left = muh_blk >> 16
+        muh_lba = muh_arg
+        muh_w = 0
+        if d == 1:
+            _muh_load()
+
+
+def _muh_reset_all():
+    muh_blk = 0
+    muh_arg = 0
+    muh_prot = 0
+    muh_sys = 0x8080
+    muh_int = 0
+    muh_int_en = 0
+    muh_wml = 0
+    muh_mix = 0x80000000
+    muh_cto = 0
+    muh_tc_wait = 0
+    muh_r1b = 0
+    muh_stale = 0
+    _muh_data_end()
+
+
+# The processor was reset: the controller is as after power-on, the card as
+# it was.
+def muh_chip_reset():
+    _muh_reset_all()
+
+
+def _muh_time():
+    if muh_cto != 0 and muh_us >= muh_cto_at:
+        muh_cto = 0
+        muh_int = muh_int | MUH_INT_CTOE
+    if muh_tc_wait != 0 and muc_busy() == 0:
+        muh_tc_wait = 0
+        muh_int = muh_int | MUH_INT_TC
+    if muh_r1b != 0 and muc_busy() == 0:
+        muh_r1b = 0
+        muh_int = muh_int | MUH_INT_TC
+
+
+def muh_rd(off: uint64) -> uint32:
+    _muh_time()
+    if off == MUH_PRES_STATE:
+        v: uint32 = 0xFE000008              # DAT7..DAT1 high, SDSTB
+        if muc_busy() == 0:
+            v = v | 0x01000000
+        if muh_cto != 0 or muh_stale != 0:
+            v = v | 1
+        if muh_dir != 0 or muh_tc_wait != 0 or muh_r1b != 0 or muh_stale != 0:
+            v = v | 2
+        if muh_dir == 1:
+            v = v | 0x800
+        if muh_dir == 2:
+            v = v | 0x400
+        return v
+    if off == MUH_INT_STATUS:
+        return muh_int
+    if off >= MUH_CMD_RSP0 and off < MUH_CMD_RSP0 + 16:
+        return muh_rsp[(off - MUH_CMD_RSP0) >> 2]
+    if off == MUH_DATA_PORT:
+        return _muh_port_rd()
+    if off == MUH_SYS_CTRL:
+        return muh_sys | 0xF
+    if off == MUH_PROT_CTRL:
+        return muh_prot
+    if off == MUH_MIX_CTRL:
+        return muh_mix
+    if off == MUH_BLK_ATT:
+        return muh_blk
+    if off == MUH_CMD_ARG:
+        return muh_arg
+    if off == MUH_WTMK_LVL:
+        return muh_wml
+    if off == MUH_INT_STATUS_EN:
+        return muh_int_en
+    if off == MUH_INT_SIGNAL_EN:
+        return 0
+    muh_other = muh_other + 1
+    return 0
+
+
+def muh_wr(off: uint64, v: uint32):
+    _muh_time()
+    if off == MUH_SYS_CTRL:
+        if (v & 0x1000000) != 0:
+            _muh_reset_all()
+            muh_resets = muh_resets + 1
+            return
+        if (v & 0x2000000) != 0:
+            muh_cto = 0
+        if (v & 0x4000000) != 0:
+            muh_tc_wait = 0
+            muh_r1b = 0
+            _muh_data_end()
+        if (v & 0x8000000) != 0:
+            muh_inita = muh_inita + 1
+            _muc_clocks(80)
+        muh_sys = v & 0x000FFFF0
+        return
+    if off == MUH_INT_STATUS:
+        muh_int = muh_int & (0xFFFFFFFF ^ v)
+        return
+    if off == MUH_CMD_XFR_TYP:
+        if muh_stale != 0:
+            return                          # (inhibited: the command does not go out)
+        _muh_send(v)
+        return
+    if off == MUH_DATA_PORT:
+        _muh_port_wr(v)
+        return
+    if off == MUH_CMD_ARG:
+        muh_arg = v
+        return
+    if off == MUH_BLK_ATT:
+        muh_blk = v
+        return
+    if off == MUH_PROT_CTRL:
+        muh_prot = v
+        return
+    if off == MUH_MIX_CTRL:
+        muh_mix = v
+        return
+    if off == MUH_WTMK_LVL:
+        muh_wml = v
+        return
+    if off == MUH_INT_STATUS_EN:
+        muh_int_en = v
+        return
+    if off == MUH_INT_SIGNAL_EN:
+        return
+    muh_other = muh_other + 1
