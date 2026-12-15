@@ -267,16 +267,35 @@ deliberate difference.
 
 ### Compatibility
 
-`tests/pycompat`: 45 scripts written the way MicroPython programs are and
+`tests/pycompat`: 46 scripts written the way MicroPython programs are and
 410 of MicroPython's `tests/basics` (MIT, `basics/PROVENANCE`), against
-CPython's output. On the PC build (`make test` part 13): **383 of 455**
-since 2026-12-08 (350 of 451 before: the 45 scripts all pass; of the
-basics, 338 of 410). The shell's language before 2026-12-04 passed 1 of
+CPython's output. On the PC build (`make test` part 13): **386 of 456**
+since 2026-12-15 (383 of 455 on 2026-12-08, 350 of 451 before that: the
+scripts all pass; of the basics, 340 of 410). The shell's language before 2026-12-04 passed 1 of
 450. `tests/pycompat/ondev` runs the modules written in Python on the
 board, in the emulator (`make test`) and in the Teensy's memory
 (`make test-teensy`).
 
-What still fails, by kind (72 of the basics): features left out on
+What still fails (70 of the basics), counted by cause on 2026-12-15: 21
+are error cases that MicroPython or CPython report and hamsh lets pass (a
+wrong keyword or a wrong count of arguments to a built-in, `**` with a
+duplicate key, a positional-only parameter given by name, `del` of a
+cell); 10 skip themselves for a feature left out (descriptors and
+`__set_name__`, `__delattr__` / `__setattr__` hooks, code objects,
+`memoryview`, `int` with a base prefix in odd forms, `slice.indices`,
+`generator.pend_throw`); 16 end in an error of their own, each a
+different one (the walrus in a comprehension's enclosing scope,
+`pow(a, b, None)`, a subclass of `str`, `int` or `tuple` given to
+`bytes`, `bytearray` or `+`, `iter(x).__next__`, a `staticmethod` of an
+operator, a call with a starred argument after a keyword, `continue` in a
+`finally`, `StopIteration` raised inside `yield from`); 23 print another
+value (`range` and `super` reprs, `dir()` and `__dict__` of a class,
+bound-method identity, `bytes % x` and `\u` in bytes, the arguments of
+`throw()`, a CR in source text, `%` formatting corners, the nested
+f-string of Python 3.12, `~True`). No cause is shared by more than three
+tests, so there was no cheap fix for many at once; two were cheap and
+are fixed (`set.difference_update()` and `intersection_update()` with no
+or several arguments). By kind, as before: features left out on
 purpose (below); `memoryview`; classes that inherit from `dict`, `list`,
 `tuple` or `str`; descriptors and `__set_name__`, `__delattr__` /
 `__setattr__` hooks; code objects (`fun.__code__`); the walrus inside a

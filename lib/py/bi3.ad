@@ -1104,11 +1104,21 @@ def py_set_method(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
             op2 = O_SUB_
         elif k == 16:
             op2 = O_XOR_
-        o3: uint32 = _as_set(a1)
-        if o3 == 0:
-            return 0
-        if py_set_inplace(op2, _a(base, 0), o3) == 0:
-            return 0
+        # intersection_update and difference_update take any number of
+        # iterables, none too (2026-12-15: one exactly; without one it was
+        # "'' object is not iterable")
+        q2: uint64 = 1
+        if k == 16:
+            q2 = np - 1
+            if np != 2:
+                return py_raise_c(E_TYPE, "symmetric_difference_update() takes exactly one argument")
+        while q2 < np:
+            o3: uint32 = _as_set(_a(base, q2))
+            if o3 == 0:
+                return 0
+            if py_set_inplace(op2, _a(base, 0), o3) == 0:
+                return 0
+            q2 = q2 + 1
         return V_NONE
     if k == 17:
         f2: int64 = py_dict_find(s, a1)

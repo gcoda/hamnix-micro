@@ -1,4 +1,4 @@
-# 383 of 455 pass on the PC build; tests/pycompat/hostrun.py --check fails if one of these fails
+# 386 of 456 pass on the PC build; tests/pycompat/hostrun.py --check fails if one of these fails
 scripts/p01_hello
 scripts/p02_arith
 scripts/p03_strings
@@ -288,7 +288,9 @@ basics/set_clear
 basics/set_comprehension
 basics/set_containment
 basics/set_copy
+basics/set_difference
 basics/set_discard
+basics/set_intersection
 basics/set_isdisjoint
 basics/set_isfooset
 basics/set_iter
