@@ -1847,6 +1847,14 @@ if [ "$MACHINE" = mps2-an500 ]; then
     python3 -I tests/phone/smspdu.py > $B/phone-pdu.txt 2>&1 \
         && ok "phone: the emulated modem's SMS codec: $(grep -c '^\[pdu\] ok: ' $B/phone-pdu.txt) checks (known PDUs, packing, round trips)" \
         || { bad "phone: the emulated modem's SMS codec ($B/phone-pdu.txt)"; grep FAIL $B/phone-pdu.txt | head -5; }
+    if B=$B/phonehost ADDER=$ADDER bash tests/phone/host.sh > $B/phonehost.log 2>&1; then
+        python3 -I tests/phone/host_test.py $B/phonehost/phonehost --fuzz 1000 > $B/phone-host.txt 2>&1; phrc=$?
+        cat $B/phone-host.txt
+        nph="$(grep -c '^\[phone-host\] ok: ' $B/phone-host.txt)"
+        [ $phrc -eq 0 ] && [ "$nph" = 98 ] && ok "phone: the AT state machine and the SMS codec on the PC: $nph checks" || bad "phone: the AT state machine and the SMS codec on the PC: status $phrc, $nph of 98 checks ok"
+    else
+        bad "phone: the PC build of lib/phone failed ($B/phonehost.log)"; cat $B/phonehost.log
+    fi
 fi
 fi
 echo

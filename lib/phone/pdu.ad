@@ -1,0 +1,597 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- SMS PDUs (3GPP TS 23.040; the alphabets of TS 23.038), for
+# phoned (user/progs/phoned.ad, docs/phone.md).  Text on this side is UTF-8.
+#
+#   pdu_decode(hex, n)       an SMS-DELIVER as the modem gives it after
+#                            +CMGR / +CMGL / +CMT (the service centre's
+#                            address, then the TPDU, in hex): 0, and pd_number,
+#                            pd_time (seconds since 1970 UTC, 0 unknown),
+#                            pd_text / pd_textn (UTF-8), pd_ref / pd_total /
+#                            pd_seq (a part of a longer message: pd_total > 1);
+#                            1: not a message for a person (a status report);
+#                            -1: malformed
+#   pdu_plan(text, n)        how many parts text needs when sent (1..255), or
+#                            -1: not UTF-8; pl_ucs2 says which alphabet
+#   pdu_submit(number, text, n, k, parts, ref, out, cap)
+#                            part k (1..parts) as an SMS-SUBMIT in hex at out:
+#                            its length, pdu_tpdu_len the number +CMGS wants;
+#                            -1: the number has a character that cannot be
+#                            dialled, or out is too small
+#
+# The GSM 7 bit default alphabet with its extension table (the euro sign,
+# brackets, braces ...) is used when every character is in it: 160 characters
+# a message, 153 a part.  Otherwise UCS2 (UTF-16 on the air): 70 units, 67 a
+# part.  A part never ends inside an escape pair or a surrogate pair.  No
+# syscalls, no memory but the tables below: the same code runs on the PC in
+# the tests (tests/phone/host).
+# Written from the specifications; no code taken from anywhere.
+
+PD_TEXT: uint32 = 484               # a part's text: 160 characters of 3 bytes, a NUL
+PD_BIN: uint32 = 184
+
+pd_number: Array[40, uint8]
+pd_text: Array[484, uint8]
+pd_textn: uint32 = 0
+pd_time: uint64 = 0
+pd_ref: uint32 = 0
+pd_total: uint32 = 0
+pd_seq: uint32 = 0
+pd_bin: Array[184, uint8]
+pl_ucs2: uint32 = 0
+pdu_tpdu_len: uint32 = 0
+
+# TS 23.038 6.2.1: the default alphabet (0x1B is the escape to the extension table)
+pd_gsm: Array[128, uint16] = [
+    0x40, 0xA3, 0x24, 0xA5, 0xE8, 0xE9, 0xF9, 0xEC, 0xF2, 0xC7, 0x0A, 0xD8, 0xF8, 0x0D, 0xC5, 0xE5,
+    0x394, 0x5F, 0x3A6, 0x393, 0x39B, 0x3A9, 0x3A0, 0x3A8, 0x3A3, 0x398, 0x39E, 0x1B, 0xC6, 0xE6, 0xDF, 0xC9,
+    0x20, 0x21, 0x22, 0x23, 0xA4, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F,
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F,
+    0xA1, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F,
+    0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0xC4, 0xD6, 0xD1, 0xDC, 0xA7,
+    0xBF, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F,
+    0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0xE4, 0xF6, 0xF1, 0xFC, 0xE0]
+# the extension table: septet, character
+pd_ext: Array[20, uint16] = [0x0A, 0x0C, 0x14, 0x5E, 0x28, 0x7B, 0x29, 0x7D, 0x2F, 0x5C, 0x3C, 0x5B, 0x3D, 0x7E, 0x3E, 0x5D, 0x40, 0x7C, 0x65, 0x20AC]
+
+
+def _hexv(c: uint8) -> int32:
+    if c >= 48 and c <= 57:
+        return cast[int32](c) - 48
+    if c >= 65 and c <= 70:
+        return cast[int32](c) - 55
+    if c >= 97 and c <= 102:
+        return cast[int32](c) - 87
+    return -1
+
+
+# n hex digits at hex into out (cap bytes): the number of bytes, or -1.
+def pdu_hex2bin(hex: Ptr[uint8], n: uint32, out: Ptr[uint8], cap: uint32) -> int32:
+    if (n & 1) != 0 or n / 2 > cap:
+        return -1
+    i: uint32 = 0
+    while i < n:
+        a: int32 = _hexv(hex[i])
+        b: int32 = _hexv(hex[i + 1])
+        if a < 0 or b < 0:
+            return -1
+        out[i / 2] = cast[uint8](a * 16 + b)
+        i = i + 2
+    return cast[int32](n / 2)
+
+
+# The character cp as UTF-8 at out[o[0]..], if it fits below cap (a NUL keeps
+# its place after it): 1, or 0.
+@noinline
+def pdu_utf8_put(out: Ptr[uint8], o: Ptr[uint32], cap: uint32, cp: uint32) -> uint32:
+    p: uint32 = o[0]
+    if cp < 0x80:
+        if p + 2 > cap:
+            return 0
+        out[p] = cast[uint8](cp)
+        o[0] = p + 1
+    elif cp < 0x800:
+        if p + 3 > cap:
+            return 0
+        out[p] = cast[uint8](0xC0 | (cp >> 6))
+        out[p + 1] = cast[uint8](0x80 | (cp & 63))
+        o[0] = p + 2
+    elif cp < 0x10000:
+        if p + 4 > cap:
+            return 0
+        out[p] = cast[uint8](0xE0 | (cp >> 12))
+        out[p + 1] = cast[uint8](0x80 | ((cp >> 6) & 63))
+        out[p + 2] = cast[uint8](0x80 | (cp & 63))
+        o[0] = p + 3
+    else:
+        if p + 5 > cap:
+            return 0
+        out[p] = cast[uint8](0xF0 | (cp >> 18))
+        out[p + 1] = cast[uint8](0x80 | ((cp >> 12) & 63))
+        out[p + 2] = cast[uint8](0x80 | ((cp >> 6) & 63))
+        out[p + 3] = cast[uint8](0x80 | (cp & 63))
+        o[0] = p + 4
+    return 1
+
+
+# The character at s[i[0]] of n bytes of UTF-8; i[0] moves past it.  A byte
+# that is not UTF-8 gives 0xFFFFFFFF (and i[0] moves one byte on).
+@noinline
+def pdu_utf8_get(s: Ptr[uint8], n: uint32, i: Ptr[uint32]) -> uint32:
+    p: uint32 = i[0]
+    c: uint32 = cast[uint32](s[p])
+    i[0] = p + 1
+    if c < 0x80:
+        return c
+    need: uint32 = 0
+    cp: uint32 = 0
+    low: uint32 = 0
+    if c >= 0xC2 and c < 0xE0:
+        need = 1
+        cp = c & 31
+        low = 0x80
+    elif c >= 0xE0 and c < 0xF0:
+        need = 2
+        cp = c & 15
+        low = 0x800
+    elif c >= 0xF0 and c < 0xF5:
+        need = 3
+        cp = c & 7
+        low = 0x10000
+    else:
+        return 0xFFFFFFFF
+    if p + need >= n:
+        return 0xFFFFFFFF
+    k: uint32 = 1
+    while k <= need:
+        b: uint32 = cast[uint32](s[p + k])
+        if (b & 0xC0) != 0x80:
+            return 0xFFFFFFFF
+        cp = (cp << 6) | (b & 63)
+        k = k + 1
+    if cp < low or cp > 0x10FFFF or (cp >= 0xD800 and cp < 0xE000):
+        return 0xFFFFFFFF
+    i[0] = p + 1 + need
+    return cp
+
+
+# The septet of character cp in the default alphabet (0..127), 256 + the
+# septet that follows the escape for one of the extension table, or -1.
+@noinline
+def pdu_gsm_of(cp: uint32) -> int32:
+    if (cp >= 0x41 and cp <= 0x5A) or (cp >= 0x61 and cp <= 0x7A) or (cp >= 0x30 and cp <= 0x39) or cp == 0x20:
+        return cast[int32](cp)
+    i: uint32 = 0
+    while i < 128:
+        if cast[uint32](pd_gsm[i]) == cp and i != 0x1B:
+            return cast[int32](i)
+        i = i + 1
+    i = 0
+    while i < 20:
+        if cast[uint32](pd_ext[i + 1]) == cp:
+            return 256 + cast[int32](pd_ext[i])
+        i = i + 2
+    return -1
+
+
+def _ext_cp(s: uint32) -> uint32:
+    i: uint32 = 0
+    while i < 20:
+        if cast[uint32](pd_ext[i]) == s:
+            return cast[uint32](pd_ext[i + 1])
+        i = i + 2
+    return cast[uint32](pd_gsm[s])              # an escape nobody knows: the plain character
+
+
+# Septet k of the packed septets at d (nd bytes), which begin after `fill` bits.
+@noinline
+def _septet(d: Ptr[uint8], nd: uint32, fill: uint32, k: uint32) -> uint32:
+    bit: uint32 = fill + 7 * k
+    by: uint32 = bit / 8
+    sh: uint32 = bit & 7
+    v: uint32 = 0
+    if by < nd:
+        v = cast[uint32](d[by])
+    if by + 1 < nd:
+        v = v | (cast[uint32](d[by + 1]) << 8)
+    return (v >> sh) & 127
+
+
+# Semi-octets at b: nd digits appended to out at o[0].
+def _digits(b: Ptr[uint8], nd: uint32, out: Ptr[uint8], o: Ptr[uint32], cap: uint32):
+    i: uint32 = 0
+    while i < nd and o[0] + 1 < cap:
+        v: uint32 = cast[uint32](b[i / 2])
+        if (i & 1) != 0:
+            v = v >> 4
+        v = v & 15
+        c: uint8 = cast[uint8](48 + v)
+        if v == 10:
+            c = 42
+        elif v == 11:
+            c = 35
+        elif v > 11:
+            c = cast[uint8](97 + v - 12)
+        out[o[0]] = c
+        o[0] = o[0] + 1
+        i = i + 1
+
+
+def _bcd(v: uint8) -> uint32:
+    return cast[uint32](v & 15) * 10 + cast[uint32](v >> 4)
+
+
+# Days from 1970-01-01 to y-m-d (the civil calendar).
+def _days(y: uint32, m: uint32, d: uint32) -> uint64:
+    yy: uint32 = y
+    if m <= 2:
+        yy = y - 1
+    era: uint32 = yy / 400
+    yoe: uint32 = yy - era * 400
+    mp: uint32 = (m + 9) % 12
+    doy: uint32 = (153 * mp + 2) / 5 + d - 1
+    doe: uint32 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return cast[uint64](era) * 146097 + cast[uint64](doe) - 719468
+
+
+# The service centre's time stamp (7 octets) as seconds since 1970 UTC; 0 when
+# it is no date.
+def pdu_scts(b: Ptr[uint8]) -> uint64:
+    y: uint32 = 2000 + _bcd(b[0])
+    mo: uint32 = _bcd(b[1])
+    d: uint32 = _bcd(b[2])
+    h: uint32 = _bcd(b[3])
+    mi: uint32 = _bcd(b[4])
+    s: uint32 = _bcd(b[5])
+    if mo < 1 or mo > 12 or d < 1 or d > 31 or h > 23 or mi > 59 or s > 59:
+        return 0
+    z: uint32 = cast[uint32](b[6] & 7) * 10 + cast[uint32](b[6] >> 4)       # quarters of an hour
+    t: uint64 = _days(y, mo, d) * 86400 + cast[uint64](h * 3600 + mi * 60 + s)
+    if (b[6] & 8) != 0:
+        return t + cast[uint64](z) * 900
+    if t < cast[uint64](z) * 900:
+        return 0
+    return t - cast[uint64](z) * 900
+
+
+def pdu_decode(hex: Ptr[uint8], n: uint32) -> int32:
+    pd_number[0] = 0
+    pd_text[0] = 0
+    pd_textn = 0
+    pd_time = 0
+    pd_ref = 0
+    pd_total = 0
+    pd_seq = 0
+    r: int32 = pdu_hex2bin(hex, n, &pd_bin[0], PD_BIN)
+    if r < 2:
+        return -1
+    nb: uint32 = cast[uint32](r)
+    i: uint32 = cast[uint32](pd_bin[0]) + 1         # past the service centre's address
+    if i + 2 > nb:
+        return -1
+    fo: uint32 = cast[uint32](pd_bin[i])
+    if (fo & 3) != 0:
+        return 1                                    # a status report, a submit report
+    i = i + 1
+    # the sender: digits, or a name in packed septets
+    nd: uint32 = cast[uint32](pd_bin[i])
+    ton: uint32 = cast[uint32](pd_bin[i + 1])
+    ab: uint32 = (nd + 1) / 2
+    if nd > 20 or i + 2 + ab + 10 > nb:
+        return -1
+    o: Array[1, uint32]
+    o[0] = 0
+    if (ton & 0x70) == 0x50:
+        ns: uint32 = nd * 4 / 7
+        k: uint32 = 0
+        while k < ns:
+            cp: uint32 = cast[uint32](pd_gsm[_septet(&pd_bin[i + 2], ab, 0, k)])
+            if cp == 0x20:
+                cp = 0x5F                           # a field of a line: no blank in it
+            if cp > 0x20 and cp != 0x1B:
+                pdu_utf8_put(&pd_number[0], &o[0], 40, cp)
+            k = k + 1
+    else:
+        if (ton & 0x70) == 0x10:
+            pd_number[0] = 43
+            o[0] = 1
+        _digits(&pd_bin[i + 2], nd, &pd_number[0], &o[0], 40)
+    pd_number[o[0]] = 0
+    if o[0] == 0:
+        pd_number[0] = 63                           # "?": withheld or empty
+        pd_number[1] = 0
+    i = i + 2 + ab
+    dcs: uint32 = cast[uint32](pd_bin[i + 1])
+    pd_time = pdu_scts(&pd_bin[i + 2])
+    i = i + 9
+    udl: uint32 = cast[uint32](pd_bin[i])
+    i = i + 1
+    ud: Ptr[uint8] = &pd_bin[i]
+    un: uint32 = nb - i
+    # the alphabet of the data coding scheme (TS 23.038 section 4)
+    alpha: uint32 = 0                               # 0 GSM, 1 8-bit, 2 UCS2
+    g: uint32 = dcs >> 4
+    if g <= 7:
+        alpha = (dcs >> 2) & 3
+        if alpha == 3:
+            alpha = 0
+    elif g == 14:
+        alpha = 2
+    elif g == 15 and (dcs & 4) != 0:
+        alpha = 1
+    hl: uint32 = 0
+    if (fo & 0x40) != 0:
+        if un == 0:
+            return -1
+        hl = cast[uint32](ud[0]) + 1
+        if hl > un:
+            return -1
+        j: uint32 = 1
+        while j + 1 < hl:
+            iei: uint32 = cast[uint32](ud[j])
+            il: uint32 = cast[uint32](ud[j + 1])
+            if j + 2 + il > hl:
+                break
+            if iei == 0 and il == 3:
+                pd_ref = cast[uint32](ud[j + 2])
+                pd_total = cast[uint32](ud[j + 3])
+                pd_seq = cast[uint32](ud[j + 4])
+            elif iei == 8 and il == 4:
+                pd_ref = (cast[uint32](ud[j + 2]) << 8) | cast[uint32](ud[j + 3])
+                pd_total = cast[uint32](ud[j + 4])
+                pd_seq = cast[uint32](ud[j + 5])
+            j = j + 2 + il
+        if pd_total < 2 or pd_seq < 1 or pd_seq > pd_total:
+            pd_total = 0
+            pd_seq = 0
+    t: Array[1, uint32]
+    t[0] = 0
+    if alpha == 0:
+        fill: uint32 = 0
+        if hl != 0:
+            fill = (7 - (hl * 8) % 7) % 7
+        hs: uint32 = (hl * 8 + fill) / 7
+        q: uint32 = 0
+        while hs + q < udl:
+            if (fill + 7 * q + 7 + 7) / 8 > un - hl:
+                break                               # the data ends before UDL says
+            s: uint32 = _septet(&ud[hl], un - hl, fill, q)
+            q = q + 1
+            c2: uint32 = cast[uint32](pd_gsm[s])
+            if s == 0x1B:
+                if hs + q >= udl:
+                    break
+                c2 = _ext_cp(_septet(&ud[hl], un - hl, fill, q))
+                q = q + 1
+            if pdu_utf8_put(&pd_text[0], &t[0], PD_TEXT, c2) == 0:
+                break
+    elif alpha == 2:
+        e: uint32 = udl
+        if e > un:
+            e = un
+        p: uint32 = hl
+        while p + 1 < e:
+            u: uint32 = (cast[uint32](ud[p]) << 8) | cast[uint32](ud[p + 1])
+            p = p + 2
+            if u >= 0xD800 and u < 0xDC00 and p + 1 < e:
+                lo: uint32 = (cast[uint32](ud[p]) << 8) | cast[uint32](ud[p + 1])
+                if lo >= 0xDC00 and lo < 0xE000:
+                    u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+                    p = p + 2
+            if u >= 0xD800 and u < 0xE000:
+                u = 0xFFFD                          # half a pair (the other half in another part)
+            if pdu_utf8_put(&pd_text[0], &t[0], PD_TEXT, u) == 0:
+                break
+    else:
+        e2: uint32 = udl
+        if e2 > un:
+            e2 = un
+        p2: uint32 = hl
+        while p2 < e2:
+            if pdu_utf8_put(&pd_text[0], &t[0], PD_TEXT, cast[uint32](ud[p2])) == 0:
+                break
+            p2 = p2 + 1
+    pd_text[t[0]] = 0
+    pd_textn = t[0]
+    return 0
+
+
+# How many units character cp takes on the air: septets (ucs2 == 0; the
+# caller knows every character is in the alphabet) or UTF-16 units.
+@noinline
+def _units(cp: uint32, ucs2: uint32) -> uint32:
+    if ucs2 != 0:
+        if cp >= 0x10000:
+            return 2
+        return 1
+    if pdu_gsm_of(cp) >= 256:
+        return 2
+    return 1
+
+
+def pdu_plan(text: Ptr[uint8], n: uint32) -> int32:
+    i: Array[1, uint32]
+    i[0] = 0
+    pl_ucs2 = 0
+    while i[0] < n:
+        cp: uint32 = pdu_utf8_get(text, n, &i[0])
+        if cp == 0xFFFFFFFF:
+            return -1
+        if pdu_gsm_of(cp) < 0:
+            pl_ucs2 = 1
+    one: uint32 = 160
+    room: uint32 = 153
+    if pl_ucs2 != 0:
+        one = 70
+        room = 67
+    total: uint32 = 0
+    parts: uint32 = 1
+    used: uint32 = 0
+    i[0] = 0
+    while i[0] < n:
+        u: uint32 = _units(pdu_utf8_get(text, n, &i[0]), pl_ucs2)
+        total = total + u
+        if used + u > room:
+            parts = parts + 1
+            used = 0
+        used = used + u
+    if total <= one:
+        return 1
+    if parts > 255:
+        return -1
+    return cast[int32](parts)
+
+
+@noinline
+def _hx(out: Ptr[uint8], o: Ptr[uint32], v: uint32):
+    d: Ptr[uint8] = "0123456789ABCDEF"
+    out[o[0]] = d[(v >> 4) & 15]
+    out[o[0] + 1] = d[v & 15]
+    o[0] = o[0] + 2
+
+
+def pdu_submit(number: Ptr[uint8], text: Ptr[uint8], n: uint32, k: uint32, parts: uint32, ref: uint32, out: Ptr[uint8], cap: uint32) -> int32:
+    b: Ptr[uint8] = &pd_bin[0]
+    w: uint32 = 0
+    b[0] = 0                                        # the service centre: the SIM's
+    fo: uint32 = 0x01
+    if parts > 1:
+        fo = 0x41
+    b[1] = cast[uint8](fo)
+    b[2] = 0                                        # the message reference: the modem's
+    # the destination
+    ni: uint32 = 0
+    ton: uint32 = 0x81
+    if number[0] == 43:
+        ton = 0x91
+        ni = 1
+    nd: uint32 = 0
+    w = 5
+    while number[ni] != 0:
+        c: uint32 = cast[uint32](number[ni])
+        v: uint32 = 0
+        if c >= 48 and c <= 57:
+            v = c - 48
+        elif c == 42:
+            v = 10
+        elif c == 35:
+            v = 11
+        else:
+            return -1
+        if nd >= 20:
+            return -1
+        if (nd & 1) == 0:
+            b[w] = cast[uint8](0xF0 | v)
+        else:
+            b[w] = cast[uint8]((cast[uint32](b[w]) & 15) | (v << 4))
+            w = w + 1
+        nd = nd + 1
+        ni = ni + 1
+    if nd == 0:
+        return -1
+    if (nd & 1) != 0:
+        w = w + 1
+    b[3] = cast[uint8](nd)
+    b[4] = cast[uint8](ton)
+    b[w] = 0                                        # protocol identifier
+    dcs: uint32 = 0
+    one: uint32 = 160
+    room: uint32 = 153
+    if pl_ucs2 != 0:
+        dcs = 8
+        one = 70
+        room = 67
+    if parts <= 1:
+        room = one
+    b[w + 1] = cast[uint8](dcs)
+    udl_at: uint32 = w + 2
+    w = w + 3
+    hl: uint32 = 0
+    if parts > 1:
+        b[w] = 5
+        b[w + 1] = 0
+        b[w + 2] = 3
+        b[w + 3] = cast[uint8](ref)
+        b[w + 4] = cast[uint8](parts)
+        b[w + 5] = cast[uint8](k)
+        hl = 6
+        w = w + 6
+    # the text of part k: characters are counted off from the start
+    i: Array[1, uint32]
+    i[0] = 0
+    part: uint32 = 1
+    used: uint32 = 0
+    acc: uint32 = 0                                 # septets: bits not yet written
+    nacc: uint32 = 0
+    if hl != 0 and pl_ucs2 == 0:
+        nacc = (7 - (hl * 8) % 7) % 7               # fill bits: the text starts on a septet boundary
+    units: uint32 = 0
+    while i[0] < n:
+        cp: uint32 = pdu_utf8_get(text, n, &i[0])
+        if cp == 0xFFFFFFFF:
+            return -1
+        u: uint32 = _units(cp, pl_ucs2)
+        if used + u > room:
+            part = part + 1
+            used = 0
+        used = used + u
+        if part > k:
+            break
+        if part < k:
+            continue
+        units = units + u
+        if w + 6 > PD_BIN:
+            return -1
+        if pl_ucs2 != 0:
+            if cp >= 0x10000:
+                cp = cp - 0x10000
+                hi: uint32 = 0xD800 + (cp >> 10)
+                lo: uint32 = 0xDC00 + (cp & 0x3FF)
+                b[w] = cast[uint8](hi >> 8)
+                b[w + 1] = cast[uint8](hi)
+                b[w + 2] = cast[uint8](lo >> 8)
+                b[w + 3] = cast[uint8](lo)
+                w = w + 4
+            else:
+                b[w] = cast[uint8](cp >> 8)
+                b[w + 1] = cast[uint8](cp)
+                w = w + 2
+        else:
+            gs: int32 = pdu_gsm_of(cp)
+            if gs >= 256:
+                acc = acc | (0x1B << nacc)
+                nacc = nacc + 7
+                while nacc >= 8:
+                    b[w] = cast[uint8](acc)
+                    w = w + 1
+                    acc = acc >> 8
+                    nacc = nacc - 8
+                gs = gs - 256
+            acc = acc | (cast[uint32](gs) << nacc)
+            nacc = nacc + 7
+            while nacc >= 8:
+                b[w] = cast[uint8](acc)
+                w = w + 1
+                acc = acc >> 8
+                nacc = nacc - 8
+    if pl_ucs2 == 0:
+        if nacc != 0 and (units != 0 or hl == 0):
+            b[w] = cast[uint8](acc)
+            w = w + 1
+        fb: uint32 = 0
+        if hl != 0:
+            fb = (7 - (hl * 8) % 7) % 7
+        b[udl_at] = cast[uint8]((hl * 8 + fb) / 7 + units)
+    else:
+        b[udl_at] = cast[uint8](hl + units * 2)
+    pdu_tpdu_len = w - 1
+    if w * 2 + 1 > cap:
+        return -1
+    o: Array[1, uint32]
+    o[0] = 0
+    j: uint32 = 0
+    while j < w:
+        _hx(out, &o[0], cast[uint32](b[j]))
+        j = j + 1
+    out[o[0]] = 0
+    return cast[int32](o[0])
