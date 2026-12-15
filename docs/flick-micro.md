@@ -254,6 +254,19 @@ again on a new row for every key). The second shell costs its data and stack onl
 place from flash on the Teensy (the serial shell's block is 160 KB at the
 prompt, `tests/imxrt/t41mem.sh`).
 
+**Many colours.** A row is one op for every run of one colour, and
+`/dev/draw` takes 256 ops and 8 KB for the whole screen (section 2): 34
+rows of 26 runs are 884. Until 2026-12-15 such a list was cut where it was
+full: the rows from the eleventh on were not drawn and neither was the
+on-screen keyboard, whose ops come after the terminal's (seen in the
+emulator, not reported from the board). Now the terminal counts what its
+rows want before it draws (`term_draw`, `tm_budget`: 190 ops, 125 with the
+keyboard up, 60 in a card) and, when that is too much, draws the rows with
+the most runs plain, one op each in the terminal's own colour: those with
+more than 16 runs, then 8, 4, 2, 1, until it fits. Every row stays
+readable; the busiest lose their colours while they are on the screen. A
+coloured `ls` (a few runs a row) is not touched.
+
 **Several terminals** (David, 2026-12-12): the Terminal's tile starts a new
 one each time, up to six (three until 2026-12-14), each with its own hamsh,
 grid, card and title ("Terminal", "Terminal 2" ... "Terminal 6": the number

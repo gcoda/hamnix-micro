@@ -35,7 +35,7 @@
 #                                  /dev/draw refuses them; both for tests)
 
 from lib.flick.sb import sb_reset, sb_buf, sb_n, sb_full, sb_xform, sb_sc, op_clip, op_fill, op_filla, op_rfill, op_rfilla, op_stroke, op_line, op_text, op_textn, op_textc, op_big, op_bigc, op_icon, put_u, put_s, put_hms, slen
-from lib.flick.term import term_rows, term_start, term_poll, term_key, term_draw, term_stop, term_reap, term_running, term_lastline, term_feeds, term_type, tm_ofd, tm_status, tm_dirty, tm_pid, tm_req, tm_req_new, term_init, term_use, term_free, term_running_at, TM_MAX
+from lib.flick.term import term_rows, term_start, term_poll, term_key, term_draw, term_stop, term_reap, term_running, term_lastline, term_feeds, term_type, tm_ofd, tm_status, tm_dirty, tm_pid, tm_req, tm_req_new, term_init, term_use, term_free, term_running_at, TM_MAX, tm_budget
 from lib.flick.osk import osk_init, osk_reset, osk_hit, osk_press, osk_draw, osk_set_down, osk_down, KB_Y
 from lib.flick.music import mu_scan, mu_refresh, mu_draw, mu_tap, mu_key, mu_sub, mu_stop, mu_toggle, mu_next, mu_active, mu_playing, mu_title, mu_note, mu_note_new, mu_yield, mu_open
 from lib.flick.books import bk_scan, bk_refresh, bk_draw, bk_tap, bk_key, bk_sub, bk_stop, bk_toggle, bk_skip, bk_active, bk_playing, bk_title, bk_chtitle, bk_note, bk_note_new, bk_yield, bk_minute
@@ -877,6 +877,14 @@ def card_dist(i: uint32) -> int32:
 # What app a draws in its window, at (x0, y0) (or scaled, sb_xform).
 def app_draw(a: uint32, x0: int32, y0: int32, focus: uint32):
     if a == A_TERM:
+        # the ops its rows may take: what 256 ops and 8 KB leave beside the
+        # bar, the rows' own characters and the keyboard (89 ops, 2.7 KB);
+        # in a card, a share of the cards' list
+        tm_budget = 190
+        if sb_sc != 0:
+            tm_budget = 60
+        elif osk_shown() != 0:
+            tm_budget = 125
         term_draw(x0 + 1, y0 + 2, focus)
         if tm_ofd < 0 and tm_pid <= 0:
             op_rfilla(x0 + 40, y0 + 180, 240, 60, 12, C_SURF, 230)

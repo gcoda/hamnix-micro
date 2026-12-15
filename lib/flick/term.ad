@@ -663,14 +663,90 @@ def term_feeds(s: Ptr[uint8]):
         i = i + 1
 
 
+# The ops row r wants: its background runs and its text runs.
+def _row_ops(r: uint32) -> uint32:
+    base: uint32 = r * TERM_COLS
+    n: uint32 = 0
+    c: uint32 = 0
+    while c < TERM_COLS:
+        bg: uint32 = (cast[uint32](tm_at[base + c]) >> 4) & 15
+        if bg == 0:
+            c = c + 1
+            continue
+        while c < TERM_COLS and ((cast[uint32](tm_at[base + c]) >> 4) & 15) == bg:
+            c = c + 1
+        n = n + 1
+    c = 0
+    while c < TERM_COLS:
+        if tm_ch[base + c] == 32:
+            c = c + 1
+            continue
+        fg: uint32 = cast[uint32](tm_at[base + c]) & 15
+        e2: uint32 = c + 1
+        last: uint32 = c + 1
+        while e2 < TERM_COLS:
+            if tm_ch[base + e2] != 32:
+                if (cast[uint32](tm_at[base + e2]) & 15) != fg:
+                    break
+                last = e2 + 1
+            e2 = e2 + 1
+        n = n + 1
+        c = last
+    return n
+
+
+# The ops the grid may take (flick sets it: what /dev/draw's 256 ops and 8
+# KB leave beside the bar and the on-screen keyboard).
+tm_budget: uint32 = 190
+
+
 # The grid as ops at (x0, y0): background runs, then text runs (a run is
 # the cells of one colour; blanks join any run), then the cursor.
+#
+# A screen of many colours wants more ops than /dev/draw takes (34 rows of
+# 26 runs: 884): until 2026-12-15 the list was then cut where it was full,
+# the rows from the eleventh on were not drawn, and neither was the
+# on-screen keyboard, whose ops come after the terminal's.  Now the rows
+# are counted first, and when they want more than tm_budget the rows with
+# the most runs are drawn plain (one op, the text in the terminal's own
+# colour, no backgrounds): those with more than 16 runs, then 8, 4, 2, 1,
+# until the grid fits.  Everything stays readable; the busiest rows lose
+# their colours.
 def term_draw(x0: int32, y0: int32, focus: uint32):
+    lim: uint32 = 255
+    tot: uint32 = 0
     r: uint32 = 0
+    while r < tm_rows:
+        tot = tot + _row_ops(r)
+        r = r + 1
+    if tot > tm_budget:
+        lim = 32
+        while tot > tm_budget and lim > 1:
+            lim = lim / 2
+            tot = 0
+            r = 0
+            while r < tm_rows:
+                n: uint32 = _row_ops(r)
+                if n > lim:
+                    n = 1
+                tot = tot + n
+                r = r + 1
+    r = 0
     while r < tm_rows:
         base: uint32 = r * TERM_COLS
         yy: int32 = y0 + cast[int32](r * 13)
         c: uint32 = 0
+        if lim < 255 and _row_ops(r) > lim:
+            # plain: from its first character to its last
+            while c < TERM_COLS and tm_ch[base + c] == 32:
+                c = c + 1
+            pe: uint32 = TERM_COLS
+            while pe > c and tm_ch[base + pe - 1] == 32:
+                pe = pe - 1
+            if pe > c:
+                op_textn(x0 + cast[int32](c * 6), yy, &tm_ch[base + c], pe - c, tm_pal[TM_DEF])
+            r = r + 1
+            continue
         while c < TERM_COLS:
             bg: uint32 = (cast[uint32](tm_at[base + c]) >> 4) & 15
             if bg == 0:
