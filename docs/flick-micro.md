@@ -170,8 +170,8 @@ rasterizing is not where the time goes:
 
 **Decision: bands, no frame buffer.** The damage is what costs, so the
 shell keeps it small: the display list is diffed op by op (common head and
-tail, so inserting or removing one op only damages that op), up to four
-damage rectangles are kept and only they are re-rasterized and sent. A
+tail, so inserting or removing one op only damages that op), up to eight
+damage rectangles (four until 2026-12-15: section 8) are kept and only they are re-rasterized and sent. A
 frame buffer in PSRAM stays an option for an image-heavy app; nothing here
 depends on it. *Measured*: section 8.
 
@@ -942,8 +942,8 @@ What a step sends to the panel (`/dev/draw/ctl`'s pixel counter; SPI time at
 | one second on home: the clock and free memory in the bar | 858 | 0.9 ms |
 | one second in the Clock app: one digit (36 x 78) and the bar's clock (two digits with the tens: 6,162; at a minute 11,778) | 3,354 | 3.6 ms |
 | one second in the System app: the rows that changed (uptime; frames, pixels, last frame; at times the memory's) and the bar | 3,400 to 5,200 | 3.6 to 5.5 ms |
-| one second in the notifications, one note: its age and the bar's clock (six notes: 10,593, 11 ms: more changes than the four damage rectangles, so ages are sent with what lies between them) | 1,170 | 1.2 ms |
-| one second in the open apps, System's card in the middle and the Clock's beside it (the changes are more than the four damage rectangles: some are sent as one) | 10,000 to 12,200 | 11 to 13 ms |
+| one second in the notifications, one note: its age and the bar's clock (six notes: 3,822, 4.1 ms, the six ages and the clock, since `/dev/draw` keeps eight damage rectangles, 2026-12-15; with four it was 9,996, 10.7 ms: the ages were sent with what lies between them) | 1,170 | 1.2 ms |
+| one second in the open apps, System's card in the middle and the Clock's beside it (the changed lines of a card lie close together and are sent as one rectangle; eight damage rectangles instead of four change nothing here) | 10,000 to 12,200 | 11 to 13 ms |
 | one step of the edge-swipe pill | 2,992 | 3.2 ms |
 | home to notifications | 125,058 | 133 ms |
 | home to the terminal (with the on-screen keyboard) | about 158,000 | 169 ms |

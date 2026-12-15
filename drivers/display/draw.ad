@@ -110,7 +110,7 @@ extern "C" def hmicro_icon_bits_of(i: uint32) -> Ptr[uint8]
 DRAW_TEXT: uint32 = 8192            # bytes of display list text
 DRAW_OPS: uint32 = 256
 DRAW_BAND: uint32 = 16              # rows a band
-DRAW_RECTS: uint32 = 4              # damage rectangles
+DRAW_RECTS: uint32 = 8              # damage rectangles
 DRAW_FILL: uint32 = 1
 DRAW_STROKE: uint32 = 2
 DRAW_TEXTOP: uint32 = 3
@@ -170,7 +170,7 @@ dr_last_rects: uint32 = 0
 dr_err_line: uint32 = 0
 dr_err_many: uint32 = 0             # ... it is an op past DRAW_OPS
 dr_errmsg: Array[48, uint8]         # dt_fail keeps a pointer: not on the stack
-dr_dmg: Array[4, Box]
+dr_dmg: Array[8, Box]
 dr_ndmg: uint32 = 0
 dr_timeout: uint64 = 0              # ms a read of event waits; 0: for ever
 # The screen's power (draw_screen): on, dimmed, or off (backlight off, the
