@@ -25,6 +25,9 @@
 #  14. Hamnix Micro on the PC: tools/hamnix started as a user starts it
 #  15. adderc, the compiler on the device: programs compiled at the shell run
 #      and match the normal toolchain's (tests/adderc/run.sh)
+#  16. the phone (docs/phone.md): phoned's AT state machine and SMS codec on
+#      the PC against the emulated modem (scenarios, fuzz), then phoned in
+#      the system with the modem on a UART
 # Exit status is non-zero if anything fails.  Every check is counted: a check
 # that does not run makes the count wrong, which is a failure.
 set -uo pipefail
@@ -41,7 +44,7 @@ OBJCOPY="${OBJCOPY:-llvm-objcopy}"
 B="${HMICRO_B:-build}"
 MACHINE="${HMICRO_MACHINE:-mps2-an500}"
 XP="${HMICRO_XP:-60}"
-ONLY="${HMICRO_ONLY:-1 2 3 4 5 6 7 8 9 10 11 12 13 14 15}"
+ONLY="${HMICRO_ONLY:-1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16}"
 want() { case " $ONLY " in *" $1 "*) return 0;; esac; return 1; }
 # An image ends its run by printing "[hmicro] exit status N" and requesting a
 # system reset; -no-reboot turns the reset into the end of the emulator run.
@@ -1832,6 +1835,19 @@ ADDER=$ADDER bash tests/adderc/run.sh $akind > $B/adderc-test.log 2>&1; arc=$?
 grep -E 'FAIL|PASS' $B/adderc-test.log | head -20
 nadc="$(grep -c ' ok: ' $B/adderc-test.log)"
 [ $arc -eq 0 ] && ok "adderc: $nadc checks (tests/adderc/run.sh $akind)" || bad "adderc: status $arc, $nadc checks ok ($B/adderc-test.log)"
+fi
+if want 16; then
+echo "[test] === 16. the phone (docs/phone.md): phoned, its AT state machine and SMS codec, against an emulated modem (tests/phone)"
+# The emulated modem's own codec (tests/phone/smspdu.py) against known PDUs;
+# then lib/phone compiled for the PC (tests/phone/host.sh) with the modem at
+# its other end in a time of the test's own: the codec against the PC's, the
+# scenarios, 1000 fuzzed runs.  The M7 board's run only: nothing of it is
+# the board's.
+if [ "$MACHINE" = mps2-an500 ]; then
+    python3 -I tests/phone/smspdu.py > $B/phone-pdu.txt 2>&1 \
+        && ok "phone: the emulated modem's SMS codec: $(grep -c '^\[pdu\] ok: ' $B/phone-pdu.txt) checks (known PDUs, packing, round trips)" \
+        || { bad "phone: the emulated modem's SMS codec ($B/phone-pdu.txt)"; grep FAIL $B/phone-pdu.txt | head -5; }
+fi
 fi
 echo
 if [ $fails -eq 0 ]; then echo "[test] ALL TESTS PASSED"; exit 0; fi

@@ -1,0 +1,964 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+"""An emulated LTE modem for the phone tests (docs/phone.md).
+
+It speaks the AT commands of 3GPP TS 27.007 (calls, registration, clock,
+battery) and TS 27.005 (SMS, text and PDU mode) that the SIMCom SIM7600
+family and Quectel's EG25-G share, on a byte stream: a QEMU serial port
+(a Unix socket), or, in the tests of the AT engine on the PC, straight
+into the engine.  The few vendor commands the phone software uses are in
+PROFILES, one table a vendor, so the chosen module's quirks go in one
+place.  It is no radio: calls and messages come from a script.
+
+    modem.py --unix PATH [--listen] [--profile simcom] [--ctl FIFO] [--log FILE]
+
+--ctl names a FIFO (made if missing) that takes one scenario command a
+line (below; stdin takes them too when it is a terminal or --stdin is
+given); --log gets a line for everything the phone side did ("dial N",
+"answer", "hangup", "sent NUMBER TEXT", "cmd AT...").
+
+Scenario commands (Modem.command):
+    ring NUMBER             an incoming call (no number: withheld)
+    remote hangup           the other side ends the call, or stops ringing
+    remote alerting|answer|busy|noanswer     the progress of an outgoing call
+    auto MS|off             an outgoing call alerts after MS and is answered after 2 MS
+    sms NUMBER TEXT         an incoming message (\\n \\\\ \\uXXXX escapes); in as many parts as it needs
+    smsparts ORDER NUMBER TEXT   the same, its parts in ORDER ("2,1,3": a late first part)
+    smsraw HEX              an incoming message, the PDU given
+    urc LINE                any unsolicited line
+    garbage HEX             raw bytes
+    reset                   the modem restarts: banner, echo on, settings gone
+    off / on                power lost / back (silent, then the banner)
+    sim absent|ready|pin    the SIM
+    reg STAT [OPERATOR]     registration (0 none, 1 home, 2 searching, 3 denied, 5 roaming)
+    signal N                +CSQ's value (0..31, 99)
+    battery PCT MV
+    slow MS                 every answer MS late
+    drop N                  the next N command lines are not answered
+    fragment on|off         output a byte at a time
+    fuzz SEED PER_MILLE     unsolicited lines and noise between the lines of answers
+    smsfail N               the next N +CMGS fail (+CMS ERROR: 500)
+    ims 0|1                 VoLTE registered or not (vendor commands)
+    profile NAME            generic, simcom, quectel
+    quit
+
+Written from the specifications and the vendors' AT manuals as cited in
+docs/phone.md; no code taken from anywhere."""
+import argparse
+import datetime
+import heapq
+import os
+import random
+import select
+import socket
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import smspdu  # noqa: E402
+
+# What differs by vendor.  Everything here is to be confirmed against the
+# real module (docs/phone.md, "What the real modem must confirm").
+PROFILES = {
+    "generic": {
+        "ati": ["Emulated Modem", "HM-AT1", "Revision: 0.1"],
+        "banner": ["RDY"],
+        "cbc": "std",                   # +CBC: bcs,bcl,mV
+        "vendor": {},
+        "call_urc": False,
+        "poweroff": None,
+    },
+    # SIMCom SIM7600 family (SIM7500_SIM7600 Series AT Command Manual)
+    "simcom": {
+        "ati": ["Manufacturer: SIMCOM INCORPORATED", "Model: SIMCOM_SIM7600G-H", "Revision: SIM7600M22_V2.0.1", "IMEI: 867584030000000", "+GCAP: +CGSM"],
+        "banner": ["RDY", "+CPIN: READY", "SMS DONE", "PB DONE"],
+        "cbc": "volts",                 # +CBC: 3.950V
+        "vendor": {"+CPCMREG": 0, "+CSDVC": 1, "+CNMP": 2, "+CSCLK": 0, "+CLVL": 4},
+        "call_urc": True,               # VOICE CALL: BEGIN / VOICE CALL: END: 000012
+        "poweroff": "+CPOF",
+    },
+    # Quectel EG25-G (EC2x&EG9x&EG2x-G&EM05 Series AT Commands Manual)
+    "quectel": {
+        "ati": ["Quectel", "EG25", "Revision: EG25GGBR07A08M2G"],
+        "banner": ["RDY"],
+        "cbc": "std",
+        "vendor": {"+QDAI": "1,0,0,1,0,0,1,1", "+QSCLK": 0, "+QAUDMOD": 0},
+        "call_urc": False,
+        "poweroff": "+QPOWD",
+    },
+}
+NOISE_URCS = ["+CGEV: NW DETACH", "*PSUTTZ: 26,12,14,16,30,00,\"-28\",0", "+QIND: \"csq\",20,99", "+CTZV: -28", "+CIEV: 2,3", "+CGREG: 1"]
+
+
+def esc(text):
+    return text.replace("\\", "\\\\").replace("\n", "\\n")
+
+
+def unesc(s):
+    out, i = [], 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s):
+            n = s[i + 1]
+            if n == "n":
+                out.append("\n")
+                i += 2
+                continue
+            if n == "u" and i + 5 < len(s) + 0:
+                out.append(chr(int(s[i + 2:i + 6], 16)))
+                i += 6
+                continue
+            if n == "U":
+                out.append(chr(int(s[i + 2:i + 10], 16)))
+                i += 10
+                continue
+            out.append(n)
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+class Call:
+    def __init__(self, idx, direction, stat, number):
+        self.idx, self.dir, self.stat, self.number = idx, direction, stat, number
+        self.t0 = 0.0
+
+
+class Modem:
+    def __init__(self, send, profile="generic", log=None, ring_every=3.0):
+        self.send_raw = send
+        self.logf = log
+        self.events = []                # everything the phone side did, as the log's lines
+        self.now = 0.0
+        self.q = []                     # (due, seq, fn)
+        self.seq = 0
+        self.ring_every = ring_every
+        self.profile_name = profile
+        self.p = PROFILES[profile]
+        self.powered = True
+        self.sim = "ready"
+        self.pin = "1234"
+        self.stat = 1
+        self.operator = "T-Mobile"
+        self.act = 7
+        self.csq = 20
+        self.batt = (87, 3950)
+        self.ims = 1
+        self.clock_off = 0.0            # +CCLK = host clock + this (seconds), or fixed below
+        self.fixed_clock = datetime.datetime(2026, 12, 14, 9, 30, 0)
+        self.tz = -28
+        self.store = {}                 # index -> [stat, pdu bytes]
+        self.sent = []                  # (number, text) of every message sent, whole
+        self.parts = {}                 # (number, ref) -> {seq: text}
+        self.mr = 0
+        self.ref = 40
+        self.calls = []
+        self.slow = 0.0
+        self.drop = 0
+        self.fragment = False
+        self.fuzz = None
+        self.fuzz_rate = 0
+        self.smsfail = 0
+        self.auto = None
+        self.ncmd = 0
+        self.answer_due = 0.0           # a late answer is on its way until then
+        self.gen = 0                    # restarts
+        self.reset_settings()
+        self.buf = bytearray()
+        self.entry = None               # (kind, arg) while a +CMGS body is typed
+
+    # ---- settings a restart loses
+    def reset_settings(self):
+        self.echo = True
+        self.cmee = 0
+        self.cmgf = 0
+        self.cnmi = [0, 0, 0, 0, 0]
+        self.clip = 0
+        self.creg = 0
+        self.cereg = 0
+        self.cscs = "GSM"
+        self.mute = 0
+        self.cfun = 1
+        self.cops_fmt = 0
+        self.vend = dict(self.p["vendor"])
+
+    # ---- time
+    def at(self, delay, fn):
+        self.seq += 1
+        heapq.heappush(self.q, (self.now + delay, self.seq, fn))
+
+    def advance(self, now):
+        """Run what is due up to `now` (seconds)."""
+        while self.q and self.q[0][0] <= now:
+            due, _, fn = heapq.heappop(self.q)
+            self.now = max(self.now, due)
+            fn()
+        self.now = max(self.now, now)
+
+    def next_due(self):
+        return self.q[0][0] if self.q else None
+
+    # ---- output
+    def log(self, line):
+        self.events.append(line)
+        if self.logf:
+            self.logf.write(line + "\n")
+            self.logf.flush()
+
+    def raw(self, data):
+        if not self.powered:
+            return
+        if self.fragment:
+            for i in range(len(data)):
+                self.send_raw(data[i:i + 1])
+        else:
+            self.send_raw(data)
+
+    def line(self, text):
+        self.raw(b"\r\n" + text.encode("latin-1", "replace") + b"\r\n")
+
+    def urc(self, text):
+        """An unsolicited line: now (they come between the lines of an answer, never inside one)."""
+        self.line(text)
+
+    def noise(self):
+        if self.fuzz is None or self.fuzz.randrange(1000) >= self.fuzz_rate:
+            return
+        k = self.fuzz.randrange(4)
+        if k == 0:
+            self.line(self.fuzz.choice(NOISE_URCS))
+        elif k == 1:
+            self.raw(bytes(self.fuzz.choice(b"~#$%&*!?^0123456789\x00\xff\x80") for _ in range(self.fuzz.randrange(1, 12))))
+        elif k == 2:
+            self.raw(b"\r\n")
+        else:
+            self.line("+CREG: %d" % self.stat) if self.creg else self.line("+CGEV: ME PDN ACT 1")
+
+    def answer(self, lines, final="OK"):
+        """The information lines and the final result of a command."""
+        for ln in lines:
+            self.noise()
+            self.line(ln)
+        self.noise()
+        if final is not None:
+            self.line(final)
+        self.noise()
+
+    def err(self, cme=None, cms=None):
+        if cms is not None:
+            return "+CMS ERROR: %d" % cms if self.cmee else "ERROR"
+        if cme is not None and self.cmee:
+            return "+CME ERROR: %d" % cme
+        return "ERROR"
+
+    # ---- input from the phone side
+    def feed(self, data):
+        if not self.powered:
+            return
+        for b in data:
+            if self.entry is not None:
+                if self.echo:
+                    self.raw(bytes([b]))
+                if b == 0x1A:
+                    kind, arg = self.entry
+                    self.entry = None
+                    body = bytes(self.buf)
+                    self.buf = bytearray()
+                    self.later(lambda k=kind, a=arg, bd=body: self.sms_body(k, a, bd))
+                elif b == 0x1B:
+                    self.entry = None
+                    self.buf = bytearray()
+                    self.answer([], "OK")
+                else:
+                    self.buf.append(b)
+                continue
+            if self.echo:
+                self.raw(bytes([b]))
+            if b == 13:
+                ln = self.buf.decode("latin-1").strip()
+                self.buf = bytearray()
+                if ln:
+                    self.later(lambda x=ln: self.command_line(x))
+            elif b == 10:
+                pass
+            elif b == 8:
+                del self.buf[-1:]
+            else:
+                self.buf.append(b)
+                if len(self.buf) > 600:
+                    self.buf = bytearray()
+
+    def later(self, fn):
+        """A command is worked on `slow` after it came (and in the order they came)."""
+        if self.slow or self.answer_due > self.now:
+            self.answer_due = max(self.answer_due, self.now + self.slow)
+            g = self.gen
+            self.at(self.answer_due - self.now, lambda: fn() if g == self.gen else None)     # (a restart forgets it)
+        else:
+            fn()
+
+    def command_line(self, ln):
+        self.ncmd += 1
+        self.log("cmd " + ln)
+        if self.drop > 0:
+            self.drop -= 1
+            return
+        u = ln.upper()
+        if not u.startswith("AT"):
+            self.answer([], "ERROR")
+            return
+        rest = ln[2:]
+        lines = []
+        final = "OK"
+        while rest:
+            if rest[0] == ";":
+                rest = rest[1:]
+                continue
+            if rest[0] in "+*^$":
+                j = rest.find(";")
+                # a string may hold a ';'
+                k, inq = 0, False
+                j = len(rest)
+                while k < len(rest):
+                    if rest[k] == '"':
+                        inq = not inq
+                    elif rest[k] == ";" and not inq:
+                        j = k
+                        break
+                    k += 1
+                cmd, rest = rest[:j], rest[j + 1:]
+                r = self.extended(cmd, lines)
+            elif rest[0].upper() == "D":
+                r = self.dial(rest[1:])
+                rest = ""
+            else:
+                j = 1
+                if rest[0] == "&" and len(rest) > 1:
+                    j = 2
+                while j < len(rest) and rest[j].isdigit():
+                    j += 1
+                cmd, rest = rest[:j], rest[j:]
+                r = self.basic(cmd.upper(), lines)
+            if r == "PROMPT":
+                return
+            if r == "SILENT":
+                return
+            if r is not None:
+                final = r
+                break
+        self.answer(lines, final)
+
+    def basic(self, c, lines):
+        n = int(c[1:]) if c[1:].isdigit() else 0
+        if c[0] == "E":
+            self.echo = n != 0
+        elif c[0] in "VQXSL M":
+            pass
+        elif c[0] == "Z" or c[:2] == "&F":
+            self.reset_settings()
+        elif c[0] == "&":
+            pass
+        elif c[0] == "I":
+            lines += self.p["ati"]
+        elif c[0] == "A":
+            return self.answer_call()
+        elif c[0] == "H":
+            self.hangup_all("hangup")
+        else:
+            return "ERROR"
+        return None
+
+    def split(self, s):
+        out, cur, inq = [], "", False
+        for ch in s:
+            if ch == '"':
+                inq = not inq
+                cur += ch
+            elif ch == "," and not inq:
+                out.append(cur)
+                cur = ""
+            else:
+                cur += ch
+        out.append(cur)
+        return [x.strip() for x in out]
+
+    def extended(self, cmd, lines):
+        name, op, arg = cmd, "", ""
+        for i, ch in enumerate(cmd):
+            if ch in "=?":
+                name, op, arg = cmd[:i], cmd[i:i + 1], cmd[i + 1:]
+                if op == "=" and arg == "?":
+                    op, arg = "=?", ""
+                break
+        name = name.upper()
+        a = self.split(arg) if arg else []
+
+        def num(i, d=0):
+            try:
+                return int(a[i])
+            except (IndexError, ValueError):
+                return d
+
+        def s(i):
+            return a[i].strip('"') if i < len(a) else ""
+        if op == "=?":
+            lines.append("%s: (0-1)" % name)
+            return None
+        if name == "+CMEE":
+            if op == "=":
+                self.cmee = num(0)
+            else:
+                lines.append("+CMEE: %d" % self.cmee)
+        elif name in ("+CGMI", "+GMI"):
+            lines.append(self.p["ati"][0].replace("Manufacturer: ", ""))
+        elif name in ("+CGMM", "+GMM"):
+            lines.append(self.p["ati"][1].replace("Model: ", ""))
+        elif name in ("+CGMR", "+GMR"):
+            lines.append(self.p["ati"][2])
+        elif name in ("+CGSN", "+GSN"):
+            lines.append("867584030000000")
+        elif name == "+CIMI":
+            if self.sim != "ready":
+                return self.err(cme=10 if self.sim == "absent" else 11)
+            lines.append("310260000000000")
+        elif name == "+CNUM":
+            if self.sim == "ready":
+                lines.append('+CNUM: "","+15550001111",145')
+        elif name == "+CPIN":
+            if op == "?":
+                if self.sim == "absent":
+                    return self.err(cme=10)
+                lines.append("+CPIN: READY" if self.sim == "ready" else "+CPIN: SIM PIN")
+            else:
+                if self.sim == "pin" and s(0) == self.pin:
+                    self.sim = "ready"
+                    self.set_reg(1)
+                elif self.sim == "pin":
+                    return self.err(cme=16)
+        elif name == "+CSQ":
+            lines.append("+CSQ: %d,99" % (self.csq if self.stat in (1, 5) else 99))
+        elif name in ("+CREG", "+CEREG", "+CGREG"):
+            attr = name[1:].lower()
+            if op == "=":
+                setattr(self, attr, num(0))
+            else:
+                lines.append("%s: %d,%d" % (name, getattr(self, attr, 0), self.stat))
+        elif name == "+COPS":
+            if op == "=":
+                if num(0) == 3:
+                    self.cops_fmt = num(1)
+            elif self.stat in (1, 5):
+                lines.append('+COPS: 0,%d,"%s",%d' % (self.cops_fmt, self.operator if self.cops_fmt != 2 else "310260", self.act))
+            else:
+                lines.append("+COPS: 0")
+        elif name == "+CLIP":
+            if op == "=":
+                self.clip = num(0)
+            else:
+                lines.append("+CLIP: %d,1" % self.clip)
+        elif name == "+CHUP":
+            self.hangup_all("hangup")
+        elif name == "+CLCC":
+            if op == "":
+                for c in self.calls:
+                    lines.append('+CLCC: %d,%d,%d,0,0,"%s",%d' % (c.idx, c.dir, c.stat, c.number, 145 if c.number.startswith("+") else 129))
+        elif name == "+VTS":
+            self.log("dtmf " + arg)
+        elif name == "+CMUT":
+            if op == "=":
+                self.mute = num(0)
+                self.log("mute %d" % self.mute)
+            else:
+                lines.append("+CMUT: %d" % self.mute)
+        elif name == "+CMGF":
+            if op == "=":
+                self.cmgf = num(0)
+            else:
+                lines.append("+CMGF: %d" % self.cmgf)
+        elif name == "+CSCS":
+            if op == "=":
+                self.cscs = s(0)
+            else:
+                lines.append('+CSCS: "%s"' % self.cscs)
+        elif name == "+CNMI":
+            if op == "=":
+                for i in range(5):
+                    if i < len(a) and a[i] != "":
+                        self.cnmi[i] = num(i)
+            else:
+                lines.append("+CNMI: %d,%d,%d,%d,%d" % tuple(self.cnmi))
+        elif name == "+CPMS":
+            n = len(self.store)
+            lines.append('+CPMS: "SM",%d,50,"SM",%d,50,"SM",%d,50' % (n, n, n) if op == "?" else "+CPMS: %d,50,%d,50,%d,50" % (n, n, n))
+        elif name in ("+CSCA", "+CSMS", "+CSMP", "+CGDCONT", "+CGATT", "+CTZU", "+CTZR", "+CVHU", "+CRC", "+CGEREP", "+CSDH", "+CNMA", "+IPR", "+IFC"):
+            if op == "?":
+                lines.append('%s: %s' % (name, '"+12063130004",145' if name == "+CSCA" else "0"))
+        elif name == "+CMGS":
+            if self.sim != "ready":
+                return self.err(cms=310)
+            self.entry = ("pdu", num(0)) if self.cmgf == 0 else ("text", s(0))
+            self.raw(b"\r\n> ")
+            return "PROMPT"
+        elif name == "+CMGL":
+            want = arg.strip('"').upper()
+            for i in sorted(self.store):
+                st, pdu = self.store[i]
+                if want in ("4", "ALL", "") or (want in ("0", "REC UNREAD") and st == 0) or (want in ("1", "REC READ") and st == 1):
+                    lines += self.fmt_stored("+CMGL", i, st, pdu)
+                    if st == 0:
+                        self.store[i][0] = 1
+        elif name == "+CMGR":
+            i = num(0, -1)
+            if i not in self.store:
+                return self.err(cms=321)
+            st, pdu = self.store[i]
+            lines += self.fmt_stored("+CMGR", None, st, pdu)
+            self.store[i][0] = 1
+        elif name == "+CMGD":
+            i, flag = num(0, -1), num(1, 0)
+            if flag == 4:
+                self.store.clear()
+            elif flag in (1, 2, 3):
+                for k in [k for k, v in self.store.items() if v[0] == 1]:
+                    del self.store[k]
+            elif i in self.store:
+                del self.store[i]
+            else:
+                return self.err(cms=321)
+            self.log("cmgd %d %d" % (i, flag))
+        elif name == "+CUSD":
+            if op == "=" and len(a) > 1:
+                code = s(1)
+                self.log("ussd " + code)
+                self.at(0.3, lambda: self.urc('+CUSD: 0,"Balance: 12.34 (%s)",15' % code))
+        elif name == "+CCLK":
+            if op == "?":
+                t = self.fixed_clock + datetime.timedelta(seconds=int(self.now))
+                lines.append('+CCLK: "%s%+03d"' % (t.strftime("%y/%m/%d,%H:%M:%S"), self.tz))
+        elif name == "+CBC":
+            if self.p["cbc"] == "volts":
+                lines.append("+CBC: %d.%03dV" % (self.batt[1] // 1000, self.batt[1] % 1000))
+            else:
+                lines.append("+CBC: 0,%d,%d" % self.batt)
+        elif name == "+CFUN":
+            if op == "?":
+                lines.append("+CFUN: %d" % self.cfun)
+            elif num(1) == 1:
+                self.at(0.2, self.restart)
+            else:
+                self.cfun = num(0)
+                if self.cfun != 1:
+                    self.hangup_all(None)
+                    self.set_reg(0)
+                elif self.sim == "ready":
+                    self.at(0.5, lambda: self.set_reg(1))
+        elif name == "+CIREG" and self.profile_name != "generic":
+            # TS 27.007 8.71: IMS registration
+            if op == "?":
+                lines.append("+CIREG: 0,%d" % self.ims)
+        elif name == "+QCFG" and self.profile_name == "quectel":
+            if s(0) == "ims" and len(a) == 1:
+                lines.append('+QCFG: "ims",1,%d' % self.ims)
+        elif self.p["poweroff"] == name:
+            self.log("poweroff")
+            self.answer([], "OK")
+            def off():
+                if self.profile_name == "quectel":
+                    self.urc("POWERED DOWN")
+                self.powered = False
+            self.at(0.2, off)
+            return "SILENT"
+        elif name in self.vend:
+            if op == "=":
+                self.vend[name] = arg
+                self.log("vendor %s=%s" % (name, arg))
+            else:
+                lines.append("%s: %s" % (name, self.vend[name]))
+        else:
+            return "ERROR"
+        return None
+
+    # ---- calls
+    def dial(self, rest):
+        number = rest.rstrip(";").strip()
+        if not rest.endswith(";"):
+            return "NO CARRIER"             # a data call: not here
+        if self.sim != "ready":
+            return self.err(cme=10)
+        if self.stat not in (1, 5):
+            return "NO CARRIER"
+        if self.calls:
+            return self.err(cme=3)
+        c = Call(1, 0, 2, number)
+        self.calls.append(c)
+        self.log("dial " + number)
+        if self.auto is not None:
+            self.at(self.auto, lambda: self.remote("alerting"))
+            self.at(self.auto * 2, lambda: self.remote("answer"))
+        return None
+
+    def answer_call(self):
+        for c in self.calls:
+            if c.dir == 1 and c.stat == 4:
+                c.stat = 0
+                self.log("answer")
+                if self.p["call_urc"]:
+                    self.at(0.05, lambda: self.urc("VOICE CALL: BEGIN"))
+                return None
+        return "NO CARRIER"
+
+    def hangup_all(self, why):
+        if self.calls and why:
+            self.log(why)
+        had = [c for c in self.calls if c.stat == 0]
+        self.calls = []
+        if had and self.p["call_urc"]:
+            self.urc("VOICE CALL: END: 000012")
+
+    def ring(self, number):
+        if self.calls or self.stat not in (1, 5) or not self.powered:
+            return
+        c = Call(1, 1, 4, number)
+        self.calls.append(c)
+
+        def again():
+            if c in self.calls and c.stat == 4:
+                self.urc("RING")
+                if self.clip:
+                    self.urc('+CLIP: "%s",%d,"",0,"",0' % (number, 145 if number.startswith("+") else (129 if number else 128)))
+                self.at(self.ring_every, again)
+        again()
+
+    def remote(self, what):
+        if not self.calls:
+            return
+        if self.now < self.answer_due:
+            # a modem says what became of a call after it has answered the
+            # command that made it, not before
+            self.at(self.answer_due - self.now + 0.001, lambda: self.remote(what))
+            return
+        c = self.calls[0]
+        if what == "alerting" and c.dir == 0 and c.stat == 2:
+            c.stat = 3
+        elif what == "answer" and c.dir == 0 and c.stat in (2, 3):
+            c.stat = 0
+            if self.p["call_urc"]:
+                self.urc("VOICE CALL: BEGIN")
+        elif what in ("hangup", "busy", "noanswer"):
+            active = c.stat == 0
+            self.calls = []
+            if active and self.p["call_urc"]:
+                self.urc("VOICE CALL: END: 000012")
+            self.urc({"hangup": "NO CARRIER", "busy": "BUSY", "noanswer": "NO ANSWER"}[what])
+
+    # ---- registration
+    def set_reg(self, stat, operator=None):
+        if operator:
+            self.operator = operator
+        if stat == self.stat:
+            return
+        self.stat = stat
+        if stat not in (1, 5) and self.calls:
+            self.calls = []
+            self.urc("NO CARRIER")
+        if self.creg:
+            self.urc("+CREG: %d" % stat)
+        if self.cereg:
+            self.urc("+CEREG: %d" % stat)
+
+    def restart(self):
+        self.log("restart")
+        self.gen += 1
+        self.answer_due = 0.0
+        self.calls = []
+        self.entry = None
+        self.buf = bytearray()
+        self.reset_settings()
+        self.powered = True
+        for b in self.p["banner"]:
+            if b == "+CPIN: READY" and self.sim != "ready":
+                continue
+            self.urc(b)
+
+    # ---- SMS
+    def fmt_stored(self, name, idx, st, pdu):
+        pre = "%s: " % name + ("%d," % idx if idx is not None else "")
+        if self.cmgf == 0:      # one piece: nothing comes between the line and its PDU
+            return ["%s%d,,%d\r\n%s" % (pre, st, len(pdu) - pdu[0] - 1, pdu.hex().upper())]
+        d = smspdu.decode_deliver(pdu)
+        t = datetime.datetime.fromtimestamp(d["time"] + d["zone"] * 900, datetime.timezone.utc)
+        text = d["text"]
+        if d["alphabet"] == "ucs2" or self.cscs == "UCS2":
+            text = text.encode("utf-16-be").hex().upper()
+        return ['%s"%s","%s",,"%s%+03d"\r\n%s' % (pre, "REC READ" if st else "REC UNREAD", d["sender"], t.strftime("%y/%m/%d,%H:%M:%S"), d["zone"], text)]
+
+    def sms_body(self, kind, arg, body):
+        if self.smsfail > 0:
+            self.smsfail -= 1
+            self.answer([], self.err(cms=500))
+            return
+        if self.stat not in (1, 5):
+            self.answer([], self.err(cms=331))
+            return
+        try:
+            if kind == "pdu":
+                pdu = bytes.fromhex(body.decode("ascii").strip())
+                d = smspdu.decode_submit(pdu)
+                if d["tpdu_len"] != arg or d["mti"] != 1:
+                    raise ValueError("length %d, +CMGS said %d" % (d["tpdu_len"], arg))
+                number, text, concat = d["dest"], d["text"], d["concat"]
+            else:
+                number, concat = arg, None
+                text = body.decode("latin-1")
+                if self.cscs == "UCS2":
+                    text = bytes.fromhex(text).decode("utf-16-be")
+                    number = bytes.fromhex(number).decode("utf-16-be")
+        except Exception as e:      # a PDU that does not parse
+            self.log("badpdu %s (%s)" % (body.decode("latin-1"), e))
+            self.answer([], self.err(cms=304))
+            return
+        self.mr = (self.mr + 1) & 255
+        self.log("sentpart %s %s %s" % (number, "%d/%d/%d" % concat if concat else "-", esc(text)))
+        if concat:
+            k = (number, concat[0])
+            self.parts.setdefault(k, {})[concat[2]] = text
+            if len(self.parts[k]) == concat[1]:
+                whole = "".join(self.parts[k][i] for i in sorted(self.parts[k]))
+                del self.parts[k]
+                self.sent.append((number, whole))
+                self.log("sent %s %s" % (number, esc(whole)))
+        else:
+            self.sent.append((number, text))
+            self.log("sent %s %s" % (number, esc(text)))
+        self.answer(["+CMGS: %d" % self.mr], "OK")
+
+    def deliver(self, pdu):
+        """A message arrives: stored and announced, or handed over, as +CNMI says."""
+        if not self.powered or self.stat not in (1, 5):
+            self.at(1.0, lambda: self.deliver(pdu))     # the network keeps it
+            return
+        mt = self.cnmi[1]
+        if mt == 2:
+            if self.cmgf == 0:
+                self.raw(("\r\n+CMT: ,%d\r\n%s\r\n" % (len(pdu) - pdu[0] - 1, pdu.hex().upper())).encode())
+            else:
+                ls = self.fmt_stored("+CMT", None, 0, pdu)
+                self.raw(("\r\n" + ls[0].replace('"REC UNREAD",', "") + "\r\n").encode("latin-1", "replace"))
+            return
+        i = 0
+        while i in self.store:
+            i += 1
+        self.store[i] = [0, pdu]
+        if mt == 1:
+            self.urc('+CMTI: "SM",%d' % i)
+
+    def incoming_sms(self, sender, text, order=None, ref16=False):
+        self.ref = (self.ref + 1) & 255
+        t = self.fixed_clock + datetime.timedelta(seconds=int(self.now))
+        pdus = smspdu.encode_deliver(sender, text, when=t, tz_quarters=self.tz, smsc="+12063130004", ref=self.ref, ref16=ref16)
+        idx = order or list(range(1, len(pdus) + 1))
+        for k, n in enumerate(idx):
+            if 1 <= n <= len(pdus):
+                self.at(0.05 * k, lambda p=pdus[n - 1]: self.deliver(p))
+        return len(pdus)
+
+    # ---- the script
+    def command(self, line):
+        w = line.strip().split(" ", 1)
+        if not w or not w[0]:
+            return
+        c, rest = w[0], (w[1] if len(w) > 1 else "")
+        if c == "ring":
+            self.ring(rest.strip())
+        elif c == "remote":
+            self.remote(rest.strip())
+        elif c == "auto":
+            self.auto = None if rest.strip() == "off" else int(rest) / 1000.0
+        elif c == "sms":
+            n, _, t = rest.partition(" ")
+            self.incoming_sms(n, unesc(t))
+        elif c == "smsparts":
+            o, _, r2 = rest.partition(" ")
+            n, _, t = r2.partition(" ")
+            self.incoming_sms(n, unesc(t), [int(x) for x in o.split(",")])
+        elif c == "smsraw":
+            self.deliver(bytes.fromhex(rest.strip()))
+        elif c == "urc":
+            self.urc(rest)
+        elif c == "garbage":
+            self.raw(bytes.fromhex(rest.strip()))
+        elif c == "reset":
+            self.restart()
+        elif c == "off":
+            self.powered = False
+            self.calls = []
+        elif c == "on":
+            self.restart()
+        elif c == "sim":
+            self.sim = rest.strip()
+            if self.sim != "ready":
+                self.set_reg(0)
+            else:
+                self.set_reg(1)
+        elif c == "reg":
+            a = rest.split(" ", 1)
+            self.set_reg(int(a[0]), a[1] if len(a) > 1 else None)
+        elif c == "signal":
+            self.csq = int(rest)
+        elif c == "battery":
+            a = rest.split()
+            self.batt = (int(a[0]), int(a[1]))
+        elif c == "slow":
+            self.slow = int(rest) / 1000.0
+        elif c == "drop":
+            self.drop = int(rest)
+        elif c == "fragment":
+            self.fragment = rest.strip() == "on"
+        elif c == "fuzz":
+            a = rest.split()
+            self.fuzz = random.Random(int(a[0])) if a and a[0] != "off" else None
+            self.fuzz_rate = int(a[1]) if len(a) > 1 else 300
+        elif c == "smsfail":
+            self.smsfail = int(rest)
+        elif c == "ims":
+            self.ims = int(rest)
+        elif c == "profile":
+            self.profile_name = rest.strip()
+            self.p = PROFILES[self.profile_name]
+            self.vend = dict(self.p["vendor"])
+        else:
+            raise ValueError("modem: unknown scenario command: " + line)
+
+
+class Link:
+    """A Modem on a Unix socket, in real time, in a thread of its own."""
+    def __init__(self, path, listen=True, profile="generic", log=None, ring_every=3.0):
+        self.path = path
+        self.lock = threading.RLock()
+        self.conn = None
+        self.srv = None
+        self.stopped = False
+        self.t0 = time.monotonic()
+        self.modem = Modem(self._send, profile, log, ring_every)
+        self.wake_r, self.wake_w = os.pipe()
+        if listen:
+            if os.path.exists(path):
+                os.unlink(path)
+            self.srv = socket.socket(socket.AF_UNIX)
+            self.srv.bind(path)
+            self.srv.listen(1)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _send(self, data):
+        if self.conn is not None:
+            try:
+                self.conn.sendall(data)
+            except OSError:
+                pass
+
+    def command(self, line):
+        with self.lock:
+            self.modem.advance(time.monotonic() - self.t0)
+            self.modem.command(line)
+        os.write(self.wake_w, b"x")
+
+    def events(self):
+        with self.lock:
+            return list(self.modem.events)
+
+    def wait_event(self, pred, timeout=30.0):
+        """The first logged line pred(line) is true for, or None."""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            for e in self.events():
+                if pred(e):
+                    return e
+            time.sleep(0.05)
+        return None
+
+    def stop(self):
+        self.stopped = True
+        os.write(self.wake_w, b"x")
+        self.thread.join(3)
+
+    def _run(self):
+        while not self.stopped:
+            if self.conn is None and self.srv is None:
+                try:
+                    c = socket.socket(socket.AF_UNIX)
+                    c.connect(self.path)
+                    self.conn = c
+                except OSError:
+                    time.sleep(0.1)
+                    continue
+            with self.lock:
+                self.modem.advance(time.monotonic() - self.t0)
+                due = self.modem.next_due()
+            to = 0.2 if due is None else max(0.0, min(0.2, due - (time.monotonic() - self.t0)))
+            rl = [self.wake_r] + ([self.conn] if self.conn is not None else [self.srv])
+            r, _, _ = select.select(rl, [], [], to)
+            if self.wake_r in r:
+                os.read(self.wake_r, 64)
+            if self.srv is not None and self.srv in r and self.conn is None:
+                self.conn, _ = self.srv.accept()
+            elif self.conn is not None and self.conn in r:
+                try:
+                    data = self.conn.recv(4096)
+                except OSError:
+                    data = b""
+                if not data:
+                    self.conn.close()
+                    self.conn = None
+                    if self.srv is None:
+                        return
+                    continue
+                with self.lock:
+                    self.modem.advance(time.monotonic() - self.t0)
+                    self.modem.feed(data)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="an emulated LTE modem on a Unix socket (docs/phone.md)")
+    ap.add_argument("--unix", required=True)
+    ap.add_argument("--listen", action="store_true", help="listen on the socket (else connect to it)")
+    ap.add_argument("--profile", default="generic", choices=sorted(PROFILES))
+    ap.add_argument("--ctl", help="a FIFO of scenario commands")
+    ap.add_argument("--log")
+    ap.add_argument("--stdin", action="store_true")
+    ap.add_argument("--ring-every", type=float, default=3.0)
+    a = ap.parse_args()
+    log = open(a.log, "w") if a.log else None
+    link = Link(a.unix, a.listen, a.profile, log, a.ring_every)
+
+    def take(f):
+        for ln in f:
+            ln = ln.rstrip("\n")
+            if ln == "quit":
+                return True
+            try:
+                link.command(ln)
+            except Exception as e:      # a bad line in the script: said, not fatal
+                print("modem: %s" % e, file=sys.stderr, flush=True)
+        return False
+    if a.ctl:
+        if not os.path.exists(a.ctl):
+            os.mkfifo(a.ctl)
+        while True:
+            with open(a.ctl) as f:      # until every writer has closed it; then again
+                if take(f):
+                    break
+    elif a.stdin or sys.stdin.isatty():
+        take(sys.stdin)
+    else:
+        while link.thread.is_alive():
+            time.sleep(0.5)
+    link.stop()
+
+
+if __name__ == "__main__":
+    main()
