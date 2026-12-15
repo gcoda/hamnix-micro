@@ -237,9 +237,12 @@ def main():
         if good:
             im.check()
             ff = files(im)
-            # a copy is whole, or empty (created, its content not yet committed at its close)
+            # a copy is whole, or empty (created, its content not yet committed at its close);
+            # and so is `count`, which `echo $i > /n/card/count` creates the first time round
+            # (stopped then, it is there and empty: seen on a busy PC, 2026-12-15, where the
+            # first stop, 0.4 s of the PC's time after the line was typed, fell there)
             good = not im.problems and ff.get("note") == b"remember this\nmore\n" and all(
-                v in (b"", pat) for p, v in ff.items() if p.startswith("p") and p != "pattern") and (ff.get("count") is None or ff["count"].strip().isdigit())
+                v in (b"", pat) for p, v in ff.items() if p.startswith("p") and p != "pattern") and (ff.get("count") in (None, b"") or ff["count"].strip().isdigit())
             if not good:
                 print("[hmfs] info: cut %d: problems %r, files %r" % (k, im.problems[:3], {p: len(v) for p, v in ff.items() if v is not None}), flush=True)
         if good:
