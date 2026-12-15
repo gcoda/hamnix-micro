@@ -1944,6 +1944,23 @@ no `SHLVL` (init, flick's terminal): that shell is on a terminal, unless
 its input is a regular file. `HAMSH_TTY=none` says the session has no
 terminal: ssh sets it for a shell asked for without one (`ssh -T`).
 
+### 8.6e What a command line can count on
+
+The rules every program in `/bin` and the shell keep, as a Linux user
+expects them (the QA pass of 2026-12-15; `tests/shell/cli_cases.txt` has a
+case for each, typed at the prompt by `tests/shell/cli_check.py` in `make
+test` and `make test-m4`, section 8c). Emulator only.
+
+* **An argument may be as long as the line.** The kernel takes arguments
+  and environment of 4 KB together (`PROC_ARG_MAX`); one argument may be
+  all of it. Until 2026-12-15 an argument of 256 bytes or more was refused
+  as a bad address (the kernel's check for a path was used for it) and the
+  command ended with status 127 and not a word: `sms N 'a text of 342
+  characters'` did nothing. More than the 4 KB is `/bin/NAME: argument list
+  too long (not run)` and status 126, and any other refusal of the kernel
+  to start a program that is there is said with the kernel's reason and
+  126 (127 is "command not found" and nothing else).
+
 ### 8.7 The shell's language
 
 Since 2026-12-04 hamsh is one language, Python with commands in it, on

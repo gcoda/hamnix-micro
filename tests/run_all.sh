@@ -1471,6 +1471,14 @@ python3 -I tests/shell/subshell_test.py --elf $B/hmicro.elf --machine $MACHINE -
 cat $B/subshell.txt
 nsb="$(grep -c '^\[subshell\] ok: ' $B/subshell.txt)"
 [ $sbrc -eq 0 ] && [ "$nsb" = 30 ] && ok "nested shells: $nsb checks" || bad "nested shells: status $sbrc, $nsb of 30 checks ok"
+# The command line as a demanding Linux user meets it: the cases of
+# tests/shell/cli_cases.txt typed at the prompt, their output and status
+# compared (the QA pass of 2026-12-15; handbook 8.6e).
+echo "[test] --- 8c. the command line, case by case (tests/shell/cli_check.py, cli_cases.txt)"
+python3 -I tests/shell/cli_check.py --elf $B/hmicro.elf --machine $MACHINE --img $B/sd.img > $B/cli.txt 2>&1; clrc=$?
+grep -v '^\[cli\] ok: ' $B/cli.txt
+ncl="$(grep -c '^\$ ' tests/shell/cli_cases.txt)"
+[ $clrc -eq 0 ] && grep -q '^\[cli\] ok: all ' $B/cli.txt && ok "command line: $(sed -n 's/^\[cli\] ok: all //p' $B/cli.txt) commands and waits of cli_cases.txt ($ncl command lines) answered as written" || bad "command line: $(grep -c '^\[cli\] FAIL' $B/cli.txt) cases failed ($B/cli.txt)"
 fi
 if want 9; then
 echo "[test] === 9. 9P from the host: the device's own tree exported over its console line (tests/9p/host_test.py, tools/hm9p.py)"

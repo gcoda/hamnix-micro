@@ -1,0 +1,19 @@
+# The command line, case by case (tests/shell/cli_check.py says how a case
+# is written).  Added to with every fix of the QA pass of 2026-12-15.
+$ cd /tmp
+
+== a long argument
+# an argument of 256 bytes or more was "bad address" in the kernel and the
+# command ended with status 127 and no message (sms N '342 characters')
+$ x = 'y' * 255 ; hello $x | wc -c
+= 291
+$ x = 'y' * 256 ; hello $x | wc -c
+= 292
+$ x = 'y' * 342 ; hello $x | wc -c
+= 378
+$ x = 'y' * 3000 ; hello $x | wc -c
+= 3036
+# more than the kernel's buffer for arguments (4 KB): said, and 126
+$ x = 'y' * 5000 ; hello $x
+= /bin/hello: argument list too long (not run)
+? 126

@@ -341,9 +341,8 @@ def _p9_exec_failed(path: Ptr[char], rc: int32) -> int32:
         # exec_snapshot_args). Say so explicitly: a bare 127 here reads as
         # "command not found", which would send the user hunting for the
         # wrong bug entirely.
-        _p9_werr(cast[Ptr[uint8]]("exec: argument list too long (E2BIG) running "))
         _p9_werr(cast[Ptr[uint8]](path))
-        _p9_werr(cast[Ptr[uint8]](" - the command was NOT run; nothing was changed\n"))
+        _p9_werr(cast[Ptr[uint8]](": argument list too long (not run)\n"))
         sys_exit(126)
         return 126
     if rc == -12:
@@ -352,7 +351,11 @@ def _p9_exec_failed(path: Ptr[char], rc: int32) -> int32:
         _p9_werr(cast[Ptr[uint8]](" - the machine is out of usable RAM; the binary is fine\n"))
         sys_exit(cast[uint64](P9_EXEC_ENOMEM_STATUS))
         return P9_EXEC_ENOMEM_STATUS
-    if rc == -8:
+    if rc != -2:
+        # Anything but "no such file" is said with the kernel's reason (a
+        # refusal without a line looked like "command not found" with no
+        # message at all: an argument of 256 bytes was that until
+        # 2026-12-15).
         # -ENOEXEC (Hamnix Micro): the file is there but is not a program
         # this machine runs: not an ELF file, no HMicro note (the
         # "executable bit" a FAT card cannot keep), or built for another
