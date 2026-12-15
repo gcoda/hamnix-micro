@@ -1961,6 +1961,17 @@ test` and `make test-m4`, section 8c). Emulator only.
   to start a program that is there is said with the kernel's reason and
   126 (127 is "command not found" and nothing else).
 
+* **A program whose output nobody reads any more is ended.** A write to
+  standard output or standard error that finds the pipe without a reader
+  posts the note `sys: write on closed pipe` to the writer (Plan 9's;
+  Unix's SIGPIPE): the program ends with status 141 unless it has a note
+  handler that goes on. `seq 1 100000 | head -1`, `cat /dev/zero | od |
+  head -2` end at once whether the program looks at what `write` answers
+  or not (`od` did not, and that line never came back). Only descriptors
+  1 and 2: a write through any other descriptor to a pipe nobody reads
+  returns the error as before (a server and its client's pipe). The
+  pipeline's status is its last command's, as before.
+
 ### 8.7 The shell's language
 
 Since 2026-12-04 hamsh is one language, Python with commands in it, on

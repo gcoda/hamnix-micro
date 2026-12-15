@@ -17,3 +17,17 @@ $ x = 'y' * 3000 ; hello $x | wc -c
 $ x = 'y' * 5000 ; hello $x
 = /bin/hello: argument list too long (not run)
 ? 126
+
+== output to a closed pipe
+# a program whose standard output is a pipe nobody reads any more is ended
+# (the note "sys: write on closed pipe", status 141), whether it looks at
+# what write answers or not: od did not, and this line never ended
+$ cat /dev/zero | od | head -2
+= 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+> 2
+? 0
+$ seq 1 100000 | head -1
+= 1
+> 1
+$ cat /dev/zero | tr '\0' '\n' | head -3 | wc -l
+= 3

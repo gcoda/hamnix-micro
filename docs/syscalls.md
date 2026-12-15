@@ -70,7 +70,7 @@ Hamnix's `sys_*` stubs keeps its meaning. Hamnix Micro-only calls start at 512.
 | 5 | `sys_open(path)` | open for reading; a directory reads as `NAME\n` lines. Every path is looked up in the caller's namespace ([`namespaces.md`](namespaces.md)); a path that starts with `#` names a server directly (`#c/console`) | same; a union directory lists all its members (Hamnix: the first) |
 | 6 | `sys_read(fd, buf, n)` | bytes read, 0 at end of file; blocks on the console and on an empty pipe | same |
 | 7 | `sys_close(fd)` | | same |
-| 8 | `sys_write(fd, buf, n)` | bytes written; blocks on a full pipe; `-EPIPE` (-32) when the pipe has no reader | no SIGPIPE in either |
+| 8 | `sys_write(fd, buf, n)` | bytes written; blocks on a full pipe; `-EPIPE` (-32) when the pipe has no reader | since 2026-12-15 such a write through descriptor 1 or 2 also posts the note `sys: write on closed pipe` to the writer, which ends it with status 141 unless its note handler goes on (handbook 8.6e); Hamnix has no SIGPIPE |
 | 9 | `sys_lseek(fd, off, whence)` | whence 0/1/2; `-ESPIPE` on devices and `/fd` names | same |
 | 13 | `sys_open_write(path)` | create or truncate, open for writing | same |
 | 16 | `sys_dup(fd)` | lowest free descriptor | same |

@@ -61,7 +61,7 @@ from kernel.printk.printk import printk0, printk1
 from kernel.print import kquiet
 from board.config import VFS_NR_OPEN, VFS_DIRBUF, P9C_MAX
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
-from kernel.sched.core import sched_set_prio, sched_running, Thread, thr, threads, current_thread, thread_by_tid, sched_current, set_current_errstr, thread_dying, sched_exit_hook, sched_exit_hook_set, sched_spawn_hook, sched_spawn_hook_set, sched_thr_exit_hook, sched_thr_exit_hook_set, sched_now, T_UNUSED, THREAD_MAX, TF_PROC, PF_VFORK
+from kernel.sched.core import sched_set_prio, sched_running, Thread, thr, threads, current_thread, thread_by_tid, sched_current, set_current_errstr, thread_dying, sched_exit_hook, sched_exit_hook_set, sched_spawn_hook, sched_spawn_hook_set, sched_thr_exit_hook, sched_thr_exit_hook_set, sched_now, sched_note_pid, T_UNUSED, THREAD_MAX, TF_PROC, PF_VFORK
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_lock_timeout, mutex_unlock, memcpy, memset, spinlock_lock, spinlock_unlock
 from kernel.rt import rt_memcpy, rt_memset
 from kernel.prof import prof_ctl, PROF_OUT
@@ -2410,6 +2410,17 @@ def _fdn_write(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int6
             set_current_errstr("pipe full: a stage that runs inside the shell cannot write more than the pipe holds")
         elif r == -32:
             set_current_errstr("write: pipe has no reader")
+            if (fdn == 1 or fdn == 2) and (t[0].flags & TF_PROC) != 0:
+                # Plan 9's "sys: write on closed pipe", Unix's SIGPIPE: a
+                # program whose standard output (or error) is a pipe that
+                # nobody reads any more is ended (141 = 128 + SIGPIPE),
+                # unless it has a note handler that goes on.  So `yes |
+                # head -1`, `cat big | od | head -2` end, whether the
+                # program looks at what write answers or not (until
+                # 2026-12-15 one that did not wrote for ever).  Only the
+                # standard streams: a server writing to a client's pipe
+                # through another descriptor gets the error and lives.
+                sched_note_pid(t[0].pid, "sys: write on closed pipe", 25, 141)
         return r
     if kind == DEVFD_FILE or kind == DEVFD_FILE_APPEND:
         mutex_lock(&fs_lock)
