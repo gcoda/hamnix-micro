@@ -39,7 +39,9 @@ from lib.flick.term import term_rows, term_start, term_poll, term_key, term_draw
 from lib.flick.osk import osk_init, osk_reset, osk_hit, osk_press, osk_draw, osk_set_down, osk_down, KB_Y
 from lib.flick.music import mu_scan, mu_refresh, mu_draw, mu_tap, mu_key, mu_sub, mu_stop, mu_toggle, mu_next, mu_active, mu_playing, mu_title, mu_note, mu_note_new, mu_yield, mu_open
 from lib.flick.books import bk_scan, bk_refresh, bk_draw, bk_tap, bk_key, bk_sub, bk_stop, bk_toggle, bk_skip, bk_active, bk_playing, bk_title, bk_chtitle, bk_note, bk_note_new, bk_yield, bk_minute
-from lib.flick.media import md_src, md_yield_music, md_yield_books, md_hooks, md_chime, MD_BOOKS
+from lib.flick.media import md_src, md_yield_music, md_yield_books, md_hooks, md_chime, md_ring, MD_BOOKS
+from lib.flick.phone import fp_poll, fp_ringing, fp_incall, fp_open, fp_refresh, fp_draw, fp_tap, fp_key, fp_sub, fp_ring_draw, fp_ring_tap, fp_ring_key, fp_dial
+from lib.flick.msgs import fm_open, fm_changed, fm_draw, fm_tap, fm_key, fm_kb, fm_sub, fm_call, fm_waiting
 from lib.flick.files import fx_goto, fx_open, fx_refresh, fx_close, fx_draw, fx_touch, fx_tick, fx_busy, fx_cancel, fx_lp, fx_key, fx_kb, fx_sub, fx_act, fx_target, FX_EDIT, FX_PLAY, FX_RUN
 from lib.flick.edit import ed_open, ed_new, ed_close, ed_draw, ed_touch, ed_tick, ed_busy, ed_cancel, ed_lp, ed_key, ed_sub, ed_may_close, ed_want_close, ed_on, ed_msg
 from lib.flick.fheap import clip_n, clip_text
@@ -87,18 +89,20 @@ A_MUSIC: uint32 = 4
 A_BOOKS: uint32 = 5
 A_FILES: uint32 = 6
 A_EDIT: uint32 = 7
-NAPPS: uint32 = 8
-MAX_RUN: uint32 = 13                # the seven other apps and TM_MAX terminals
+A_PHONE: uint32 = 8
+A_MSGS: uint32 = 9
+NAPPS: uint32 = 10
+MAX_RUN: uint32 = 15                # the nine other apps and TM_MAX terminals
 
-ap_name: Array[8, Ptr[uint8]]
-ap_icon: Array[8, Ptr[uint8]]
-ap_tile: Array[8, uint32]
-ap_ink: Array[8, uint32]
+ap_name: Array[10, Ptr[uint8]]
+ap_icon: Array[10, Ptr[uint8]]
+ap_tile: Array[10, uint32]
+ap_ink: Array[10, uint32]
 
 scr: uint32 = 0
 back: uint32 = 0                    # where an area returns to (home or the app)
-run_app: Array[13, uint32]          # open apps, the most recent first
-run_tm: Array[13, uint32]           # a terminal's own number (lib/flick/term.ad: term_use)
+run_app: Array[15, uint32]          # open apps, the most recent first
+run_tm: Array[15, uint32]           # a terminal's own number (lib/flick/term.ad: term_use)
 run_n: uint32 = 0
 nm_buf: Array[16, uint8]            # run_name's
 sel: int32 = 0                      # keyboard selection on home and in the areas
@@ -208,6 +212,8 @@ last_sec: uint64 = 0
 md_sec: uint64 = 0                  # the sound apps' last refresh (s)
 st_time: Array[16, uint8]
 st_mem: Array[16, uint8]
+ring_was: uint32 = 0                # a call was coming in at the last turn of the loop
+ring_at: uint64 = 0                 # the ring's next burst of sound (ms)
 frames: uint64 = 0
 evbuf: Array[512, uint8]
 line: Array[64, uint8]
@@ -254,6 +260,14 @@ def apps_init():
     ap_icon[7] = "file-pen-line"
     ap_tile[7] = 0x10b981
     ap_ink[7] = C_TXT
+    ap_name[8] = "Phone"
+    ap_icon[8] = "phone"
+    ap_tile[8] = 0x16a34a
+    ap_ink[8] = C_TXT
+    ap_name[9] = "Messages"
+    ap_icon[9] = "message-square"
+    ap_tile[9] = 0xdb2777
+    ap_ink[9] = C_TXT
 
 
 # ---- notifications ------------------------------------------------------------
@@ -407,6 +421,10 @@ def open_app(a: uint32):
             if ed_on == 0 and ed_new() != 0:
                 notify("Editor: no memory for the text")
                 return
+        elif a == A_PHONE:
+            fp_open()
+        elif a == A_MSGS:
+            fm_open()
         run_add(a, 0)
     scr = SCR_APP
     dirty = 1
@@ -478,6 +496,8 @@ def kb_app() -> uint32:
         return 1
     if a == A_FILES:
         return fx_kb()
+    if a == A_MSGS:
+        return fm_kb()
     return 0
 
 
@@ -554,6 +574,9 @@ def draw_bar():
     if note_unread != 0:
         op_icon(xi, 2, "bell16", C_ACC)
         xi = xi - 20
+    if fp_incall() != 0:
+        op_icon(xi, 2, "phone16", C_OK)     # a call is up
+        xi = xi - 20
     if np_on() != 0:
         mc: uint32 = C_DIM
         if np_playing() != 0:
@@ -580,7 +603,7 @@ def draw_home():
         if pressed(x[0] - 16, y[0] - 4, 96, 96) != 0:
             op_rfilla(x[0], y[0], 64, 64, 12, C_TXT, 60)
         i = i + 1
-    op_textc(0, W, 396, "swipe from an edge: notifications, open apps", C_DIM)
+    op_textc(0, W, 436, "swipe from an edge: notifications, open apps", C_DIM)
 
 
 def dots(which: uint32):
@@ -713,6 +736,10 @@ def app_sub(a: uint32, out: Ptr[uint8]):
         fx_sub(out)
     elif a == A_EDIT:
         ed_sub(out)
+    elif a == A_PHONE:
+        fp_sub(out)
+    elif a == A_MSGS:
+        fm_sub(out)
     else:
         calc_sub(out)
 
@@ -816,8 +843,22 @@ def app_draw(a: uint32, x0: int32, y0: int32, focus: uint32):
         if sb_sc == 0 and osk_shown() != 0:
             h = KB_Y - BAR_H            # the text ends above the keyboard
         ed_draw(x0, y0, focus, h)
+    elif a == A_PHONE:
+        fp_draw(x0, y0, focus)
+    elif a == A_MSGS:
+        mh: int32 = H - BAR_H
+        if sb_sc == 0:
+            mh = msgs_h()               # the line being written sits on the keyboard
+        fm_draw(x0, y0, focus, mh)
     else:
         calc_draw(x0, y0)
+
+
+# The height of Messages' window: above the on-screen keyboard when it is up.
+def msgs_h() -> int32:
+    if osk_shown() != 0:
+        return KB_Y - BAR_H
+    return H - BAR_H
 
 
 # The part of card i that is seen, x from v[0] to v[1]: the screen, less
@@ -1122,6 +1163,9 @@ def build():
     sb_reset()
     op_fill(0, 0, W, H, C_BG)
     draw_bar()
+    if fp_ringing() != 0:
+        fp_ring_draw()                  # a call comes in: over whatever was there
+        return
     if scr == SCR_HOME:
         draw_home()
         dots(1)
@@ -1361,6 +1405,13 @@ def tap(x: int32, y: int32):
         elif a == A_BOOKS:
             if bk_tap(x, y - BAR_H) != 0:
                 dirty = 1
+        elif a == A_PHONE:
+            if fp_tap(x, y - BAR_H) != 0:
+                dirty = 1
+        elif a == A_MSGS:
+            if fm_tap(x, y - BAR_H, msgs_h()) != 0:
+                dirty = 1
+            app_after()
         elif a == A_FILES or a == A_EDIT:
             # a tap that began at an edge (the finger was not given to the
             # app when it went down): down and up
@@ -1618,6 +1669,10 @@ def term_or_calc_key(c: uint32):
 
 # A whole key: c a byte, or 256 + the final byte of ESC [ X / ESC O X.
 def key(c: uint32, seq: Ptr[uint8], n: uint32):
+    if fp_ringing() != 0:
+        # a call comes in: Enter answers, Esc declines, nothing else is taken
+        ring_done(fp_ring_key(c))
+        return
     # the shell's own keys, everywhere
     if c == 256 + 80:                   # F1
         go(SCR_HOME)
@@ -1647,6 +1702,15 @@ def key(c: uint32, seq: Ptr[uint8], n: uint32):
             return
         if run_app[0] == A_FILES or run_app[0] == A_EDIT:
             if app_key(run_app[0], c) != 0:
+                dirty = 1
+            app_after()
+            return
+        if run_app[0] == A_PHONE:
+            if fp_key(c) != 0:
+                dirty = 1
+            return
+        if run_app[0] == A_MSGS:
+            if fm_key(c) != 0:
                 dirty = 1
             app_after()
             return
@@ -1869,7 +1933,44 @@ def plumb_poll():
             else:
                 notify(&pl_msg[0])
                 md_chime()
+                fm_changed()            # (a message that came is one of these)
         k = k + 1
+
+
+# The incoming call's screen was tapped (or a key): 1 answered, 2 declined.
+def ring_done(r: uint32):
+    if r == 0:
+        return
+    dirty = 1
+    if r == 1:
+        open_app(A_PHONE)
+
+
+# The phone, every turn of the loop: the call's state (lib/flick/phone.ad
+# reads /phone/call five times a second).  A call that comes in takes the
+# screen, on if it was off, and rings: a burst of sound every two seconds
+# through /dev/audio, mixed over what plays.
+def phone_poll():
+    ch: uint32 = fp_poll(now_ms())
+    if (ch & 1) != 0:
+        dirty = 1                       # (also the bar's icon of a call, on every screen)
+    elif ch != 0 and (scr == SCR_APPS or (scr == SCR_APP and run_n > 0 and run_app[0] == A_PHONE)):
+        dirty = 1                       # the call's seconds, where they are shown
+    rg: uint32 = fp_ringing()
+    if rg != ring_was:
+        ring_was = rg
+        dirty = 1
+        ring_at = 0
+        if rg != 0:
+            g_down = 0                  # a finger that was down is not the ring screen's
+            if sc != SC_ON:
+                screen(SC_ON)
+                sc_swallow = 0
+    if rg != 0:
+        sc_last = now_ms()              # the screen stays on while it rings
+        if sc_last >= ring_at:
+            ring_at = sc_last + 2000
+            md_ring()
 
 
 def app_after():
@@ -1898,11 +1999,17 @@ def app_after():
             close_run(cast[uint32](i))
             if i == 0:
                 go(SCR_HOME)
+    if fm_call[0] != 0:
+        # Messages asks for a call to the number of the conversation
+        dirty = 1
+        fp_dial(&fm_call[0])
+        fm_call[0] = 0
+        open_app(A_PHONE)
     k: uint32 = kb_app()
     if k != kb_was:
         kb_was = k
-        if k != 0 and run_app[0] == A_FILES and osk_on == 0:
-            osk_set(1)                  # a name to type: the keyboard comes up
+        if k != 0 and (run_app[0] == A_FILES or run_app[0] == A_MSGS) and osk_on == 0:
+            osk_set(1)                  # a name or a message to type: the keyboard comes up
         dirty = 1
 
 
@@ -1953,6 +2060,11 @@ def events(n: uint32):
             if sc_swallow != 0:
                 if b == 0:
                     sc_swallow = 0      # the waking touch lifted: what follows counts
+            elif fp_ringing() != 0:
+                # a call comes in: its two buttons, at the finger's lift;
+                # no gesture leaves this screen
+                if b == 0:
+                    ring_done(fp_ring_tap(x, y))
             else:
                 touch(x, y, cast[uint32](b), tm)
         while i[0] < n and evbuf[i[0]] != 10:
@@ -2161,6 +2273,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         screen_idle()
         terms_poll()
         plumb_poll()
+        phone_poll()
         s: uint64 = uptime_s()
         if s != md_sec:
             md_sec = s
@@ -2187,6 +2300,12 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 dirty = 1
             elif scr == SCR_APP and run_n > 0 and run_app[0] == A_CLOCK:
                 clk_refresh()
+                dirty = 1
+            elif scr == SCR_APP and run_n > 0 and run_app[0] == A_PHONE:
+                fp_refresh()            # the operator and the signal
+                dirty = 1
+            elif scr == SCR_APP and run_n > 0 and run_app[0] == A_MSGS and fm_waiting() != 0:
+                fm_changed()            # a message that waits to be sent: what became of it
                 dirty = 1
             elif scr == SCR_APPS:
                 # the cards are live: their apps' state read again

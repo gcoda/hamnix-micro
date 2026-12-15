@@ -23,6 +23,11 @@
 #                        boot: the boot shell enters level N by itself
 #   KITSYS_FLASH=1       the image also has the Teensy's flash region driver
 #                        over its model (tests/imxrt/etc_test.py)
+#   KITSYS_PHONE=1       the image also has a fourth UART as /dev/eia2 with
+#                        the emulated modem (tests/phone/modem.py) at its
+#                        other end, and phoned, phone and sms in /bin
+#                        (tests/imxrt/kitphone.sh); the session's `modem`
+#                        writes the modem's script, $B/modem.log is its log
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 ADDER="${ADDER:-../adder}"
@@ -53,6 +58,19 @@ if [ -n "${KITSYS_FLASH:-}" ]; then
     clang $CPU -O2 -std=c11 -ffreestanding -nostdlibinc -fno-pic -ffunction-sections -fdata-sections -Wall -Wextra -Werror -isystem lib/cshim/include -fno-builtin -fno-jump-tables -c soc/imxrt1062/flexnor.c -o $B/flexnor_c.o || exit 1
     T41_SWAPS="boards/mps2_an500/devices.ad=$B/devices_flash.ad soc/imxrt/reg.ad=tests/imxrt/models/reg.ad soc/imxrt/delay.ad=tests/imxrt/models/delay.ad"
     T41_OBJS="$T41_OBJS $B/flexnor_c.o"
+fi
+# KITSYS_PHONE=1 (tests/imxrt/kitphone.sh): the modem's line, UART3 of the
+# QEMU board through the QEMU boards' driver (drivers/tty/cmsdk_eia.ad): the
+# Teensy has no such file yet (docs/phone.md, section 10)
+QPHONE=""; MODEMPID=""
+if [ -n "${KITSYS_PHONE:-}" ]; then
+    mkdir -p $B
+    sed -e 's/^from fs.devtree import /from drivers.tty.cmsdk_eia import cmsdk_eia_add\nfrom fs.devtree import /' \
+        -e 's/^    devtree_add("model\/cardkb", .*/&\n    cmsdk_eia_add("eia2", 0x40007000)/' tests/imxrt/kitsys/devices.ad > $B/devices_phone.ad
+    [ "$(grep -c 'cmsdk_eia_add' $B/devices_phone.ad)" = 2 ] || { echo "FAIL: /dev/eia2 could not be put into the kit's devices ($B/devices_phone.ad)"; exit 1; }
+    T41_SWAPS="boards/mps2_an500/devices.ad=$B/devices_phone.ad soc/imxrt/reg.ad=tests/imxrt/models/reg.ad soc/imxrt/delay.ad=tests/imxrt/models/delay.ad"
+    PROGS="$PROGS phoned phone sms"
+    QPHONE="-serial unix:$B/modem.sock"
 fi
 . tests/imxrt/t41image.sh
 t41_image || exit 1
@@ -117,7 +135,14 @@ for f in $B/gen/mp3/*.mp3; do $B/mp3ref/mp3ref "$f" $B/mp3ref/$(basename "$f" .m
 # sound, their order and their content do not depend on it.
 QFLAGS="-M mps2-an500 -nographic -monitor none -serial stdio -no-reboot -icount shift=0,sleep=on"
 rm -f $B/uart.in $B/frames.bin $B/audio.bin; mkfifo $B/uart.in; : > $B/shell.out
-timeout 1800 "$QEMU" $QFLAGS -serial file:$B/frames.bin -serial file:$B/audio.bin -device loader,file=$B/card.img,addr=0x20200000 -kernel $B/hmicro.elf <$B/uart.in >$B/shell.out 2>$B/shell.err &
+if [ -n "$QPHONE" ]; then
+    rm -f $B/modem.sock $B/modem.ctl $B/modem.log
+    python3 -I tests/phone/modem.py --unix $B/modem.sock --listen --ctl $B/modem.ctl --log $B/modem.log --ring-every 2 2> $B/modem.err &
+    MODEMPID=$!
+    for i in $(seq 100); do [ -S $B/modem.sock ] && [ -p $B/modem.ctl ] && break; sleep 0.1; done
+    [ -S $B/modem.sock ] || { echo "FAIL: the emulated modem did not start ($B/modem.err)"; exit 1; }
+fi
+timeout 1800 "$QEMU" $QFLAGS -serial file:$B/frames.bin -serial file:$B/audio.bin $QPHONE -device loader,file=$B/card.img,addr=0x20200000 -kernel $B/hmicro.elf <$B/uart.in >$B/shell.out 2>$B/shell.err &
 QPID=$!; exec 9>$B/uart.in
 wait_for() { local n="${2:-1}" i=0; while [ "$(grep -cF -- "$1" $B/shell.out 2>/dev/null)" -lt "$n" ]; do i=$((i+1)); [ $i -gt 900 ] && return 1; kill -0 $QPID 2>/dev/null || return 1; sleep 0.1; done; }
 say() { printf '%s' "$1" >&9; }
@@ -150,6 +175,11 @@ else
     bad "the shell never printed its prompt"
 fi
 wait $QPID; exec 9>&-; rm -f $B/uart.in
+if [ -n "$MODEMPID" ]; then
+    ( echo quit > $B/modem.ctl ) & qw=$!
+    for i in $(seq 30); do kill -0 $MODEMPID 2>/dev/null || break; sleep 0.1; done
+    kill $MODEMPID $qw 2>/dev/null; wait $MODEMPID $qw 2>/dev/null
+fi
 sed 's/\r*$//; s/.*\r//; s/\x1b\[[0-9;?]*[A-Za-z]//g' < $B/shell.out > $B/shell.txt
 sed 's/^/    /' $B/shell.txt | grep -v '^    *$' | tail -60
 rm -rf $B/frames; mkdir -p $B/frames

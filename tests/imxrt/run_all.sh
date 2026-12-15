@@ -35,6 +35,10 @@
 #      checked bit for bit; the Music app                        (kitsys.sh)
 #  9b. the kit booted straight into runlevel 5 from the card: flick started
 #      while the panel is still being set up                  (kitboot5.sh)
+#  9f. the phone: that system with phoned and an emulated modem on a fourth
+#      UART; flick's Phone and Messages driven by touch: a call dialled, a
+#      call that comes in over another app, a message read and one written
+#                                                             (kitphone.sh)
 #  9c. the on-chip clock keeps the time across a restart: the kit's image
 #      with the SNVS model, whose battery the test carries from one
 #      emulator to the next                                    (rtc_test.py)
@@ -143,6 +147,7 @@ step t41subshell python3 -I tests/shell/subshell_test.py --elf build/imxrt/t41me
 step t41adderc bash tests/adderc/run.sh t41
 step kitsys bash tests/imxrt/kitsys.sh
 step kitboot5 bash tests/imxrt/kitboot5.sh
+step kitphone bash tests/imxrt/kitphone.sh
 step rtc python3 -I tests/imxrt/rtc_test.py build/imxrt/kitsys $B
 etcsys() {
     KITSYS_TAG=etcsys KITSYS_FLASH=1 KITSYS_SESSION=tests/imxrt/etcsys_session.sh bash tests/imxrt/kitsys.sh > $LOG/etcsys-build.log 2>&1 || { echo "FAIL: the image with the flash region driver was not built or did not boot ($LOG/etcsys-build.log)"; return 1; }

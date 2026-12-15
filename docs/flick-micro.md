@@ -721,6 +721,114 @@ Not done: undo; copying text out of the terminal; folders copied (moved
 only); dates on the card (the FAT driver writes none); a selection by
 handles; more than 64 entries listed; files over 16 KB edited (only read).
 
+## 6e. Phone and Messages
+
+Status (2026-12-14): emulator-tested (`make test-teensy`, step `kitphone`,
+against an emulated modem); no modem exists, so never used. Two more
+tiles, the ninth and tenth: **Phone** (green, Lucide's `phone`) and
+**Messages** (pink, `message-square`), `lib/flick/phone.ad` and
+`lib/flick/msgs.ad`. The phone itself is `phoned`, a file server
+([`phone.md`](phone.md)): the apps read and write its files, as `phone`
+and `sms` at the shell do, and without phoned they say "phoned is not
+running".
+
+![the keypad](img/flick-phone.png) ![a number](img/flick-phone-number.png) ![a call](img/flick-phone-call.png)
+![a call comes in](img/flick-phone-ring.png) ![recent calls](img/flick-phone-recent.png)
+![the conversations](img/flick-msgs.png) ![a conversation](img/flick-msgs-thread.png) ![sent](img/flick-msgs-sent.png)
+
+(From the emulator: the keypad; a number typed; the call, answered, Mute
+and Speaker on; a call that comes in while the Clock is on the screen; the
+recent calls; Messages' conversations, one unread; the conversation, the
+keyboard up; a message sent.)
+
+```
+ ┌──────────────────────────────┐     ┌──────────────────────────────┐
+ │ T-Mobile                ▂▄▆█ │     │                              │
+ │ [  Keypad  ] [  Recent  ]    │     │         +15551234567         │  the number
+ │           5550129            │     │             0:42             │  the time (green), or
+ │  ( 1 )    ( 2 )    ( 3 )     │     │                              │  "Dialing...", "Ringing..."
+ │  ( 4 )    ( 5 )    ( 6 )     │     │   (mic)    (keys)   (spkr)   │
+ │  ( 7 )    ( 8 )    ( 9 )     │     │   Mute      Keys   Speaker   │  lit when on
+ │  ( * )    ( 0 )    ( # )     │     │                              │
+ │  ( + )   (call)    (<x)      │     │           (hang up)          │  red
+ └──────────────────────────────┘     └──────────────────────────────┘
+```
+
+- **Phone.** The line at the top is `/phone/status`' operator and signal
+  (or "No service", "SIM absent", "Modem starting"), read again every
+  second. **Keypad**: twelve keys, `+` (first place only), the green
+  button dials (`dial N` to `/phone/ctl`; what phoned refuses is shown in
+  red under the number: "no service"), backspace. **Recent**: the last
+  seven lines of `/phone/log`, the newest first: Outgoing, Incoming (with
+  the time it lasted), Missed, Declined; a tap puts the number on the
+  keypad. Keys: digits, `*`, `#`, `+`, Backspace, Enter dials.
+- **A call** (dialing, the other side ringing, connected) takes the app's
+  window whichever view it had: the number, the state or the time since
+  it was answered, **Mute** and **Speaker** (`mute on|off`, `speaker
+  on|off` to `/phone/ctl`: both are the modem's and the audio path's
+  business, [`phone.md`](phone.md) section 7; the buttons show what
+  `/phone/call` says), **Keys** (the keypad: a tap is a DTMF tone, `dtmf
+  K`), and the red button (`hangup`). A phone in the status bar says that a
+  call is up while another app or home is on the screen. Closing the app
+  does not end the call (`phone hangup`, or the app again). Keys: Esc or
+  `h` hangs up, `m` mute, `s` speaker, digits are tones.
+- **A call that comes in** takes the whole screen below the bar from
+  whatever is on it, in every app, at home and in the two areas; the
+  screen is turned on if it was dimmed or off. "Incoming call", the
+  number ("Unknown" when it is withheld), **Decline** (red) and **Answer**
+  (green); Enter answers, Esc declines; no gesture leaves it. Answer brings
+  the Phone app to the front with the call. It **rings**: four notes
+  (1175 and 880 Hz, 70 ms each, `md_ring` in `lib/flick/media.ad`) every
+  two seconds into `/dev/audio`, mixed over Music or a book, which play on.
+  flick reads `/phone/call` five times a second (one read of a file kept
+  open: a 9P round trip to phoned): the screen is up 0.2 s after phoned
+  knows of the call, a second with the screen off. A call that was missed
+  is a notification ("Missed call: N", posted by phoned).
+- **Messages.** The **conversations**: a row a number, the newest first
+  (eight), with the last message's beginning and, in red, how many are
+  unread; "not sent" for one whose last message failed. **New** asks for a
+  number. A **conversation**: its last messages as bubbles, the newest
+  lowest: theirs on the left, ours on the right (dimmed while it waits to
+  be sent, red when it was not sent); under them the line being written
+  and **Send**, above the on-screen keyboard, which comes up. Enter sends.
+  Opening a conversation marks its messages read (`seen NUMBER` to
+  `/phone/sms/ctl`). The phone in its corner calls the number. A message
+  goes out as "to NUMBER, newline, text" written to `/phone/sms/send`;
+  phoned queues it in its log and the bubble turns blue when the network
+  took it.
+- **A message that arrives** is a notification with the chime, as any
+  program's (phoned sends it to the plumber's `notify` port), and Messages
+  reads the log again.
+- **Limits.** The panel's font is ASCII: other characters show as `?`
+  (they are whole in `/phone/sms/log` and at the other end). A bubble
+  shows four rows of 46 characters; a conversation the messages that fit
+  the window (three to six), with no scrolling; a message written here is
+  300 characters at most. Messages reads the whole log when it opens
+  ([`phone.md`](phone.md) section 10).
+- **Cost**: flick grows by 16.7 KB of code (115,530 to 132,268 bytes, run
+  in place from flash) and 4.0 KB of data (the two apps' tables); six
+  icons (phone at 32 and 16 pixels, phone-off, message-square, mic-off,
+  volume-2 at 32) add 2.9 KB to the kernel's flash. No kernel heap; one
+  more open file while phoned runs (`/phone/call`).
+
+Tested in `kitphone` (`tests/imxrt/kitphone.sh`, 70 checks in
+`kitphone_check.py`): the two tiles; the keypad, a number typed and
+corrected, dialled (the emulated modem gets `ATD`); Dialing, Ringing, the
+call's time counting; Mute and Speaker lit and in `/phone/call`; the keys
+in the call (`AT+VTS`); the red button; Recent and a tap on it; a call
+that comes in while the Clock is in front: its screen, a swipe and a tap
+beside the buttons leave it there, the ring's two notes in what the sound
+output sent, Answer (the Phone app in front with the call), the caller
+hanging up; a second call declined; the call log; a message that
+arrives: its notification, the conversation with its unread count, the
+bubble, the keyboard up, the message read; "on my way" typed on the
+on-screen keyboard and sent: the modem received it, the bubble on the
+right, the log's flag.
+
+Not done: contacts, scrolling, a second call while one is up, a ring from
+a file, the ring silenced by a key, characters outside ASCII on the panel.
+
+
 ## 7. Testing in the emulator
 
 `tests/imxrt/kitsys.sh` builds the whole system for QEMU's Cortex-M7 board

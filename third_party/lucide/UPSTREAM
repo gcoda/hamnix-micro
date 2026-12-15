@@ -4,7 +4,8 @@ skip-forward, volume-2, minus and plus 2026-12-02, for the Music app; book-headp
 chevron-left, gauge, list, moon, rotate-ccw, rotate-cw and skip-back 2026-12-02, for
 the Audiobooks app; folder, file-text, file-music, file-pen-line, copy,
 clipboard-paste, scissors, ellipsis-vertical, folder-plus, file-plus and pencil
-2026-12-02, for Files and the editor) from
+2026-12-02, for Files and the editor; phone, phone-off, message-square and mic-off
+2026-12-14, for the Phone and Messages apps) from
 https://unpkg.com/lucide-static@0.460.0/icons/<name>.svg and .../LICENSE
 Licence: ISC (LICENSE here, unmodified). Files are unmodified.
 Converted at build time to 4-bit alpha masks by scripts/lucide2mask.py
@@ -44,11 +45,15 @@ dd4e4a6d291155f128f82777dee5f70b0cfb9d47a92115789110aa43e31af4b7  keyboard.svg
 ac5db701628c809cb3176bfaff319e7ceac602be902c3e3d0a7693e3e9bf417b  layers.svg
 5235475b1e4cb7eee653c946c3a81c224b751d6f1175bdfccf67f2a0fa29f03a  list.svg
 06d4dfae434d47839811e921316f2d1a8c8a993a9c340f59536dc1b3ed546481  memory-stick.svg
+e2427fb64bce0d3f23185b02e7bae919264cfda5ae825385d819643196f43c0d  message-square.svg
+21028c1b2ee9d17ce2f33034abc7d827cb5608d592b64f8f45c4cec8ac4c011e  mic-off.svg
 191b2dc45d191c4215946a5d3226d8be2434c21a7e16ec268b43e7000dea0813  minus.svg
 59a0b65ab87c66f620dfceda3c2c70b0eac57949ab86b030f5ca863b15fb697d  moon.svg
 ddbbb029f492365be212be314785f3b48c3ab432c9ad459886483b84ec8d888e  music.svg
 6b354af2f276df67117b62d6e617c03b72af5d10dd9a177fe5a043b9bbbbfe5d  pause.svg
 5e0740d90047e03088c2c1130122b51c68c7134a66ac219f6aba46a492ce91f2  pencil.svg
+7a271634d6df0edf7224556cf0fba3213c41a9071f6bc70bc74ea3c115d86a53  phone-off.svg
+62cb303c38c6729752599729ea13b07b49852b92fe60e7bc69704dc395b974bc  phone.svg
 a82c6cedb32c2ef84f6a8f3608714f1a712455e6b3afb796a587ccd204da43be  play.svg
 bf6084d1cb578acf5b8fa48831ecba8ae8f860957b9289ba81ab562f22604df6  plus.svg
 66b2135aae82651114d5c96fadbdaba72c059fe55aa38f480bf2afb39e4b7fa7  rotate-ccw.svg

@@ -20,6 +20,7 @@
 #   md_kill(pid)        end a play process (reaped later by md_reap)
 #   md_probe(path)      the length (and tags) of an MP3 or WAV file: md_pr
 #   md_chime()          a notification's sound, mixed over what plays
+#   md_ring()           a burst of the ring of a call that comes in
 
 from lib.flick.sb import put_u, put_s, slen
 from lib.mp3.probe import Mp3Probe, mp3_probe
@@ -185,6 +186,45 @@ def md_chime():
                     rel = env / 88.0
                 else:
                     env = env - rel             # 2 ms down to nothing
+                v: int32 = cast[int32](s1 * env)
+                md_cbuf[k] = (cast[uint32](v) & 0xFFFF) | (cast[uint32](v) << 16)
+                s2: float32 = c2 * s0 - s1
+                s1 = s0
+                s0 = s2
+                k = k + 1
+                n = n + 1
+            sys_write(fd, cast[Ptr[uint8]](&md_cbuf[0]), cast[uint64](k) * 4)
+        note = note + 1
+    sys_close(fd)
+
+
+# A call that comes in: four short notes, 1175 and 880 Hz in turn, 70 ms
+# each, at 16 kHz (4480 frames: they fit a stream's ring, so the write does
+# not wait); flick writes one such burst every two seconds while it rings,
+# and /dev/audio mixes it over what plays.
+def md_ring():
+    md_ctl("rate 16000")
+    fd: int32 = sys_open_mode("/dev/audio", 1)
+    if fd < 0:
+        return
+    note: uint32 = 0
+    while note < 4:
+        f: float32 = 1175.0
+        if (note & 1) != 0:
+            f = 880.0
+        w: float32 = 6.2831853 * f / 16000.0
+        c2: float32 = 2.0 * (1.0 - w * w / 2.0 + w * w * w * w / 24.0 - w * w * w * w * w * w / 720.0)
+        s1: float32 = 0.0
+        s0: float32 = w - w * w * w / 6.0 + w * w * w * w * w / 120.0     # sin(w)
+        env: float32 = 0.0
+        n: uint32 = 0
+        while n < 1120:
+            k: uint32 = 0
+            while k < 256 and n < 1120:
+                if n < 48:
+                    env = env + 9000.0 / 48.0   # 3 ms up
+                elif n >= 1072:
+                    env = env - 9000.0 / 48.0   # 3 ms down to nothing
                 v: int32 = cast[int32](s1 * env)
                 md_cbuf[k] = (cast[uint32](v) & 0xFFFF) | (cast[uint32](v) << 16)
                 s2: float32 = c2 * s0 - s1
