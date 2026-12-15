@@ -7,6 +7,7 @@
 # RSA, RFC 8448's key schedule) on the machine itself.
 # Exit status: the number of failures.  Built for the boards with room for
 # it; the Feather's ssh carries a subset (`ssh -T`).
+from lib.clihelp import help_if
 from lib.crypto.kat import kat_run
 from lib.tls.tlskat import tls_kat_run
 
@@ -14,6 +15,7 @@ extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: cryptotest   (the known-answer tests of lib/crypto)\n", 1)
     f: int32 = kat_run() + tls_kat_run()
     if f == 0:
         sys_write(1, "cryptotest: all passed\n", 23)

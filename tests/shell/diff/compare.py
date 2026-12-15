@@ -15,7 +15,10 @@ failure unless INTENDED lists it: an entry there is
     what this tree prints
     --- status N
 
-and then the tree must print exactly that.  An entry for a command that no
+and then the tree must print exactly that.  A command's block ends at its
+"--- status N" line (or "--- TIMEOUT") and at no other line (until 2026-12-15 at any line
+that starts with "--- ", which the ps of 0.8 printed three of: "---
+/proc/version ---").  An entry for a command that no
 longer differs is reported too (the list must not go stale).
 Exit status: 0 the same but for the listed differences; 1 otherwise."""
 import sys
@@ -27,7 +30,7 @@ def blocks(path):
         if l.startswith("@ "):
             continue
         cur.append(l)
-        if l.startswith("--- "):
+        if l.startswith("--- status ") or l == "--- TIMEOUT":
             out.append(cur); cur = []
     return out
 
@@ -39,7 +42,7 @@ def intended(path):
             n, why = l[2:].split("|", 1); n = int(n); cur = []
         elif n is not None:
             cur.append(l)
-            if l.startswith("--- "):
+            if l.startswith("--- status ") or l == "--- TIMEOUT":
                 d[n] = (why.strip(), cur); n = None
     return d
 

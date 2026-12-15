@@ -46,12 +46,13 @@ from board.shell import (
 # The Python core (lib/py, docs/hamsh-python.md): `hamsh FILE.py`, `py`.
 from lib.py.shell import (
     hpy_have, hpy_start, hpy_started, hpy_run_file, hpy_set_argv, hpy_path_add, hpy_run_string,
-    hpy_rebase, hpy_rsize, hpy_run_text, hpy_exit_asked, hpy_set_status, hpy_interrupt, hpy_trim, hpy_run_text_rel, hpy_ns_query, hpy_idle,
+    hpy_rebase, hpy_rsize, hpy_run_text, hpy_exit_asked, hpy_set_status, hpy_interrupt, hpy_intr_take, hpy_trim, hpy_run_text_rel, hpy_ns_query, hpy_idle,
 )
 
 # Memory measurement (empty functions unless built with SHMEM_STAT=1).
 from lib.shmemstat import ms_line, ms_begin, ms_n, ms_cmd, ms_end
 
+from lib.clihelp import help_if
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -118,6 +119,21 @@ extern def sys_tcsetpgrp(pgid: int32) -> int32
 # (none), or, while the language engine runs, the shell's own group, so
 # that Ctrl-C reaches the shell's note handler (hamsh_run_text)
 sh_tty_pgid: int32 = 1
+# A shell that runs in the background (`hamsh -c '...' &`, `hamsh FILE &`,
+# and every shell below one) leaves the terminal alone (2026-12-15).  Until
+# then it gave the terminal to its own group when its engine started, as
+# the shell in front does, so Ctrl-C went to the job and not to what the
+# user was looking at.  The shell that starts a job says so in the job's
+# environment (HAMSH_BG=1, handed down); such a shell hands the terminal
+# to nobody and keeps the programs it runs in its own group, so that `fg`
+# and Ctrl-C reach all of them.
+sh_bg: int32 = 0
+bg_launch: int32 = 0                # the command being started is a background job
+
+
+def _tcset(pgid: int32):
+    if sh_bg == 0:
+        sys_tcsetpgrp(pgid)
 extern def sys_waitpid_jc(pid: int32, status: Ptr[int64]) -> int64
 extern def sys_exit(code: uint64)
 # HAMSH §7: the `#d`-fd-device namespace primitives. /fd/N is a NAME
@@ -1438,6 +1454,11 @@ def _is_ident_start(c: uint8) -> int32:
         return 1
     if c == 95:                              # _
         return 1
+    if c >= 128:
+        # a byte of a UTF-8 character is a letter of a word (2026-12-15:
+        # the lexer skipped it as an "unknown char", so `echo héllo`
+        # printed "hllo" and `cat résumé.txt` opened rsum.txt)
+        return 1
     return 0
 
 
@@ -2172,7 +2193,8 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
                             glob_start = 0         # `x * y`, `x * 2`, `x * (…)`
         if _is_ident_start(c) != 0 or c == 47 or c == 46 \
                 or opt_start != 0 or plus_start != 0 or glue_c != 0 \
-                or glob_start != 0:  # ident / '/' '.' / '-opt' / '+arg' / glob
+                or glob_start != 0 \
+                or (c == 92 and lex_words_mode != 0 and p + 1 < n and buf[p + 1] != 10):  # ident / '/' '.' / '-opt' / '+arg' / glob / \x
             wl: uint64 = 0
             if glue_c != 0 and plus_start == 0:
                 lex_word[wl] = glue_c
@@ -2221,6 +2243,14 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
                         lex_word[wl] = wc
                         wl = wl + 1
                     p = p + 1
+                elif wc == 92 and lex_words_mode != 0 and p + 1 < n and buf[p + 1] != 10:
+                    # a backslash in a command's word: the next character
+                    # as it is, a blank too (`cat my\ file`; 2026-12-15:
+                    # the backslash was dropped and the word ended)
+                    if wl + 1 < LINE_MAX:
+                        lex_word[wl] = buf[p + 1]
+                        wl = wl + 1
+                    p = p + 2
                 elif wc == 58 and wl > 0 and p + 1 < n and \
                         _is_word_char(buf[p + 1]) != 0:    # glued ':'
                     if wl + 1 < LINE_MAX:
@@ -2945,6 +2975,8 @@ def _cmd_punct_ahead() -> int32:
         return 91
     if o == cast[int64](OP_RBRACKET):
         return 93
+    if o == cast[int64](OP_NOT):
+        return 33                           # `echo Hello!` (2026-12-15)
     return 0
 
 
@@ -3421,6 +3453,10 @@ def _render_append(pos: uint64, s: Ptr[uint8]) -> uint64:
         sb_render_buf[pos] = s[i]
         pos = pos + 1
         i = i + 1
+    if s[i] != 0:
+        # (2026-12-15: it was cut at 1023 bytes without a word: `echo
+        # $x$x > f` wrote the first 1023 bytes and status 0)
+        rt_raise("a word made of several parts is longer than 1023 bytes: the command was NOT run (one $name or one quoted text may be longer)")
     return pos
 
 
@@ -4339,10 +4375,14 @@ def eval_str_interp(sref: uint64) -> int32:
                     # render into render_buf overwrites — copy carefully:
                     p = close + 1
                     continue
-            # $name
+            # $name ("$?" is "$status", as it is outside the quotes)
             q: uint64 = p + 1
             nm: Array[64, uint8]
             ni: uint64 = 0
+            if src[q] == 63:
+                out = _render_append(out, render_int(cast[int64](eval_status)))
+                p = q + 1
+                continue
             while q < n and _is_ident(src[q]) != 0 and ni + 1 < 64:
                 nm[ni] = src[q]
                 ni = ni + 1
@@ -4357,6 +4397,8 @@ def eval_str_interp(sref: uint64) -> int32:
         sb_render_buf[out] = c
         out = out + 1
         p = p + 1
+    if p < n:
+        rt_raise("a \"...\" text with $ in it is longer than 1023 bytes: the command was NOT run")
     sb_render_buf[out] = 0
     return v_str_ref(str_intern_n(&sb_render_buf[0], out))
 
@@ -4925,6 +4967,9 @@ def _build_envp() -> Ptr[uint64]:
             envp_ptrs[n] = cast[uint64](str_ptr(cast[uint64](env_ref[i])))
             n = n + 1
         i = i + 1
+    if bg_launch != 0 and sh_bg == 0 and n + 1 < ENV_MAX * 2:
+        envp_ptrs[n] = cast[uint64]("HAMSH_BG=1")
+        n = n + 1
     envp_ptrs[n] = 0
     return cast[Ptr[uint64]](&envp_ptrs[0])
 
@@ -5552,6 +5597,7 @@ def _echo_failed() -> int32:
     else:
         write_str(2, "write error")
     write_str(2, "\n")
+    errstr_buf[0] = 0               # said: run_builtin has nothing to add
     return 1
 
 
@@ -5565,6 +5611,11 @@ def builtin_echo(argc: int32) -> int32:
     # the arena does not move.
     need: uint64 = 2
     i: int32 = 1
+    # echo -n WORDS: without the line feed (2026-12-15; it printed "-n")
+    first: int32 = 1
+    if argc >= 2 and cstr_eq(cast[Ptr[uint8]](argv_ptr[1]), "-n") != 0:
+        first = 2
+    i = first
     while i < argc:
         need = need + cstr_len(cast[Ptr[uint8]](argv_ptr[cast[uint64](i)])) + 1
         i = i + 1
@@ -5574,19 +5625,20 @@ def builtin_echo(argc: int32) -> int32:
             one = 0
     if one == 0:
         # no memory for the line: word by word, as it was
-        i = 1
+        i = first
         while i < argc:
-            if i > 1:
+            if i > first:
                 write_cstr1(" ")
             write_cstr1(cast[Ptr[uint8]](argv_ptr[cast[uint64](i)]))
             i = i + 1
-        write_cstr1("\n")
+        if first == 1:
+            write_cstr1("\n")
         return 0
     base: uint64 = str_cursor
     o: uint64 = 0
-    i = 1
+    i = first
     while i < argc:
-        if i > 1:
+        if i > first:
             str_arena[base + o] = 32
             o = o + 1
         w: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[cast[uint64](i)])
@@ -5596,9 +5648,10 @@ def builtin_echo(argc: int32) -> int32:
             o = o + 1
             k = k + 1
         i = i + 1
-    str_arena[base + o] = 10
-    o = o + 1
-    if sys_write(1, &str_arena[base], o) < 0:
+    if first == 1:
+        str_arena[base + o] = 10
+        o = o + 1
+    if o > 0 and sys_write(1, &str_arena[base], o) < 0:
         return _echo_failed()
     return 0
 
@@ -7442,6 +7495,12 @@ def builtin_printf(argc: int32) -> int32:
 def _builtin_dispatch(cmd: Ptr[uint8], argc: int32) -> int32:
     if cstr_eq(cmd, "cd") != 0:
         return builtin_cd(argc)
+    if cstr_eq(cmd, "true") != 0:
+        errstr_buf[0] = 0
+        return 0
+    if cstr_eq(cmd, "false") != 0:
+        errstr_buf[0] = 0
+        return 1
     if cstr_eq(cmd, "pushd") != 0:
         return builtin_pushd(argc)
     if cstr_eq(cmd, "popd") != 0:
@@ -7482,14 +7541,14 @@ def _builtin_dispatch(cmd: Ptr[uint8], argc: int32) -> int32:
         return builtin_newshell(argc)
     if cstr_eq(cmd, "setuid") != 0:
         return builtin_setuid(argc)
-    if cstr_eq(cmd, "source") != 0:
+    if cstr_eq(cmd, "source") != 0 or cstr_eq(cmd, ".") != 0:
         return builtin_source(argc)
     # Hamnix Micro: everyday commands (above)
     if cstr_eq(cmd, "history") != 0:
         return builtin_history(argc)
     if cstr_eq(cmd, "env") != 0:
         return builtin_env(argc)
-    if cstr_eq(cmd, "which") != 0:
+    if cstr_eq(cmd, "which") != 0 or cstr_eq(cmd, "type") != 0:
         return builtin_which(argc)
     if cstr_eq(cmd, "clear") != 0:
         return builtin_clear(argc)
@@ -7549,9 +7608,9 @@ def _builtin_dispatch_kind_check(cmd: Ptr[uint8]) -> int32:
         return 1
     if cstr_eq(cmd, "setuid") != 0:
         return 1
-    if cstr_eq(cmd, "source") != 0:
+    if cstr_eq(cmd, "source") != 0 or cstr_eq(cmd, ".") != 0:
         return 1
-    if _word_in_list("history env which clear printf basename dirname", cmd) != 0:
+    if _word_in_list("history env which type clear printf basename dirname true false", cmd) != 0:
         return 1
     return 0
 
@@ -7559,10 +7618,30 @@ def _builtin_dispatch_kind_check(cmd: Ptr[uint8]) -> int32:
 def run_builtin(cmd: Ptr[uint8], argc: int32) -> int32:
     rc: int32 = _builtin_dispatch(cmd, argc)
     if rc > 0 and errstr_buf[0] != 0:
-        write_cstr1(cmd)
-        write_cstr1(": ")
-        write_cstr1(&errstr_buf[0])
-        write_cstr1("\n")
+        # "cmd: reason" on the standard error, one write (2026-12-15: it
+        # went to the standard output in four writes, and a reason that
+        # names the command itself gave "read: read: usage: ...")
+        m: Array[200, uint8]
+        o: uint64 = 0
+        k: uint64 = 0
+        while cmd[k] != 0 and errstr_buf[k] == cmd[k]:
+            k = k + 1
+        if cmd[k] != 0 or errstr_buf[k] != 58:
+            k = 0
+            while cmd[k] != 0 and o < 60:
+                m[o] = cmd[k]
+                o = o + 1
+                k = k + 1
+            m[o] = 58
+            m[o + 1] = 32
+            o = o + 2
+        k = 0
+        while errstr_buf[k] != 0 and o < 198:
+            m[o] = errstr_buf[k]
+            o = o + 1
+            k = k + 1
+        m[o] = 10
+        sys_write(2, &m[0], o + 1)
     return rc
 
 
@@ -7591,7 +7670,13 @@ def builtin_source(argc: int32) -> int32:
     path: Ptr[char] = cast[Ptr[char]](argv_ptr[1])
     fd: int32 = sys_open(path)
     if fd < 0:
-        errstr_set("source: cannot open file")
+        errstr_pull_kernel()
+        write_str(2, "source: cannot open ")
+        write_str(2, cast[Ptr[uint8]](path))
+        write_str(2, ": ")
+        write_str(2, &errstr_buf[0])
+        write_str(2, "\n")
+        errstr_buf[0] = 0
         return 1
     got: int64 = 0
     off: uint64 = str_read_fd(fd, &got)
@@ -8575,7 +8660,7 @@ def _job_wait_foreground(slot: uint64) -> int32:
     # Used by `fg` (the job is already in the table). The shell reclaims
     # the terminal (pgid 1) before returning either way.
     st_word: Array[1, int64]
-    sys_tcsetpgrp(job_pgid[slot])
+    _tcset(job_pgid[slot])
     rc: int32 = 0
     while True:
         r: int64 = sys_waitpid_jc(job_pid[slot], &st_word[0])
@@ -8593,7 +8678,7 @@ def _job_wait_foreground(slot: uint64) -> int32:
                 break
         sys_yield()
     # Reclaim the controlling terminal for the shell (pgid 1).
-    sys_tcsetpgrp(sh_tty_pgid)
+    _tcset(sh_tty_pgid)
     return rc
 
 
@@ -8626,8 +8711,9 @@ def launch_foreground_pid(pid: int32) -> int32:
     # Returns the exit code (or 0 after a stop).
     if pid <= 0:
         return 127
-    sys_setpgid(pid, pid)
-    sys_tcsetpgrp(pid)
+    if sh_bg == 0:
+        sys_setpgid(pid, pid)
+    _tcset(pid)
     st_word: Array[1, int64]
     rc: int32 = 0
     while True:
@@ -8649,7 +8735,7 @@ def launch_foreground_pid(pid: int32) -> int32:
                 rc = 0
                 break
         sys_yield()
-    sys_tcsetpgrp(sh_tty_pgid)
+    _tcset(sh_tty_pgid)
     return rc
 
 
@@ -8670,16 +8756,24 @@ def _builtin_jobs(argc: int32):
     eval_status = 0
 
 
+def _jobspec_slot(spec: Ptr[uint8]) -> int32:
+    # %N, N: job number N; %%, %+ and % alone: the current job, as in sh
+    # (2026-12-15).  The table slot, or -1.
+    i: uint64 = 0
+    if spec[0] == 37:                      # '%'
+        i = 1
+        if spec[1] == 37 or spec[1] == 43 or spec[1] == 0:
+            if job_current != 0:
+                return _job_by_id(job_current)
+            return -1
+    return _job_by_id(cast[int32](_parse_dec(&spec[i])))
+
+
 def _jobspec_to_slot(argc: int32) -> int32:
     # Resolve an optional `%n` job spec (argv[1]) to a table slot. With
     # no argument, use the current ("+") job. Returns -1 on miss.
     if argc >= 2:
-        spec: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[1])
-        i: uint64 = 0
-        if spec[0] == 37:                  # '%'
-            i = 1
-        id: int32 = cast[int32](_parse_dec(&spec[i]))
-        return _job_by_id(id)
+        return _jobspec_slot(cast[Ptr[uint8]](argv_ptr[1]))
     if job_current != 0:
         return _job_by_id(job_current)
     return -1
@@ -9038,7 +9132,9 @@ def _run_prebuilt_command(node: int32, argc: int32) -> int32:
         # `&`: a builtin with `&` just runs synchronously (no child to
         # background); an external spawns into its own group as a job.
         if is_external != 0:
+            bg_launch = 1
             bgpid: int32 = run_one_command_x(node, -1, -1, 0, 1)
+            bg_launch = 0
             launch_background(bgpid)
             return 0
         return run_one_command_x(node, -1, -1, 1, 1)
@@ -11101,34 +11197,127 @@ def _say_errstr():
         write_str(2, "\n")
 
 
+def _kill_note(spec: Ptr[uint8]) -> Ptr[uint8]:
+    # the note of a signal's name or number (-9, -KILL, -kill, -SIGKILL):
+    # the four the kernel gives an exit status of their own, or 0
+    t: Ptr[uint8] = spec
+    if (t[0] == 83 or t[0] == 115) and (t[1] == 73 or t[1] == 105) and (t[2] == 71 or t[2] == 103):
+        t = cast[Ptr[uint8]](cast[uint64](t) + 3)
+    low: Array[8, uint8]
+    k: uint64 = 0
+    while t[k] != 0 and k < 7:
+        low[k] = t[k]
+        if low[k] >= 65 and low[k] <= 90:
+            low[k] = low[k] + 32
+        k = k + 1
+    low[k] = 0
+    if t[k] != 0:
+        return cast[Ptr[uint8]](0)
+    if cstr_eq(&low[0], "0") != 0:
+        return ""                           # kill -0: is the process there?
+    if cstr_eq(&low[0], "9") != 0 or cstr_eq(&low[0], "kill") != 0:
+        return "kill"
+    if cstr_eq(&low[0], "15") != 0 or cstr_eq(&low[0], "term") != 0:
+        return "term"
+    if cstr_eq(&low[0], "2") != 0 or cstr_eq(&low[0], "int") != 0:
+        return "interrupt"
+    if cstr_eq(&low[0], "1") != 0 or cstr_eq(&low[0], "hup") != 0:
+        return "hangup"
+    return cast[Ptr[uint8]](0)
+
+
 def _builtin_kill(node: int32, argc: int32):
-    # kill HANDLE — signal a spawned process. HANDLE is a VT_PROC
+    # kill [-SIGNAL] PID|%JOB|$handle ...: a note for each process (2026-12-15:
+    # the signal, several processes, -l, and a number that is no process
+    # is said; until then one handle, always "kill", and `kill 99999` was
+    # silent with status 0).  Without a signal the note is "kill", which a
+    # program cannot catch, as it always was here.  A handle is a VT_PROC
     # value (§14); §13 forbids using it outside its owning namespace.
-    if argc < 2:
-        errstr_set("kill: usage: kill handle")
-        eval_status = 1
+    note: Ptr[uint8] = "kill"
+    ai: int32 = 1
+    if argc >= 2:
+        a0: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[1])
+        if a0[0] == 45 and a0[1] != 0:
+            if cstr_eq(a0, "-l") != 0:
+                write_cstr1("KILL (9, the default)  TERM (15)  INT (2)  HUP (1)  0 (only asks whether the process is there)\n")
+                eval_status = 0
+                return
+            if cstr_eq(a0, "--help") != 0 or cstr_eq(a0, "-h") != 0:
+                write_cstr1("usage: kill [-KILL | -TERM | -INT | -HUP] PID|%JOB...   (kill -l lists the signals)\n")
+                eval_status = 0
+                return
+            if cstr_eq(a0, "--") == 0:
+                note = _kill_note(cast[Ptr[uint8]](cast[uint64](a0) + 1))
+                if cast[uint64](note) == 0:
+                    errstr_set("kill: unknown signal (kill -l lists them)")
+                    eval_status = 2
+                    return
+            ai = 2
+    if ai >= argc:
+        errstr_set("usage: kill [-KILL | -TERM | -INT | -HUP] PID|%JOB...   (kill -l lists the signals)")
+        eval_status = 2
         return
-    pid: int32 = 0
-    a1: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[1])
-    if a1[0] == 37:
-        # kill %N: a job of this shell
-        slot: int32 = _jobspec_to_slot(argc)
-        if slot < 0:
-            errstr_set("kill: no such job")
+    eval_status = 0
+    while ai < argc:
+        pid: int32 = 0
+        literal: int32 = 0
+        a1: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[cast[uint64](ai)])
+        if a1[0] == 37:
+            # kill %N: a job of this shell
+            slot: int32 = _jobspec_slot(a1)
+            if slot < 0:
+                errstr_set("kill: no such job")
+                eval_status = 1
+                return
+            pid = job_pid[cast[uint64](slot)]
+        else:
+            # a handle (p = spawn ...; kill $p) or a number
+            kk: int32 = nd_kid_at(node, cast[uint64](ai))
+            if kk != 0:
+                kv: int32 = eval_word(kk)
+                if val_type[cast[uint64](kv)] == VT_PROC:
+                    owner_ns: int64 = val_aux[cast[uint64](kv)]
+                    if owner_ns != 0 and cast[uint64](owner_ns) != sys_nsid():
+                        errstr_set("handle used outside its owning namespace")
+                        pid = -1
+                    else:
+                        pid = cast[int32](val_pay[cast[uint64](kv)])
+                elif a1[0] >= 48 and a1[0] <= 57:
+                    pid = cast[int32](_parse_dec(a1))
+                    literal = 1
+        ai = ai + 1
+        if pid < 0:
+            eval_status = 1             # cross-namespace-handle error
+            return
+        if pid == 0:
+            errstr_set("kill: not a process number, a %job or a process handle")
             eval_status = 1
             return
-        pid = job_pid[cast[uint64](slot)]
-    else:
-        pid = _handle_pid(node, 1)
-    if pid < 0:
-        eval_status = 1             # cross-namespace-handle error
-        return
-    if pid > 0:
+        if note[0] == 0:
+            # kill -0 PID: nothing is sent; status 0 when there is such a
+            # process, 1 (and no message, as a script's test) when not
+            pp: Array[24, uint8]
+            pd: Ptr[uint8] = render_int(cast[int64](pid))
+            pq: Ptr[uint8] = "/proc/"
+            pn: uint64 = 0
+            while pq[pn] != 0:
+                pp[pn] = pq[pn]
+                pn = pn + 1
+            pk2: uint64 = 0
+            while pd[pk2] != 0 and pn < 22:
+                pp[pn] = pd[pk2]
+                pn = pn + 1
+                pk2 = pk2 + 1
+            pp[pn] = 0
+            if _path_execable(&pp[0]) == 0:
+                eval_status = 1
+            continue
         # #450 F6: SIGKILL → Plan-9 note "kill" written to /proc/<pid>/note.
-        if p9_note(pid, cast[Ptr[uint8]]("kill")) < 0:
+        if p9_note(pid, note) < 0:
             # Hamnix Micro: another user's process (docs/users.md) is not
-            # this one's to end: said, status 1.  (Any other failure is
-            # as before: a process that has ended meanwhile is no error.)
+            # this one's to end: said, status 1.  So is a number typed
+            # that is no process.  (A job or a handle whose process has
+            # ended meanwhile is no error, as before.)
             ke: Array[64, uint8]
             ke[0] = 0
             sys_errstr(&ke[0], 64)
@@ -11136,11 +11325,13 @@ def _builtin_kill(node: int32, argc: int32):
                 errstr_set("kill: permission denied (the process is another user's)")
                 eval_status = 1
                 return
-        eval_status = 0
+            if literal != 0:
+                write_str(2, "kill: ")
+                write_str(2, a1)
+                write_str(2, ": no such process\n")
+                eval_status = 1
+                continue
         _kill_settle(pid)
-    else:
-        errstr_set("kill: bad handle")
-        eval_status = 1
 
 
 def _kill_settle(pid: int32):
@@ -11181,6 +11372,11 @@ def _job_wait_block(slot: uint64) -> int32:
             if kind == WAITJC_STOPPED:
                 job_state[slot] = JOB_STOPPED
                 return 128
+        if hpy_intr_take() != 0:
+            # Ctrl-C ends the waiting, not the job (2026-12-15: `wait`
+            # could not be interrupted: the prompt was gone until the
+            # job ended)
+            return 130
         sys_yield()
     job_state[slot] = JOB_FREE
     return rc
@@ -11197,7 +11393,9 @@ def _builtin_wait(node: int32, argc: int32):
         j: uint64 = 0
         while j < JOBS_MAX:
             if job_state[j] == JOB_RUNNING:
-                _job_wait_block(j)
+                if _job_wait_block(j) == 130 and job_state[j] == JOB_RUNNING:
+                    eval_status = 130       # interrupted
+                    return
             j = j + 1
         eval_status = 0
         return
@@ -11217,8 +11415,18 @@ def _builtin_wait(node: int32, argc: int32):
         return
     if pid > 0:
         code: int64 = _waitpid(pid)
+        if code < 0:
+            # not a child of this shell, or no such process (2026-12-15:
+            # the status was the kernel's error number, -10, and nothing
+            # was said); 127 as in sh
+            write_str(2, "wait: ")
+            write_str(2, spec)
+            write_str(2, ": not a process this shell started\n")
+            eval_status = 127
+            return
         eval_status = cast[int32](code)
     else:
+        errstr_set("wait: not a process number, a %job or a process handle")
         eval_status = 1
 
 
@@ -12659,6 +12867,57 @@ def _ed_width():
         ed_cols = v
 
 
+def _ed_chars(a: uint64, b: uint64) -> uint64:
+    # the characters (columns) of ed_buf[a..b): the bytes that are not the
+    # second, third or fourth of a UTF-8 character (2026-12-15: the cursor
+    # was placed by bytes, one column too far right for every "é" before
+    # it).  Every character is taken as one column wide.
+    n: uint64 = 0
+    while a < b:
+        if (ed_buf[a] & 0xC0) != 0x80:
+            n = n + 1
+        a = a + 1
+    return n
+
+
+def _ed_left() -> uint64:
+    # where the character before the cursor starts
+    j: uint64 = ed_cur
+    if j > 0:
+        j = j - 1
+        while j > 0 and (ed_buf[j] & 0xC0) == 0x80:
+            j = j - 1
+    return j
+
+
+def _ed_right() -> uint64:
+    # where the character after the one under the cursor starts
+    j: uint64 = ed_cur
+    if j < ed_len:
+        j = j + 1
+        while j < ed_len and (ed_buf[j] & 0xC0) == 0x80:
+            j = j + 1
+    return j
+
+
+def _ed_word_left() -> uint64:
+    j: uint64 = ed_cur
+    while j > 0 and ed_buf[j - 1] == 32:
+        j = j - 1
+    while j > 0 and ed_buf[j - 1] != 32:
+        j = j - 1
+    return j
+
+
+def _ed_word_right() -> uint64:
+    j: uint64 = ed_cur
+    while j < ed_len and ed_buf[j] == 32:
+        j = j + 1
+    while j < ed_len and ed_buf[j] != 32:
+        j = j + 1
+    return j
+
+
 def _ed_redraw_rows():
     wd: uint64 = ed_cols - 1
     if ed_row > 0:
@@ -12673,17 +12932,21 @@ def _ed_redraw_rows():
             _ed_esc(cast[Ptr[uint8]]("\x1b[K\r\n"))
             col = 0
             row = row + 1
-        n: uint64 = wd - col
-        if n > ed_len - i:
-            n = ed_len - i
+        # as many characters as the row has columns left
+        n: uint64 = 0
+        k: uint64 = 0
+        while i + n < ed_len and (k < wd - col or (ed_buf[i + n] & 0xC0) == 0x80):
+            if (ed_buf[i + n] & 0xC0) != 0x80:
+                k = k + 1
+            n = n + 1
         sys_write(1, &ed_buf[i], n)
         i = i + n
-        col = col + n
+        col = col + k
     if ed_rows > row:
         _ed_esc(cast[Ptr[uint8]]("\x1b[J"))   # the line got shorter: its old rows below go too
     else:
         _ed_esc(cast[Ptr[uint8]]("\x1b[K"))
-    t: uint64 = ed_prompt_len + ed_cur
+    t: uint64 = ed_prompt_len + _ed_chars(0, ed_cur)
     trow: uint64 = t / wd
     if trow > row:
         # the cursor after a text that fills its last row: on a fresh row
@@ -12713,7 +12976,7 @@ def _ed_newline():
     # last row)
     _ed_to_end()
     _ed_putc(13)
-    if ed_cols == 0 or ed_len == 0 or ed_cur != ed_len or (ed_prompt_len + ed_len) % (ed_cols - 1) != 0:
+    if ed_cols == 0 or ed_len == 0 or ed_cur != ed_len or (ed_prompt_len + _ed_chars(0, ed_len)) % (ed_cols - 1) != 0:
         _ed_putc(10)
     ed_row = 0
     ed_rows = 0
@@ -12739,7 +13002,7 @@ def _ed_redraw():
     # Park the cursor: CR back to column 0, then forward by the prompt
     # width plus the in-line cursor offset.
     _ed_putc(13)
-    target: uint64 = ed_prompt_len + ed_cur
+    target: uint64 = ed_prompt_len + _ed_chars(0, ed_cur)
     if target > 0:
         # ESC[<n>C — cursor forward n columns.
         _ed_esc(cast[Ptr[uint8]]("\x1b["))
@@ -12751,6 +13014,9 @@ def _ed_redraw():
 # 3 = saw ESC O (SS3).
 ed_esc_state: int32 = 0
 ed_esc_param: uint64 = 0          # numeric parameter accumulated in CSI
+ed_esc_mod: uint64 = 0            # the second parameter (ESC [ 1 ; 5 D: 5 is Ctrl)
+ed_esc_semi: int32 = 0            # a ';' was seen: digits go to ed_esc_mod
+ed_dirty: int32 = 0               # characters put into the line that are not painted yet
 
 
 # TEMP_DEBUG_HEARTBEAT
@@ -12952,6 +13218,7 @@ def ed_readline() -> int64:
     ed_truncated = 0
     ed_esc_state = 0
     ed_esc_param = 0
+    ed_dirty = 0
     _ed_width()
     # Hamnix Micro: the supervisor's turn at every prompt, not only while
     # the keyboard is idle (below).  With the next line already typed (a
@@ -12965,6 +13232,12 @@ def ed_readline() -> int64:
         n: int64 = sys_read_nb(0, &rb[0], 1)
         if n < 0:
             return -1                         # true EOF / error
+        if ed_dirty != 0 and (n == 0 or rb[0] < 32 or rb[0] == 127 or ed_esc_state != 0):
+            # characters were put in and not painted yet, and no further
+            # one follows at once: the line is painted now (before a key
+            # that is no character is acted on: Enter, Tab, Ctrl-C)
+            ed_dirty = 0
+            _ed_redraw()
         if n == 0:
             # Stdin idle — fire the heartbeat if it's due, then yield.
             _hb_check_and_emit()
@@ -12986,28 +13259,55 @@ def ed_readline() -> int64:
             if c == 91:                       # '['
                 ed_esc_state = 2
                 ed_esc_param = 0
+                ed_esc_mod = 0
+                ed_esc_semi = 0
             elif c == 79:                     # 'O'
                 ed_esc_state = 3
             else:
-                # Lone ESC or unrecognised — drop, back to ground.
+                # Alt and a letter (2026-12-15): Alt-B and Alt-F move by a
+                # word, Alt-D deletes the word after the cursor, Alt-
+                # Backspace the one before it.  Anything else: dropped.
                 ed_esc_state = 0
+                if c == 98:
+                    ed_cur = _ed_word_left()
+                    _ed_redraw()
+                elif c == 102:
+                    ed_cur = _ed_word_right()
+                    _ed_redraw()
+                elif c == 100:
+                    _ed_delete_range(ed_cur, _ed_word_right())
+                    _ed_redraw()
+                elif c == 127 or c == 8:
+                    _ed_kill_word_back()
             continue
 
         if ed_esc_state == 2:
             # Inside a CSI sequence. Accumulate digit parameters.
             if c >= 48 and c <= 57:           # '0'..'9'
-                ed_esc_param = ed_esc_param * 10 + cast[uint64](c - 48)
+                if ed_esc_semi != 0:
+                    ed_esc_mod = ed_esc_mod * 10 + cast[uint64](c - 48)
+                else:
+                    ed_esc_param = ed_esc_param * 10 + cast[uint64](c - 48)
+                continue
+            if c == 59:                       # ';' — a second parameter follows
+                # (ESC [ 1 ; 5 D, Ctrl-Left: until 2026-12-15 the sequence
+                # ended at the ';' and "5D" was typed into the line)
+                ed_esc_semi = 1
                 continue
             ed_esc_state = 0
-            if c == 68:                       # 'D' — Left
-                if ed_cur > 0:
-                    ed_cur = ed_cur - 1
-                    _ed_redraw()
+            if c == 68:                       # 'D' — Left (with Ctrl or Alt: a word)
+                if ed_esc_mod != 0:
+                    ed_cur = _ed_word_left()
+                else:
+                    ed_cur = _ed_left()
+                _ed_redraw()
                 continue
             if c == 67:                       # 'C' — Right
-                if ed_cur < ed_len:
-                    ed_cur = ed_cur + 1
-                    _ed_redraw()
+                if ed_esc_mod != 0:
+                    ed_cur = _ed_word_right()
+                else:
+                    ed_cur = _ed_right()
+                _ed_redraw()
                 continue
             if c == 65:                       # 'A' — Up (older)
                 _ed_hist_prev()
@@ -13026,7 +13326,7 @@ def ed_readline() -> int64:
             if c == 126:                      # '~' — terminated param key
                 if ed_esc_param == 3:         # ESC[3~ — Delete
                     if ed_cur < ed_len:
-                        _ed_delete_at_cursor()
+                        _ed_delete_range(ed_cur, _ed_right())
                         _ed_redraw()
                 elif ed_esc_param == 1 or ed_esc_param == 7:   # Home
                     ed_cur = 0
@@ -13081,11 +13381,31 @@ def ed_readline() -> int64:
             # (ssh, cpu), with the last command's status (the console's
             # shell and flick's terminal's ignore the key, as before)
             return -1
-        if c == 8 or c == 127:                # Backspace — delete left
+        if c == 8 or c == 127:                # Backspace — delete left (a whole character)
             if ed_cur > 0:
-                ed_cur = ed_cur - 1
-                _ed_delete_at_cursor()
+                bs: uint64 = _ed_left()
+                _ed_delete_range(bs, ed_cur)
+                ed_cur = bs
                 _ed_redraw()
+            continue
+        if c == 4:                            # Ctrl-D — delete under the cursor (the line is not empty)
+            if ed_cur < ed_len:
+                _ed_delete_range(ed_cur, _ed_right())
+                _ed_redraw()
+            continue
+        if c == 2:                            # Ctrl-B — left
+            ed_cur = _ed_left()
+            _ed_redraw()
+            continue
+        if c == 6:                            # Ctrl-F — right
+            ed_cur = _ed_right()
+            _ed_redraw()
+            continue
+        if c == 16:                           # Ctrl-P — as Up
+            _ed_hist_prev()
+            continue
+        if c == 14:                           # Ctrl-N — as Down
+            _ed_hist_next()
             continue
         if c == 9:                            # Tab — completion
             _ed_complete()
@@ -13139,7 +13459,15 @@ def ed_readline() -> int64:
             continue
         # Printable byte: insert at the cursor.
         _ed_insert_at_cursor(c)
-        _ed_redraw()
+        # The line is painted again when no further key is waiting
+        # (2026-12-15).  Until then every key painted the whole line: n
+        # keys cost n*n/2 bytes, so a pasted line of 200 characters was 20
+        # KB to the terminal (two seconds at 115200 baud), one of 1000
+        # half a megabyte, and the tests that type long lines ran out of
+        # their time on a busy PC.  A key typed by hand finds nothing
+        # waiting and is painted at once, as before; what the screen shows
+        # at the end is the same either way.
+        ed_dirty = 1
 
 
 def _ed_insert_at_cursor(c: uint8):
@@ -13675,10 +14003,11 @@ def _cmp_offer_dir_entries(dir: Ptr[uint8], pfx: Ptr[uint8],
 def _ed_token_start() -> uint64:
     # Index of the first byte of the token the cursor sits in: scan back
     # from ed_cur over non-whitespace bytes.
+    # (a blank behind a backslash belongs to the token: `my\ file`)
     i: uint64 = ed_cur
     while i > 0:
         c: uint8 = ed_buf[i - 1]
-        if c == 32 or c == 9:
+        if (c == 32 or c == 9) and (i < 2 or ed_buf[i - 2] != 92):
             break
         i = i - 1
     return i
@@ -13695,11 +14024,20 @@ def _ed_is_first_word(tok_start: uint64) -> int32:
     return 1
 
 
+ed_cmp_escape: int32 = 0      # completing a path: a blank or a quote in a name gets a backslash
+
+
 def _ed_insert_run_at_cursor(src: Ptr[uint8], n: uint64):
     # Insert `n` bytes from `src` at ed_cur, shifting the tail right.
+    # Of a file's name (2026-12-15): what the shell would take for the
+    # end of the word or the start of something else is escaped, so the
+    # completed line names the file ("sp ace" became two words).
     k: uint64 = 0
     while k < n:
-        _ed_insert_at_cursor(src[k])
+        c: uint8 = src[k]
+        if ed_cmp_escape != 0 and (c == 32 or c == 9 or c == 39 or c == 34 or c == 36 or c == 38 or c == 59 or c == 124 or c == 60 or c == 62 or c == 40 or c == 41 or c == 92 or c == 42 or c == 63 or c == 35 or c == 123 or c == 125):
+            _ed_insert_at_cursor(92)
+        _ed_insert_at_cursor(c)
         k = k + 1
 
 
@@ -13814,12 +14152,18 @@ def _ed_complete():
     # The token leaf to be completed runs tok_start .. ed_cur.
     tok_len: uint64 = ed_cur - tok_start
     # Stage the token leaf into a NUL-terminated scratch buffer.
+    # (without the backslashes of escaped characters: the name as it is)
     tok: Array[256, uint8]
     ti: uint64 = 0
-    while ti < tok_len and ti + 1 < 256:
-        tok[ti] = ed_buf[tok_start + ti]
+    tsrc: uint64 = 0
+    while tsrc < tok_len and ti + 1 < 256:
+        if ed_buf[tok_start + tsrc] == 92 and tsrc + 1 < tok_len:
+            tsrc = tsrc + 1
+        tok[ti] = ed_buf[tok_start + tsrc]
         ti = ti + 1
+        tsrc = tsrc + 1
     tok[ti] = 0
+    ed_cmp_escape = 0
 
     _cmp_reset()
     # `leaf` is the part of the token actually being prefix-matched;
@@ -13895,7 +14239,9 @@ def _ed_complete():
     sb_cmp_dir[di] = 0
     leaf_len: uint64 = ti - leaf_off
     _cmp_offer_dir_entries(&sb_cmp_dir[0], &tok[leaf_off], leaf_len, 1)
+    ed_cmp_escape = 1
     _ed_complete_apply(tok_start, leaf_off, ti, 0)
+    ed_cmp_escape = 0
 
 
 def _ed_complete_apply(tok_start: uint64, leaf_off: uint64,
@@ -14177,6 +14523,9 @@ def _env_inherit(argc: int32, argv: Ptr[uint64]):
             lvl = lvl * 10 + cast[int64](sl[i] - 48)
             i = i + 1
     env_set(cast[Ptr[uint8]]("SHLVL"), render_int(lvl + 1))
+    bgv: Ptr[uint8] = env_get(cast[Ptr[uint8]]("HAMSH_BG"))
+    if bgv != cast[Ptr[uint8]](0) and bgv[0] == 49:
+        sh_bg = 1
 
 
 def _env_has_shlvl(argc: int32, argv: Ptr[uint64]) -> int32:
@@ -15129,7 +15478,7 @@ def _intr_on():
     me: int32 = sys_getpid()
     sys_setpgid(0, me)
     sh_tty_pgid = me
-    sys_tcsetpgrp(me)
+    _tcset(me)
 
 
 def _intr_off():
@@ -15139,7 +15488,7 @@ def _intr_off():
     # the terminal given back before the handler goes (the other order left
     # a moment in which a Ctrl-C ended the shell: tools.ses, ptest block)
     sh_tty_pgid = 1
-    sys_tcsetpgrp(1)
+    _tcset(1)
     sys_notify(0)
 
 
@@ -15216,6 +15565,8 @@ def _dbg_stage(msg: Ptr[uint8]):
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    if argv != cast[Ptr[uint64]](0):
+        help_if(argc, argv, "usage: hamsh [FILE [ARG...] | -c COMMANDS]   (alone: a shell at the terminal, or one that runs the lines of its standard input)\n", 1)
     # TEMP_DEBUG_HAMSH_BRINGUP — VERY FIRST instruction of main(). This
     # mirrors the hand-rolled marker in user/runtime.S's _start: a
     # single sys_write(2, ...) with a LITERAL byte-count, NOT going
@@ -15470,7 +15821,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         # is then a key for the line editor), and each job's group while
         # the job runs.
         sys_setpgid(0, sys_getpid())
-        sys_tcsetpgrp(sh_tty_pgid)
+        _tcset(sh_tty_pgid)
 
     # Interactive read-eval loop. Each logical line is built up from one
     # or more physical lines (a `{ }` block continues across lines). Each

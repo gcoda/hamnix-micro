@@ -44,7 +44,8 @@ words are not expanded), `cd`, `bind`, `mount`, `export`, aliases ...
 (handbook 8.5, 8.6). **Its arguments are words**: `tr 0-9 a-j`, `echo 007
 1e3` pass the text as typed, never numbers.
 Punctuation that a POSIX shell takes as plain characters is plain in a
-command's arguments too (since 2026-12-11): `, : . + % ^ @ = [ ]`, alone
+command's arguments too (since 2026-12-11; `!` since 2026-12-15: `echo
+Hello!`): `, : . + % ^ @ = [ ] !`, alone
 or inside a word: `echo Hello David, the panel works`, `cut -f 1,3`, `cut
 -d :`, `date +%s`, `echo [x]`, `echo $a=$b`, `echo $a: done`, `echo a + b`.
 Each was "parse error: unexpected token after command" before. Which lines
@@ -59,6 +60,21 @@ Before, the target was cut at the first `$`, quote or punctuation mark:
 `echo x > /tmp/m$i.svc` wrote `x 7.svc` to `/tmp/m`. Fixed with it: a
 `"..."` part inside a word no longer overwrites what the word has before
 it (`echo x"a"` printed `aa`; it prints `xa`).
+
+**A word is its bytes** (since 2026-12-15): a character outside ASCII is a
+letter of a word (`echo héllo`, `cat résumé.txt`; the command line's lexer
+skipped every byte from 128 up, so `héllo` arrived as `hllo` and the file
+was looked for under another name), and a backslash takes the next
+character as it is, a blank too (`cat my\ file.txt`, `echo a\$b`; Tab
+completes a name with a blank that way). Inside `"..."` a `\n` and a `\t`
+are a line feed and a tab and a backslash before anything else is dropped;
+inside `'...'` nothing is special.
+
+**A word put together from parts may be 1023 bytes long** (`$x$x`,
+`"$x and $y"`, `${x}.txt`): a longer one is refused with a message and the
+command is not run (since 2026-12-15; until then it was cut at 1023 bytes
+and the command ran with the shortened word). One `$name` or one quoted
+text alone has no such limit.
 
 `V=x cmd ARGS` (no blanks around the `=`) gives `cmd` the environment
 variable `V` for that one command, as in sh. `x=5` alone, or `x=a + b`, is
@@ -90,12 +106,38 @@ not a command (del ls to run the command)`. A name that is neither gives
 ## 4. Values in a command line
 
 * `$name` is the variable's value (a variable of the language, else one
-  the shell set: `read v`, the environment). `${expr}` is any expression's
-  value: `echo ${x + 1}`.
+  the shell set: `read v`, the environment; a name that is neither is
+  empty). `${name}` is the same, as in sh (since 2026-12-15; it was the
+  expression `name`, so `${HOME}` was a NameError while `$HOME` was the
+  environment's). `${expr}` is any other expression's value: `echo ${x +
+  1}`, `${len(x)}`, `${x.upper()}`. `$?` is `$status`, inside `"..."` too.
 * A value goes in as **one word**, inside `"..."` too, never globbed or
   split. A list, tuple, iterator, range or set gives one word an item:
   `printf '[%s]\n' $words`.
 * `${name:-word}`, `${name:+word}`, `${name:=word}` are sh's.
+
+## 4a. A command as a condition
+
+`if`, `elif` and `while` take an expression, as in Python, or a command
+with its arguments (since 2026-12-15):
+
+```
+if grep -q root /etc/passwd { echo there }
+if not ping -c 1 192.168.7.1 > /dev/null { echo no network }
+while not cat /sd/ready 2> /dev/null { sleep 1 }
+if cmp -s a b:
+    echo the same
+```
+
+The command runs as a statement does (its output is shown; redirect what
+is not wanted) and the condition is true when its status is 0. It ends at
+the block's `{` (a blank before it) or at the line's end, without the
+colon there. The rule that tells a command from an expression is the one
+after `=` (section 2): a name followed by words. A variable in that place
+is an error that says so (`if x -1 {`: `x is a variable here, not a
+command`; write `x - 1`). Until 2026-12-15 only a command's name alone
+(`if ok_cmd { }`) or `$( )` could be a condition, and the first example of
+this page was `SyntaxError: expected ':'`.
 
 ## 5. Blocks
 

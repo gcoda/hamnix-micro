@@ -1,0 +1,412 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- what the programs in /bin share of the command line's
+# conventions (handbook 8.6e; the QA pass of 2026-12-15):
+#
+#   * a line is one write.  out_s/out_u/... collect a line, out_nl ends it
+#     and writes it, so two programs printing at once (a pipeline's stages
+#     on the same terminal, a job in the background) never mix the pieces
+#     of their lines.  A line longer than the buffer goes out in pieces.
+#   * messages: "prog: text", "prog: PATH: reason" and "prog: cannot open
+#     PATH: the kernel's reason" on standard error, in lower case, one
+#     line, one write (cli_err, cli_fail, cli_fail_sys, cli_cannot).
+#   * options as getopt reads them (cli_opt): -a -b is -ab, -n 5 is -n5,
+#     "--" ends the options, "-" alone is an operand (standard input),
+#     --help (and -h where the program has no -h of its own) prints the
+#     usage on standard output and ends with 0; an option the program does
+#     not have is "prog: unknown option -x", the usage, and status 2.
+#
+# A program sets cli_prog and cli_usage first:
+#
+#     cli_prog = "head"
+#     cli_usage = "usage: head [-n LINES | -c BYTES] [FILE...]"
+#     while True:
+#         c: int32 = cli_opt(argc, argv, "n:c:#")
+#         if c == 0: break
+#         ...                       # cli_arg is the option's argument
+#     first operand: argv[cli_i]
+
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
+extern def sys_exit(code: uint64)
+
+CLI_OBUF: uint64 = 256
+
+cli_prog: Ptr[uint8]         # (set by the program first thing in main: a global
+cli_usage: Ptr[uint8]        # pointer cannot be given a text where it is declared)
+cli_ob: Array[256, uint8]
+cli_on: uint64 = 0
+cli_ofd: int32 = 1
+cli_werr: int32 = 0          # 1: a write of out_flush failed (a full file system, a closed file)
+
+
+@noinline
+def out_flush():
+    if cli_on != 0:
+        done: uint64 = 0
+        while done < cli_on:
+            w: int64 = sys_write(cli_ofd, &cli_ob[done], cli_on - done)
+            if w <= 0:
+                cli_werr = 1
+                break
+            done = done + cast[uint64](w)
+        cli_on = 0
+
+
+# Where the lines go from here on (1, or 2 for a message).
+@noinline
+def out_fd(fd: int32):
+    if fd != cli_ofd:
+        out_flush()
+        cli_ofd = fd
+
+
+@noinline
+def out_c(c: uint8):
+    if cli_on >= CLI_OBUF:
+        out_flush()
+    cli_ob[cli_on] = c
+    cli_on = cli_on + 1
+
+
+@noinline
+def out_n(s: Ptr[uint8], n: uint64):
+    i: uint64 = 0
+    while i < n:
+        if cli_on >= CLI_OBUF:
+            out_flush()
+        cli_ob[cli_on] = s[i]
+        cli_on = cli_on + 1
+        i = i + 1
+
+
+@noinline
+def out_s(s: Ptr[uint8]):
+    i: uint64 = 0
+    while s[i] != 0:
+        if cli_on >= CLI_OBUF:
+            out_flush()
+        cli_ob[cli_on] = s[i]
+        cli_on = cli_on + 1
+        i = i + 1
+
+
+# The end of a line: it is written.
+@noinline
+def out_nl():
+    out_c(10)
+    out_flush()
+
+
+# v in decimal, right-aligned in `width` columns (0: as wide as it is),
+# filled with `pad` (32 or 48).  32-bit arithmetic: a program that prints
+# nothing larger does not carry the 64-bit division.
+@noinline
+def out_uw(v: uint32, width: uint32, pad: uint8):
+    d: Array[10, uint8]
+    n: uint32 = 0
+    while True:
+        d[n] = cast[uint8](48 + v % 10)
+        v = v / 10
+        n = n + 1
+        if v == 0:
+            break
+    while width > n:
+        out_c(pad)
+        width = width - 1
+    while n > 0:
+        n = n - 1
+        out_c(d[n])
+
+
+@noinline
+def out_u(v: uint32):
+    out_uw(v, 0, 32)
+
+
+# A 64-bit number (a file's size, a count of bytes), right-aligned.
+@noinline
+def out_u64w(v: uint64, width: uint32):
+    if v <= 0xFFFFFFFF:
+        out_uw(cast[uint32](v), width, 32)
+        return
+    d: Array[20, uint8]
+    n: uint32 = 0
+    while v != 0:
+        d[n] = cast[uint8](48 + v % 10)
+        v = v / 10
+        n = n + 1
+    while width > n:
+        out_c(32)
+        width = width - 1
+    while n > 0:
+        n = n - 1
+        out_c(d[n])
+
+
+@noinline
+def out_d(v: int32):
+    if v < 0:
+        out_c(45)
+        out_u(cast[uint32](0 - v))
+    else:
+        out_u(cast[uint32](v))
+
+
+# s, then blanks up to `width` columns (a column of a table).
+@noinline
+def out_sw(s: Ptr[uint8], width: uint32):
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    out_n(s, n)
+    while n < width:
+        out_c(32)
+        n = n + 1
+
+
+# ---- messages ------------------------------------------------------------------
+@noinline
+def cli_name() -> Ptr[uint8]:
+    if cast[uint64](cli_prog) == 0:
+        return "?"
+    return cli_prog
+
+
+
+# "prog: a" + b + c + newline on standard error, one write (b and c may be 0).
+@noinline
+def cli_err3(a: Ptr[uint8], b: Ptr[uint8], c: Ptr[uint8]):
+    back: int32 = cli_ofd
+    out_fd(2)
+    out_s(cli_name())
+    out_s(": ")
+    out_s(a)
+    if cast[uint64](b) != 0:
+        out_s(b)
+    if cast[uint64](c) != 0:
+        out_s(c)
+    out_nl()
+    out_fd(back)
+
+
+@noinline
+def cli_err(a: Ptr[uint8]):
+    cli_err3(a, cast[Ptr[uint8]](0), cast[Ptr[uint8]](0))
+
+
+# "prog: PATH: reason"
+@noinline
+def cli_fail(path: Ptr[uint8], reason: Ptr[uint8]):
+    cli_err3(path, ": ", reason)
+
+
+cli_eb: Array[96, uint8]
+
+
+# The kernel's reason for the call that just failed (its error string);
+# the program's own name in front of it ("chmod: not the file's owner"
+# said by chmod) is left out.
+@noinline
+def cli_reason() -> Ptr[uint8]:
+    cli_eb[0] = 0
+    sys_errstr(&cli_eb[0], 96)
+    cli_eb[95] = 0
+    k: uint64 = 0
+    pn: Ptr[uint8] = cli_name()
+    while pn[k] != 0 and cli_eb[k] == pn[k]:
+        k = k + 1
+    if pn[k] != 0 or cli_eb[k] != 58 or cli_eb[k + 1] != 32:
+        k = 0
+    else:
+        k = k + 2
+    if cli_eb[k] == 0:
+        return "it failed"
+    return cast[Ptr[uint8]](&cli_eb[k])
+
+
+# "prog: PATH: the kernel's reason"
+@noinline
+def cli_fail_sys(path: Ptr[uint8]):
+    r: Ptr[uint8] = cli_reason()
+    cli_err3(path, ": ", r)
+
+
+# "prog: cannot VERB PATH: the kernel's reason" ("cat: cannot open /x: file
+# does not exist": the form the tree's programs have always used).
+@noinline
+def cli_cannot(verb: Ptr[uint8], path: Ptr[uint8]):
+    r: Ptr[uint8] = cli_reason()
+    back: int32 = cli_ofd
+    out_fd(2)
+    out_s(cli_name())
+    out_s(": cannot ")
+    out_s(verb)
+    out_c(32)
+    out_s(path)
+    out_s(": ")
+    out_s(r)
+    out_nl()
+    out_fd(back)
+
+
+# The usage on standard output, status 0 (--help).
+@noinline
+def cli_help():
+    out_fd(1)
+    if cast[uint64](cli_usage) != 0:
+        out_s(cli_usage)
+    out_nl()
+    sys_exit(0)
+
+
+# "prog: msg" + arg, then the usage, on standard error; status 2.
+@noinline
+def cli_bad(msg: Ptr[uint8], arg: Ptr[uint8]):
+    out_fd(2)
+    out_s(cli_name())
+    out_s(": ")
+    out_s(msg)
+    if cast[uint64](arg) != 0:
+        out_s(arg)
+    if cast[uint64](cli_usage) != 0:
+        out_c(10)
+        out_s(cli_usage)
+    out_nl()
+    sys_exit(2)
+
+
+# ---- options ---------------------------------------------------------------------
+cli_i: int32 = 1             # the argument looked at next; after the options: the first operand
+cli_p: uint64 = 0            # where in a word of several letters (-la)
+cli_arg: Ptr[uint8]          # the argument of the option cli_opt returned
+cli_ob2: Array[3, uint8]
+
+
+@noinline
+def cli_streq(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
+    i: uint64 = 0
+    while a[i] != 0 and a[i] == b[i]:
+        i = i + 1
+    if a[i] == 0 and b[i] == 0:
+        return 1
+    return 0
+
+
+# The next option's letter, 0 when the options are done (argv[cli_i] is
+# the first operand).  `spec` as getopt's: the letters the program has, a
+# ':' behind one that takes an argument (cli_arg); '#' in it lets -5 through
+# as the option '#' with cli_arg "5" (head -5).  --help, an unknown option
+# and a missing argument end the program here (cli_help, cli_bad).
+@noinline
+def cli_opt(argc: int32, argv: Ptr[uint64], spec: Ptr[uint8]) -> int32:
+    if cli_i >= argc:
+        return 0
+    a: Ptr[uint8] = cast[Ptr[uint8]](argv[cast[uint64](cli_i)])
+    if cli_p == 0:
+        if a[0] != 45 or a[1] == 0:
+            return 0                            # an operand ("-" too)
+        if a[1] == 45:
+            if a[2] == 0:
+                cli_i = cli_i + 1               # "--"
+                return 0
+            if cli_streq(a, "--help") != 0:
+                cli_help()
+            cli_bad("unknown option ", a)
+        cli_p = 1
+    c: uint8 = a[cli_p]
+    k: uint64 = 0
+    while spec[k] != 0 and (spec[k] != c or c == 58 or c == 35):
+        k = k + 1
+    if spec[k] == 0:
+        if c >= 48 and c <= 57 and cli_p == 1:
+            # -5: a number where the program takes one
+            k = 0
+            while spec[k] != 0 and spec[k] != 35:
+                k = k + 1
+            if spec[k] != 0:
+                cli_arg = cast[Ptr[uint8]](cast[uint64](a) + 1)
+                cli_i = cli_i + 1
+                cli_p = 0
+                return 35
+        if c == 104 and cli_p == 1 and a[2] == 0:
+            cli_help()                          # -h, where it is no option of the program
+        cli_ob2[0] = 45
+        cli_ob2[1] = c
+        cli_ob2[2] = 0
+        cli_bad("unknown option ", &cli_ob2[0])
+    if spec[k + 1] == 58:
+        # its argument: the rest of the word, or the next word
+        if a[cli_p + 1] != 0:
+            cli_arg = cast[Ptr[uint8]](cast[uint64](a) + cli_p + 1)
+        elif cli_i + 1 < argc:
+            cli_i = cli_i + 1
+            cli_arg = cast[Ptr[uint8]](argv[cast[uint64](cli_i)])
+        else:
+            cli_ob2[0] = 45
+            cli_ob2[1] = c
+            cli_ob2[2] = 0
+            cli_bad("an argument is missing after ", &cli_ob2[0])
+        cli_i = cli_i + 1
+        cli_p = 0
+        return cast[int32](c)
+    cli_p = cli_p + 1
+    if a[cli_p] == 0:
+        cli_i = cli_i + 1
+        cli_p = 0
+    return cast[int32](c)
+
+
+# For a program without options: --help and -h answered, "--" skipped, any
+# other word that starts with '-' and is longer refused.  Returns the index
+# of the first operand.
+@noinline
+def cli_noopts(argc: int32, argv: Ptr[uint64]) -> int32:
+    cli_opt(argc, argv, "")
+    return cli_i
+
+
+# A whole decimal number (no sign): its value, or -1.
+@noinline
+def cli_num(s: Ptr[uint8]) -> int64:
+    if s[0] == 0:
+        return -1
+    v: int64 = 0
+    i: uint64 = 0
+    while s[i] != 0:
+        if s[i] < 48 or s[i] > 57 or i > 17:
+            return -1
+        v = v * 10 + cast[int64](s[i] - 48)
+        i = i + 1
+    return v
+
+
+extern def sys_stat_p9(path: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64) -> int64
+
+cli_st: Array[192, uint8]
+
+
+# What a path is, by its 9P stat record (the qid's type at 8, the mode at
+# 21): 1 a directory, 0 anything else, -1 not there (cli_reason says why)
+# or a name too long for the record's 192 bytes (the caller then finds out
+# by opening it).
+@noinline
+def cli_isdir(path: Ptr[uint8]) -> int32:
+    n: int64 = sys_stat_p9(path, &cli_st[0], 192)
+    if n < 43:
+        return -1
+    if (cli_st[8] & 0x80) != 0 or (cli_st[24] & 0x80) != 0:
+        return 1
+    return 0
+
+
+# A message a program makes of pieces, as the older programs do
+# (write_str(2, "cp: cannot open "); write_str(2, path); ...): the pieces
+# are collected and the line is one write when the piece that ends in a
+# line feed has come.
+@noinline
+def out_piece(fd: int32, s: Ptr[uint8]):
+    out_fd(fd)
+    out_s(s)
+    if cli_on > 0 and cli_ob[cli_on - 1] == 10:
+        out_flush()

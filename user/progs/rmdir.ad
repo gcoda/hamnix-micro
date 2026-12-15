@@ -4,6 +4,7 @@
 # remove takes a file or an empty directory by its name; rmdir first asks
 # what the name is, and refuses a file.  Status 1 if any name was refused.
 
+from lib.clihelp import help_if
 extern def sys_unlink(path: Ptr[char]) -> int32
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_stat_p9(path: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64) -> int64
@@ -25,6 +26,7 @@ def refuse(path: Ptr[uint8], why: Ptr[uint8]):
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: rmdir DIR...   (removes empty directories; rm -r removes one with what is in it)\n", 1)
     if argc < 2:
         say("rmdir: missing operand (rmdir NAME...)\n")
         return 1

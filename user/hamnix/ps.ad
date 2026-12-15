@@ -3,63 +3,62 @@
 # this is ordinary source here and is changed where needed (docs/PROVENANCE.md).
 # user/ps.ad
 #
-# Minimal Hamnix `ps`: dumps the three /proc snapshots the M16.36
-# kernel exposes (version, uptime, tasks) onto stdout. Equivalent in
-# spirit to `cat /proc/version /proc/uptime /proc/tasks` on Linux,
-# bundled into one binary so hamsh can demo it without per-file
-# coreutils.
-#
-# Reads each /proc file by re-opening it, draining via 128-byte
-# SYS_READ calls, and writing to stdout. Re-opens (rather than one
-# big buffer) so the kernel's snapshot semantics are honest — uptime
-# read AFTER tasks reflects the moment we opened it, which matches
-# what users expect from /proc.
+# ps: the processes and kernel threads, a line each, as the kernel's
+# /proc/tasks has them (PID PPID STATE PRI KIND MEM-KB KSTK USTK TIME-MS
+# NAME).  Every one is always shown, so the options that ask for that on
+# Unix are taken and change nothing: ps -e, -A, -a, -x, -f, -l, -u, and
+# "ps aux", "ps ax".  Since the QA pass of 2026-12-15 the table is all it
+# prints (it printed /proc/version and /proc/uptime first, each under a
+# "--- NAME ---" line: `uname -a` and `uptime` say those).
 
 extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_close(fd: int32) -> int32
+from lib.cli import cli_prog, cli_usage, cli_opt, cli_i, cli_bad, cli_cannot
+
+ps_buf: Array[256, uint8]
 
 
-CHUNK: uint64 = 128
-
-
-def strlen_u8(s: Ptr[uint8]) -> uint64:
-    n: uint64 = 0
-    while s[n] != 0:
-        n = n + 1
-    return n
-
-
-def write_str(fd: int32, s: Ptr[uint8]):
-    sys_write(fd, s, strlen_u8(s))
-
-
-def cat_proc(path: Ptr[char]) -> int32:
-    # Open + drain + close. Errors come out as a single line on stderr
-    # so the rest of the run still produces useful output if one of
-    # the entries goes missing in a future kernel.
-    fd: int32 = sys_open(path)
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    cli_prog = "ps"
+    cli_usage = "usage: ps   (every process and kernel thread; -e -A -a -x -f -l -u and aux are taken and change nothing)"
+    while cli_opt(argc, argv, "eAaxflu") != 0:
+        pass
+    if cli_i < argc:
+        # "ps aux", "ps ax", "ps -ef": BSD's letters without the dash
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[cast[uint64](cli_i)])
+        k: uint64 = 0
+        while a[k] == 97 or a[k] == 117 or a[k] == 120 or a[k] == 101 or a[k] == 102:
+            k = k + 1
+        if a[k] != 0 or cli_i + 1 < argc:
+            cli_bad("no operands: ", a)
+    fd: int32 = sys_open("/proc/tasks")
     if fd < 0:
-        write_str(2, "[ps] open failed: ")
-        write_str(2, cast[Ptr[uint8]](path))
-        write_str(2, "\n")
-        return -1
-    buf: Array[128, uint8]
+        cli_cannot("open", "/proc/tasks")
+        return 1
+    # the file's lines are whole in what one read gives (the kernel makes
+    # the table at the open), so each write ends at a line's end when the
+    # buffer is cut at the last line feed
+    have: uint64 = 0
     while True:
-        n: int64 = sys_read(fd, &buf[0], CHUNK)
+        n: int64 = sys_read(fd, &ps_buf[have], 256 - have)
         if n <= 0:
             break
-        sys_write(1, &buf[0], cast[uint64](n))
+        have = have + cast[uint64](n)
+        cut: uint64 = have
+        while cut > 0 and ps_buf[cut - 1] != 10:
+            cut = cut - 1
+        if cut == 0:
+            cut = have
+        if sys_write(1, &ps_buf[0], cut) < 0:
+            break
+        i: uint64 = 0
+        while cut + i < have:
+            ps_buf[i] = ps_buf[cut + i]
+            i = i + 1
+        have = i
+    if have > 0:
+        sys_write(1, &ps_buf[0], have)
     sys_close(fd)
-    return 0
-
-
-def main() -> int32:
-    write_str(1, "--- /proc/version ---\n")
-    cat_proc("/proc/version")
-    write_str(1, "--- /proc/uptime ---\n")
-    cat_proc("/proc/uptime")
-    write_str(1, "--- /proc/tasks ---\n")
-    cat_proc("/proc/tasks")
     return 0

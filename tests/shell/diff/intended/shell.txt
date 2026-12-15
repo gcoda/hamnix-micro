@@ -6,6 +6,10 @@
 hamsh$ echo mixed"quotes"'here'
 mixedquoteshere
 --- status 0
+@ 7 | echo -n since 2026-12-15, in the shell and in /bin/echo (0.8 printed '-n')
+=== echo -n no newline
+hamsh$ echo -n no newline
+--- status 0
 @ 10 | the shell's PATH is /bin:/sd/bin:/n/flash/bin since programs run from the card (2026-12-03): the card's and the flash's /bin after /bin; /sbin and /usr/bin never existed here.
 === echo $HOME $PATH $USER
 hamsh$ echo $HOME $PATH $USER
@@ -49,6 +53,11 @@ hamsh: parse error [line 1]: empty command
 hamsh$ cd -
 /
 --- status 0
+@ 61 | a built-in's message names it once, in one write on the standard error, since 2026-12-15 (run_builtin; it was 'cmd: cmd: text')
+=== popd
+hamsh$ popd
+popd: directory stack empty
+--- status 1
 @ 77 | /bin has hget and httpd since 2026-12-12 (docs/net.md 2b), two more names that start with h
 === echo /bin/h*
 hamsh$ echo /bin/h*
@@ -62,6 +71,14 @@ hamsh$ echo /bin/*e*
 @ 80 | ls leaves out a name that starts with a dot unless -a is given, as on Unix, since 2026-12-12 (/tmp/g holds .hidden; 0.8's ls hid no names)
 === ls /tmp/g
 hamsh$ ls /tmp/g
+a1
+a2
+b1
+--- status 0
+@ 81 | ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
+=== ls -a /tmp/g
+hamsh$ ls -a /tmp/g
+.hidden
 a1
 a2
 b1
@@ -93,6 +110,16 @@ hamsh$ seq 1 200 | grep 1 | sort -r | head -30 | tr 0-9 a-j | wc
 hamsh$ ls /nonexistent | wc
 ls: /nonexistent: no such file or directory
 0 0 0
+--- status 0
+@ 103 | true and false are there as a pipeline's stage since 2026-12-15 (0.8: 'command not found')
+=== false | true ; echo $status
+hamsh$ false | true ; echo $status
+0
+--- status 0
+@ 104 | true and false are there as a pipeline's stage since 2026-12-15 (0.8: 'command not found')
+=== true | false ; echo $status
+hamsh$ true | false ; echo $status
+1
 --- status 0
 @ 105 | hamsh is one language since 2026-12-04, Python with commands in it (docs/hamsh-python.md): an error is a Python exception and its traceback is printed (status 1); 0.8 printed `hamsh: ...` lines or went on
 === nosuchcommand
@@ -146,6 +173,22 @@ twice gives 42
 @ 148 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. /bin has plumb since the plumber (2026-12-08). sntp since 2026-12-12 (the clock from a time server). Since 2026-12-12 also chmod and usertest (users and permissions, docs/users.md). Since 2026-12-12 also hget, httpd and sftpd (docs/net.md 2b). Since 2026-12-13 also mkhmfs and fsck (docs/fs.md). Since 2026-12-13 also adderc (Adder compiled on the device, docs/onboard-compiler.md). Since 2026-12-14 also phoned, phone and sms (the phone, docs/phone.md).
 === source /tmp/s.hsh
 hamsh$ source /tmp/s.hsh
+script started
+script word alpha
+script word beta
+script word gamma
+script n is 42
+twice gives 42
+66 66 362
+--- status 0
+@ 149 | source names the file and the kernel's reason since 2026-12-15
+=== source /nonexistent
+hamsh$ source /nonexistent
+source: cannot open /nonexistent: file does not exist
+--- status 1
+@ 151 | `. FILE` is `source FILE` since 2026-12-15, as in sh (0.8 looked for a program named '.')
+=== . /tmp/s.hsh
+hamsh$ . /tmp/s.hsh
 script started
 script word alpha
 script word beta
@@ -238,25 +281,25 @@ after dash c
 hamsh$ ls /tmp/g | wc
 9 9 34
 --- status 0
-@ 198 | the process numbers are higher: `$( )` lines earlier in the session start a process each now
+@ 198 | the process numbers are higher: `$( )` lines earlier in the session start a process each now. The process numbers are higher: `true | false` before them starts processes now (2026-12-15)
 === sleep 1 &
 hamsh$ sleep 1 &
-[1] 95
+[1] 102
 --- status 0
-@ 203 | the process numbers are higher: `$( )` lines earlier in the session start a process each now
+@ 203 | the process numbers are higher: `$( )` lines earlier in the session start a process each now. The process numbers are higher: `true | false` before them starts processes now (2026-12-15)
 === sleep 2 &
 hamsh$ sleep 2 &
-[2] 96
+[2] 103
 --- status 0
-@ 204 | the process numbers are higher: `$( )` lines earlier in the session start a process each now
+@ 204 | the process numbers are higher: `$( )` lines earlier in the session start a process each now. The process numbers are higher: `true | false` before them starts processes now (2026-12-15)
 === sleep 2 &
 hamsh$ sleep 2 &
-[3] 97
+[3] 104
 --- status 0
-@ 205 | the process numbers are higher: `$( )` lines earlier in the session start a process each now
+@ 205 | the process numbers are higher: `$( )` lines earlier in the session start a process each now. The process numbers are higher: `true | false` before them starts processes now (2026-12-15)
 === sleep 2 &
 hamsh$ sleep 2 &
-[4] 98
+[4] 105
 --- status 0
 @ 209 | the job that stays to the session's end sleeps 300 s, not 30 (2026-12-11): from here to the end the session takes 27 s on an idle PC, and on a loaded one the sleep ran out and its "Done" was printed into the last command
 === sleep 300 &
@@ -284,6 +327,11 @@ hamsh$ jobs
 hamsh$ kill %7
 kill: no such job
 --- status 1
+@ 219 | kill takes a signal (-KILL -TERM -INT -HUP, -0, -l) and several processes, and says when a number is no process, since 2026-12-15
+=== kill 99999
+hamsh$ kill 99999
+kill: 99999: no such process
+--- status 1
 @ 223 | since 2026-12-04 the language's command lines run on the shell's command-line runner: the job-control built-ins (kill, wait, fg, bg) take a job spec %N and say on the standard error why they failed (status 1); 0.8 read %N as an operator and gave a parse error, or failed without a word
 === bg
 hamsh$ bg
@@ -299,7 +347,7 @@ fg: no such job
 hamsh$ wait %9
 wait: no such job
 --- status 1
-@ 232 | /bin has more programs since 2026-12-01 (as @97); since 2026-12-04 (one language) a name that is neither a variable nor a command (`hel`) is a NameError with its traceback, status 1 /bin has plumb since the plumber (2026-12-08). sntp since 2026-12-12 (the clock from a time server). Since 2026-12-12 also chmod and usertest (users and permissions, docs/users.md). Since 2026-12-12 also hget, httpd and sftpd (docs/net.md 2b). Since 2026-12-13 also mkhmfs and fsck (docs/fs.md). Since 2026-12-13 also adderc (Adder compiled on the device, docs/onboard-compiler.md). Since 2026-12-14 also phoned, phone and sms (the phone, docs/phone.md).
+@ 232 | /bin has more programs since 2026-12-01 (as @97); since 2026-12-04 (one language) a name that is neither a variable nor a command (`hel`) is a NameError with its traceback, status 1 /bin has plumb since the plumber (2026-12-08). sntp since 2026-12-12 (the clock from a time server). Since 2026-12-12 also chmod and usertest (users and permissions, docs/users.md). Since 2026-12-12 also hget, httpd and sftpd (docs/net.md 2b). Since 2026-12-13 also mkhmfs and fsck (docs/fs.md). Since 2026-12-13 also adderc (Adder compiled on the device, docs/onboard-compiler.md). Since 2026-12-14 also phoned, phone and sms (the phone, docs/phone.md). Ctrl-B moves the cursor left since 2026-12-15 (the keys of this line type Ctrl-B four times, then Ctrl-K: ' here' is cut; 0.8 ignored Ctrl-B)
 === !keys echo history one\r
 === !keys echo history two\r
 === !keys \e[A\e[A\e[B\r
@@ -335,8 +383,8 @@ hamsh$ echo editedinien
 editedinien
 hamsh$ echo XX home end tail
 XX home end tail
-hamsh$ echo kill to end here
-kill to end here
+hamsh$ echo kill to end
+kill to end
 hamsh$ echo after ctrl-u
 after ctrl-u
 hamsh$ echo word1
@@ -399,6 +447,43 @@ Traceback (most recent call last):
   File "<stdin>", line 1, in <module>
 ModuleNotFoundError: no module named 'nosuchmodule'
 --- status 1
+@ 243 | a built-in's message names it once, in one write on the standard error, since 2026-12-15 (run_builtin; it was 'cmd: cmd: text')
+=== hamui
+hamsh$ hamui
+hamui: usage: hamui <subcommand> [args]
+--- status 1
+@ 245 | a built-in's message names it once, in one write on the standard error, since 2026-12-15 (run_builtin; it was 'cmd: cmd: text')
+=== pygame
+hamsh$ pygame
+pygame: usage: pygame <verb> [args]
+--- status 1
+@ 247 | a built-in's message names it once, in one write on the standard error, since 2026-12-15 (run_builtin; it was 'cmd: cmd: text')
+=== setuid 0
+hamsh$ setuid 0
+setuid: permission denied (only hostowner may change uid)
+--- status 1
+@ 249 | a built-in's message names it once, in one write on the standard error, since 2026-12-15 (run_builtin; it was 'cmd: cmd: text')
+=== setuid nobody
+hamsh$ setuid nobody
+setuid: non-numeric uid
+--- status 1
+@ 251 | the message has the kernel's reason since 2026-12-15 (lib/cli.ad: cannot VERB PATH: reason)
+=== rm /tmp/g/a1 /tmp/g/a2 /tmp/g/b1 /tmp/g/.hidden /tmp/g/out /tmp/g/err /tmp/g/both /tmp/g/o2 /tmp/g/e2 /tmp/g/wcout /tmp/g/empty
+hamsh$ rm /tmp/g/a1 /tmp/g/a2 /tmp/g/b1 /tmp/g/.hidden /tmp/g/out /tmp/g/err /tmp/g/both /tmp/g/o2 /tmp/g/e2 /tmp/g/wcout /tmp/g/empty
+rm: cannot remove /tmp/g/empty: file does not exist
+--- status 1
+@ 253 | ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
+=== ls /tmp
+hamsh$ ls /tmp
+a.hsh
+a2.hsh
+bad.hsh
+count
+e.hsh
+m.hsh
+s.hsh
+s2.hsh
+--- status 0
 @ 256 | a shell started from the shell is a nested shell since 2026-12-09 (David; handbook 8.6a): it prints only its prompt. The bring-up marks, the banner and "shell ready" are the first shell's of a session.
 === !nowait hamsh
 === echo in a child shell "[$parentmark]"

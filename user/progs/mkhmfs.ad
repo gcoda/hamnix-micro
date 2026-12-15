@@ -12,6 +12,7 @@
 # here, with ordinary writes (Ctrl-C stops it); the file system is the
 # kernel's work ("hmfs format" written to /dev/sd/ctl).
 
+from lib.clihelp import help_if
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open(path: Ptr[uint8]) -> int32
@@ -72,6 +73,7 @@ def usage() -> int32:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: mkhmfs [-f] [-s MB]\n  makes /sd/hamnix.fs (MB megabytes, default 64) and an empty hmfs in it, mounted at /n/card\n  -f  also when /sd/hamnix.fs exists: A NEW, EMPTY FILE SYSTEM IN IT (what it holds is lost)\n", 1)
     FILE = "/sd/hamnix.fs"
     force: uint32 = 0
     mb: uint64 = 64

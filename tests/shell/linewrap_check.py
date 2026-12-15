@@ -250,7 +250,10 @@ def main():
     # a trailing colon after a command's argument is not a block
     scr, raw = run(b"echo Note:", W)
     scr2, raw2 = run([b"if 1:\r", b"    echo blk-ok\r"], W)
-    check(scr[:2] == ["hamsh$ echo Note:", "Note:"] and scr[2].startswith("hamsh$ echo end") and "blk-ok" in scr2 and any(l.startswith("> ") for l in scr2),
+    # (the next prompt follows the output; what was typed ahead at it is
+    # painted once, in the part run() cuts off: 2026-12-15, a burst of keys
+    # is painted once)
+    check(scr[:2] == ["hamsh$ echo Note:", "Note:"] and scr[2].startswith("hamsh$") and "blk-ok" in scr2 and any(l.startswith("> ") for l in scr2),
           "`echo Note:` runs at once (no block, no \"> \" prompt) (%r); `if 1:` still opens a block, ended by a blank line (%r)" % (scr[:2], [l for l in scr2 if l][:4]))
 
     r.end()

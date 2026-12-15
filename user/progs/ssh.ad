@@ -27,6 +27,7 @@
 # must match after), seed (the random generator's).  No rekeying (OpenSSH
 # asks for it after gigabytes), no forwarding, no scp or sftp.
 
+from lib.clihelp import help_if
 from lib.crypto.sha2 import Sha256, sha256_init, sha256_update, sha256_final, sha256
 from lib.crypto.c25519 import x25519, x25519_base, ed25519_pubkey, ed25519_sign, ed25519_verify
 from lib.crypto.chacha import ccp_seal, ccp_open, ccp_length
@@ -1553,6 +1554,7 @@ def usage() -> int32:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: ssh [-i KEY] [-p PORT] [-l USER] [USER@]ADDRESS [COMMAND...] | ssh -D | ssh -k | ssh -K | ssh -T\n", 1)
     port: Ptr[uint8] = "22"
     usr: Ptr[uint8] = "hamnix"
     keyf: Ptr[uint8] = "/etc/ssh/id_ed25519"

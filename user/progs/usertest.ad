@@ -11,6 +11,7 @@
 # guessed number, and a file opened for reading that is then written.
 # A line for each check, "user ok: ..." or "user FAIL: ...".
 
+from lib.clihelp import help_if
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open(path: Ptr[uint8]) -> int32
@@ -108,6 +109,7 @@ def denied() -> uint32:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: usertest PID FILE [SRVNAME]   (a test program: run in a process of the user none)\n", 1)
     if argc < 3:
         out("usage: usertest PID FILE [SRVNAME]   (in a process of the user none)\n")
         return 2

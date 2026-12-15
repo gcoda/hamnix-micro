@@ -18,8 +18,9 @@ compared with what the file says.  The file's lines:
     > N           it printed exactly N lines
     @keys BYTES   send these bytes as they are (a Python bytes literal without
                   the b'': \\x03 is Ctrl-C), with no Enter, and go on
-    @until REGEX  wait until REGEX is found in what the terminal shows from
-                  the last $ or @until on (for a command that @keys ends)
+    @until REGEX  wait until REGEX is found in the bytes the terminal was
+                  sent since the last $ or @until (^ and $ are a line's;
+                  the lines end in \\r\\n; for what @keys typed)
 
 After a "$" line the test types `echo "<<" $status ">>"` and waits for its
 answer, so every wait is for something the device prints.  A command that
@@ -113,7 +114,7 @@ for c in cases:
             emu.send(ast.literal_eval("b'" + text + "'"))
         else:
             checks += 1
-            if not emu.wait(text.encode(), LIMIT, since):
+            if not emu.wait(b"(?m)" + text.encode(), LIMIT, since):
                 bad([c[0], "@until " + text, None, c[3]], "not seen", clean(bytes(emu.buf[since:])))
                 resync()
             since = len(emu.buf)
@@ -132,8 +133,14 @@ for c in cases:
         continue
     emu.wait(rb"hamsh\$ $", 5, m.end())
     out = []
+    first = True
     for l in clean(bytes(emu.buf[p0:m.start()])):
-        # the prompt's lines (the command as typed, the question) are not output
+        # the command as it was echoed (behind a prompt printed before it
+        # was typed) and the prompt's lines are not output
+        if first and l == c[1].rstrip():
+            first = False
+            continue
+        first = False
         if l.startswith("hamsh$") or l.startswith("> "):
             continue
         out.append(l)

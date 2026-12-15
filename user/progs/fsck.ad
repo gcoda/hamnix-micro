@@ -7,6 +7,7 @@
 # argument: the card's /n/card and, if the flash holds an hmfs, /n/flash.
 # Status 0 when everything checked is clean, 1 otherwise.
 
+from lib.clihelp import help_if
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open(path: Ptr[uint8]) -> int32
@@ -75,6 +76,7 @@ def check(ctl: Ptr[uint8], cmd: Ptr[uint8], key: Ptr[uint8], label: Ptr[uint8]) 
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: fsck [card|flash]\n  checks the hmfs of /n/card (the card's /sd/hamnix.fs) and of /n/flash\n", 1)
     card: uint32 = 1
     flash: uint32 = 1
     if argc == 2:

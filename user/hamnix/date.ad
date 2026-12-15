@@ -20,6 +20,7 @@
 # date says so and its status is 1, as before (Hamnix's date read
 # /proc/realtime, which is still there).
 
+from lib.clihelp import help_if
 extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_open_write(path: Ptr[uint8]) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -282,6 +283,7 @@ def parse_set(s: Ptr[uint8], now: int64) -> int64:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: date [-u] [+FORMAT] [-s 'YYYY-MM-DD HH:MM[:SS]' | -s HH:MM[:SS] | -s @SECONDS]\n", 1)
     utc: int32 = 0
     fmt: Ptr[uint8] = "%Y-%m-%d %H:%M:%S %Z"
     setarg: Array[64, uint8]
@@ -343,7 +345,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         sys_close(fd)
         now = t
     if now == 0:
-        _wstr(2, "date: RTC unavailable (boot epoch unset)\n")
+        _wstr(2, "date: the clock is not set (date -s sets it)\n")
         return 1
     show(now, fmt)
     return 0

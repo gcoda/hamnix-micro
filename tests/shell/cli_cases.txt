@@ -56,3 +56,560 @@ $ hamsh -c 'for i in range(3) { echo bg$i }' &
 ~ ^\[1\] \d+
 $ wait
 = bg2
+
+== every program answers --help
+# the usage on standard output, status 0; -h too where the program has no
+# -h of its own (lib/cli.ad's cli_opt, lib/clihelp.ad's help_if)
+$ for p in $(ls /bin) { if p in ("hello", "crel", "regprobe", "echo", "adderc", "kill") { continue } ; r = $($p --help) ; if r.status != 0 or not r.text.startswith("usage: " + p) { echo BAD $p ${r.status} } } ; echo checked
+= checked
+! BAD
+# (kill is the shell's own)
+$ kill --help
+~ ^usage: kill 
+? 0
+$ cat --help
+~ ^usage: cat \[-n\] \[FILE\.\.\.\]
+? 0
+$ cat -h | wc -l
+= 1
+$ ls -h /bin/cat
+= /bin/cat
+$ grep -h a /dev/null
+? 1
+$ halt --help
+~ ^usage: halt
+? 0
+$ hamsh --help
+~ ^usage: hamsh
+? 0
+$ cat --help > /tmp/h.out 2> /tmp/h.err ; wc -c < /tmp/h.err ; rm /tmp/h.out /tmp/h.err
+= 0
+
+== an option a program does not have
+# the program's name, the option, the usage, on standard error; status 2
+$ ls -z
+= ls: unknown option -z
+~ ^usage: ls 
+? 2
+$ wc -x /bin/cat
+= wc: unknown option -x
+? 2
+$ cat --bogus
+= cat: unknown option --bogus
+? 2
+$ rm -x f
+= rm: unknown option -x
+? 2
+$ sort -o out
+= sort: unknown option -o
+? 2
+$ od -x /bin/cat
+= od: unknown option -x
+? 2
+$ ps -q
+= ps: unknown option -q
+? 2
+$ free -x
+= free: unknown option -x
+? 2
+$ ls -z 2> /dev/null | wc -c
+= 0
+$ head -n
+= head: an argument is missing after -n
+? 2
+$ cp
+= cp: a source and a destination are needed
+~ ^usage: cp 
+? 2
+$ rm
+= rm: missing operand
+? 2
+
+== options as getopt reads them
+$ printf 'b\na\nc\na\n' > f ; printf 'one two\nthree\n' > g ; mkdir d
+$ cat -- f | wc -l
+= 4
+$ cat - < f | wc -l
+= 4
+$ cat f - g < g | wc -l
+= 8
+$ ls -la f
+~ ^-rw-r--r-- hmicro 8.*	f$
+$ ls -l -a -- f
+~ ^-rw-r--r-- hmicro 8.*	f$
+$ wc -lc f
+= 4 8 f
+$ wc -l -c -- f
+= 4 8 f
+$ head -n2 f
+> 2
+$ head -n 2 f
+> 2
+$ head -2 f
+> 2
+$ tail -n1 g
+= three
+$ rm -rf -- nosuch
+? 0
+$ grep -- -x f
+? 1
+
+== cat
+$ cat -n f
+=      1	b
+=      4	a
+$ cat d
+= cat: d: is a directory
+? 1
+$ cat nofile f
+= cat: cannot open nofile: file does not exist
+= b
+? 1
+
+== ls
+$ echo x > B ; echo x > a ; echo x > .dot ; ls
+= B
+= a
+= d
+= f
+= g
+! \.dot
+$ ls | head -2 | tail -1
+= a
+$ ls -r | head -1
+= g
+$ ls -a | head -1
+= .dot
+$ ls -d d
+= d
+> 1
+$ ls -ld d
+~ ^drwxr-xr-x hmicro 0.*	d$
+> 1
+$ ls -d
+= .
+$ ls /bin | head -3
+= adderc
+= cat
+= chmod
+$ ls -l /bin | head -1
+~ ^-r-xr-xr-x hmicro \d+	adderc$
+$ ls -lh /bin/adderc
+~ ^-r-xr-xr-x hmicro \d+(\.\d)?K	/bin/adderc$
+$ ls nofile f
+= ls: nofile: no such file or directory
+= f
+? 1
+$ rm B a .dot
+
+== cp, mv, rm, mkdir, touch
+# several sources go into a directory (cp a b dir copied a onto b)
+$ cp f g d ; ls d ; wc -c < g
+= f
+= g
+= 14
+$ cp f g nodir
+= cp: nodir is not a directory (several sources go into one)
+? 1
+$ cp -R d d2 ; ls d2
+= f
+= g
+$ cp nofile x
+= cp: cannot open nofile: file does not exist
+? 1
+$ cp f /nodir/x
+= cp: cannot create /nodir/x: directory does not exist
+? 1
+$ echo 1 > m1 ; echo 2 > m2 ; mv m1 m2 d2 ; ls d2 ; ls m1 m2
+= m1
+= m2
+= ls: m1: no such file or directory
+$ mv m1 m2 nodir
+= mv: nodir is not a directory (several sources go into one)
+? 1
+# a directory is renamed where the kernel has a rename
+$ mv d2 d3 ; ls d3 | wc -l ; ls d2
+= 4
+= ls: d2: no such file or directory
+$ mv nofile x
+= mv: cannot open nofile: file does not exist
+? 1
+$ rm nofile
+= rm: cannot remove nofile: file does not exist
+? 1
+$ rm d3
+= rm: cannot remove d3: directory not empty (rm -r removes it and what is in it)
+? 1
+$ rm -r d3 ; ls d3
+= ls: d3: no such file or directory
+$ mkdir -p p1/p2/p3 ; ls p1/p2
+= p3
+$ mkdir -p p1/p2/p3
+? 0
+$ mkdir p1
+= mkdir: cannot create directory p1: file exists
+? 1
+$ ls -d ./-p
+? 1
+$ rm -r p1
+# touch leaves a file that is there as it is (it emptied it)
+$ echo content > tf ; touch tf ; cat tf
+= content
+$ touch new1 new2 ; wc -c new1 new2
+= 0 new1
+= 0 new2
+= 0 total
+$ touch /nodir/x
+= touch: cannot touch /nodir/x: directory does not exist
+? 1
+$ rm tf new1 new2
+
+== wc, head, tail
+$ wc nofile
+= wc: cannot open nofile: file does not exist
+? 1
+$ wc d
+= wc: d: is a directory
+? 1
+$ wc f g
+= 4 4 8 f
+= 2 3 14 g
+= 6 7 22 total
+$ head -c 3 f | od
+= 62 0a 61
+$ head f g
+= ==> f <==
+= ==> g <==
+> 9
+$ head -n 0 f | wc -c
+= 0
+$ head nofile
+= head: cannot open nofile: file does not exist
+? 1
+$ tail -n +3 f
+= c
+> 2
+$ tail -c 4 g | od
+= 72 65 65 0a
+$ tail f g | wc -l
+= 9
+$ tail -x f
+= tail: unknown option -x
+? 2
+$ seq 1 3000 | tail -2
+= 2999
+= 3000
+# tail -f: what is added to the file comes, until Ctrl-C
+$ echo first > tfile
+$ tail -f tfile &
+~ ^\[\d+\] \d+
+$ echo second >> tfile ; sleep 1
+= second
+$ kill %+ ; sleep 1
+$ jobs
+! Running
+
+== grep
+$ grep -q a f
+? 0
+> 0
+$ grep -q zzz f
+? 1
+$ grep -l a f g
+= f
+> 1
+$ grep -h a f g
+= a
+! f:
+$ grep -s a nofile
+? 2
+> 0
+$ grep a nofile
+= grep: cannot open nofile: file does not exist
+? 2
+$ grep a d
+= grep: d: is a directory
+? 2
+$ grep -c a f
+= 2
+$ grep z f
+? 1
+$ grep -Z a f
+= grep: unknown option -Z
+? 2
+$ if grep -q a f { echo found } else { echo none }
+= found
+
+== sort, uniq, tr, cut, od, tee, seq, echo
+$ sort nofile
+= sort: cannot open nofile: file does not exist
+? 2
+$ sort f | uniq -c
+= 2 a
+= 1 b
+= 1 c
+# a long line is a line (uniq cut it at 1023 bytes: two lines that began alike became one)
+$ x = 'a' * 1500 ; y = x + 'b' ; echo $x > long ; echo $y >> long ; uniq long | wc
+= 2 2 3003
+$ uniq nofile
+= uniq: cannot open nofile: file does not exist
+? 1
+$ echo hello | tr
+= tr: a set of characters is needed
+? 2
+$ echo a:b:c | cut -d: -f2
+= b
+$ echo abc | cut
+= cut: one of -f, -c and -b is needed
+? 2
+$ printf 'hi\n' | od -c
+=   h   i  \n
+$ echo hi | od -A n -t x1
+= 68 69 0a
+$ echo one | tee t1 t2 > /dev/null ; cat t1 t2
+> 2
+$ echo two | tee -a t1 > /dev/null ; cat t1
+= one
+= two
+$ ls ./-a
+? 1
+$ echo x | tee /nodir/x
+= tee: cannot open /nodir/x: directory does not exist
+= x
+? 1
+$ seq 1 2 7
+= 1
+= 3
+= 5
+= 7
+$ seq 5 -2 1
+= 5
+= 3
+= 1
+$ seq -1 1
+= -1
+= 0
+= 1
+$ seq -s , 4
+= 1,2,3,4
+$ seq -w 8 10
+= 08
+= 09
+= 10
+$ seq 3 1
+> 0
+? 0
+$ seq 1 0 5
+= seq: the step is 0
+? 2
+$ seq a
+~ ^seq: not a whole number
+? 2
+$ echo -n abc ; echo def
+= abcdef
+$ /bin/echo -n abc ; /bin/echo def
+= abcdef
+$ rm t1 t2 long tfile
+
+== ps, free, date, kill
+$ ps | head -1
+=   PID  PPID STATE PRI KIND  MEM-KB  KSTK  USTK  TIME-MS NAME
+$ ps aux | grep -c hamsh
+~ ^[1-9]
+$ ps -ef | head -1
+~ ^ +PID
+$ free | head -1
+=                      total        used        free
+$ free
+~ ^Mem: +\d+ +\d+ +\d+$
+$ free -m
+~ ^Mem: +1[0-9] +\d+ +\d+$
+$ free -h
+~ ^Mem: +1\d\.\dM +\d+(\.\d)?[KM] +\d+\.\dM$
+$ kill 99999
+= kill: 99999: no such process
+? 1
+$ kill -9 99999
+= kill: 99999: no such process
+? 1
+$ kill -l
+~ ^KILL \(9, the default\)  TERM \(15\)  INT \(2\)  HUP \(1\)
+$ kill -QUIT 1
+= kill: unknown signal (kill -l lists them)
+? 2
+$ kill
+~ ^usage: kill 
+? 2
+$ kill -0 99999
+? 1
+$ sleep 30 &
+~ ^\[\d+\] \d+
+$ pid = int($(ps | grep sleep | head -1).split()[0]) ; kill -0 $pid
+? 0
+$ kill -TERM $pid ; sleep 1
+$ jobs
+! Running
+$ kill -0 $pid
+? 1
+$ wait 99999
+= wait: 99999: not a process this shell started
+? 127
+
+== help
+$ help | tail -1
+~ ^  more          help TOPIC: sh python keys jobs status
+$ help sh | head -1
+~ ^hamsh for a sh user
+$ help keys | grep -c Ctrl
+~ ^1[0-9]$
+$ help ls
+~ ^usage: ls 
+$ help nosuch
+~ ^help: no topic and no program of that name
+? 1
+# every line of a topic fits flick's terminal (53 columns)
+$ for t in ("sh", "python", "keys", "jobs", "status") { for l in $(help $t) { if len(l) > 52 { echo LONG $t $l } } } ; echo measured
+= measured
+! LONG
+
+== words of a command line
+# a byte of a UTF-8 character is a letter of a word (the lexer skipped it:
+# echo héllo printed hllo, and a file was opened under another name)
+$ echo héllo wörld ✓ | od
+= 68 c3 a9 6c 6c 6f 20 77 c3 b6 72 6c 64 20 e2 9c
+$ echo x > résumé.txt ; ls r*
+= résumé.txt
+$ cat résumé.txt ; rm résumé.txt
+= x
+$ echo Hello! a!b ! end
+= Hello! a!b ! end
+$ echo y > 'sp ace' ; cat sp\ ace
+= y
+$ echo a\$b a\\b \"q\"
+= a$b a\b "q"
+$ echo ${HOME} ${HOME}/x "${HOME}" $HOME
+= /home /home/x /home /home
+$ echo [${nosuchname}]
+= []
+$ false ; echo "st=$? $status" $?
+= st=1 1 1
+# a word of several parts longer than 1023 bytes is refused, not cut
+$ x = 'a' * 600 ; echo $x$x | wc -c
+~ a word made of several parts is longer than 1023 bytes: the command was NOT run
+! ^1024$
+$ echo $x | wc -c
+= 601
+$ rm 'sp ace'
+
+== a command as a condition
+$ if grep -q a f { echo found } else { echo none }
+= found
+$ if grep -q zzz f { echo found } else { echo none }
+= none
+$ if not grep -q zzz f { echo notfound }
+= notfound
+$ if cat nofile 2> /dev/null { echo y } elif cmp -s f f { echo elif-ok }
+= elif-ok
+$ if echo shown > /dev/null { echo and-true }
+= and-true
+$ n = 0 ; while not grep -q bbb long2 2> /dev/null { echo bbb >> long2 ; n = n + 1 } ; echo $n ; rm long2
+= 1
+$ ok = True ; if ok { echo var } ; if not ok { echo no } else { echo notvar }
+= var
+= notvar
+$ i = 0 ; while i < 3 { i = i + 1 } ; echo $i
+= 3
+$ x = 5 ; if x -1 { echo hmm }
+~ NameError: x is a variable here, not a command
+
+== the shell's own commands
+$ echo -n abc ; echo def
+= abcdef
+$ echo y | true ; echo $status
+= 0
+$ echo y | false ; echo $status
+= 1
+$ true | false | true ; echo $status
+= 0
+$ . /nofile
+= source: cannot open /nofile: file does not exist
+? 1
+$ echo 'echo sourced-$status' > s.sh ; . s.sh ; rm s.sh
+= sourced-0
+$ read
+= read: usage: read [-s] VAR
+? 1
+$ read 2> /dev/null
+> 0
+$ popd
+= popd: directory stack empty
+? 1
+$ type ls cd
+= /bin/ls
+= cd: shell built-in
+$ which nosuchprog
+~ nosuchprog: not found
+? 1
+$ nosuchprog -x
+= hamsh: command not found: nosuchprog
+? 127
+# (a name alone is the language's: a variable or a command)
+$ nosuchprog
+~ NameError: nosuchprog: not a variable or command
+? 1
+$ /tmp
+~ ^/tmp: 
+? 126
+# Ctrl-C ends `wait`, not the job (a job that never sleeps: the test's
+# clock stands still while the system is idle)
+$ hamsh -c 'while True { pass }' &
+~ ^\[\d+\] \d+
+# (the Ctrl-C is typed when "started" has come: the line is running then)
+@keys echo started ; wait\r
+@until ^started\r\n
+@keys \x03
+@until hamsh\$ $
+$ echo after-wait
+= after-wait
+$ jobs
+~ Running hamsh -c
+$ kill %% ; sleep 1
+$ jobs
+! Running
+
+== the line editor
+# the keys are typed, then Enter; the line that ran is what the editor held
+@keys world\x01echo hello \r
+@until ^hello world\r?$
+@keys echo ac\x02b\x06d\r
+@until ^abcd\r?$
+@keys echo keep drop\x02\x02\x02\x02\x02\x0b\r
+@until ^keep\r?$
+@keys echo abc\x02\x02\x04\r
+@until ^ac\r?$
+@keys echo one two\x1bbX\x1bfY\r
+@until ^one XtwoY\r?$
+@keys echo one two\x1b[1;5DX\x1b[1;5CY\r
+@until ^one XtwoY\r?$
+@keys echo one two\x01\x1bf\x1bd\r
+@until ^two\r?$
+@keys echo one two\x1b\x7fx\r
+@until ^one x\r?$
+@keys echo h\xc3\xa9\x1b[DX\r
+@until ^hX\xc3\xa9\r?$
+@keys echo a\xe2\x9c\x93b\x1b[D\x1b[DX\r
+@until ^aX\xe2\x9c\x93b\r?$
+@keys echo a\xc3\xa9\x7fb\r
+@until ^ab\r?$
+@keys echo a\xc3\xa9b\x1b[D\x1b[D\x1b[3~\r
+@until ^ab\r?$
+# the cursor stands by columns, not bytes: four é after "hamsh$ echo " put
+# it in column 16 (it was 20), Left in column 15
+@keys echo \xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\x1b[D
+@until \x1b\[16C(?s:.*)\x1b\[15C$
+@keys \x15
+# Tab: a name with a blank in it is completed with a backslash
+$ echo tabbed > 'my file.txt'
+@keys cat my\t\r
+@until ^tabbed\r?$
+$ rm 'my file.txt'

@@ -1,19 +1,19 @@
 # Commands of sys.ses that this tree answers differently from Hamnix Micro 0.8
 # on purpose, with what it prints now (compare.py; run.sh).  Number = the
 # command's place in the session.
-@ 2 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04). Since 2026-12-08 the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it): the root has mnt, and the namespace one more line.
+@ 2 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04). Since 2026-12-08 the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it): the root has mnt, and the namespace one more line. Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
 === ls /
 hamsh$ ls /
-tmp
-etc
-home
-dev
 bin
-proc
-srv
+dev
+etc
+fd
+home
 mnt
 net
-fd
+proc
+srv
+tmp
 --- status 0
 @ 3 | /proc has blocks since the PSRAM work and 9p since 2026-12-03 (the kernel's 9P connections). /proc/overflow went with the Feather's overflow part (2026-12-05).
 === ls /proc | wc
@@ -40,6 +40,21 @@ ProgArenaBlock: N kB
 FileDataRefused: N
 KernelHeapFailed: N
 ProgArenaFailed: N
+--- status 0
+@ 5 | the ended process that used the most stack is ls now (it sorts: 2026-12-15)
+=== cat /proc/stacks
+hamsh$ cat /proc/stacks
+handler stack: N of N bytes used by handlers, N by the boot code before them
+kernel stack of a process: N bytes above a guard of N; the most an ended process used: N
+the most user stack an ended process used: N (ls)
+TID KSTACK OF USTACK OF NAME
+N N N N N idle
+N N N N N reaper
+N N N N N display
+N N N N N keyboard
+N N N N N init
+N N N N N hamsh
+N N N N N cat
 --- status 0
 @ 7 | /proc/console counts what the echo filter recognised (echo_recognised, echo_bytes_held) and whether it is on (echo_filter) since the console fuzz test; which line is muted for echoing (echo_muted_uart, echo_muted_usb), how often one was heard again (echo_unmutes) and the bytes ignored on muted lines (echo_muted_bytes) since the per-line mute; every other place input is thrown away (echo_overflow, squelch_dropped, line_full_dropped, mux_leave_dropped) since the paste fix; each line's clock for the echo filter (echo_clock_uart, echo_clock_usb: on USB the host's frames) since 2026-12-05.
 === cat /proc/console
@@ -91,83 +106,89 @@ bind '#c/plumb' /mnt/plumb
 bind '#c/net' /net
 bind '#d' /fd
 --- status 0
-@ 10 | /proc/<pid> has threads since 2026-12-03: the threads of the process. syscall and mem since 2026-12-04 (kernel/ktrace.ad). fd since 2026-12-09: its open descriptors.
+@ 10 | /proc/<pid> has threads since 2026-12-03: the threads of the process. syscall and mem since 2026-12-04 (kernel/ktrace.ad). fd since 2026-12-09: its open descriptors. Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
 === ls /proc/self
 hamsh$ ls /proc/self
-note
 ctl
-ns
-threads
 fd
-syscall
 mem
+note
+ns
+syscall
+threads
 --- status 0
 @ 11 | ls now lists a path as POSIX's ls does (2026-12-04): a missing path is "ls: PATH: no such file or directory" (0.8: "ls: listdir failed: PATH")
 === ls /proc/1
 hamsh$ ls /proc/1
 ls: /proc/1: no such file or directory
 --- status 1
-@ 14 | /dev has flash and flashctl since flash storage; ticks and gpioev since the robot files; sd (the card's export) since the USB functions. Since 2026-12-04 the QEMU boards have /net (the LAN9118 Ethernet controller as /net/ether0: the boot namespace binds #c/net there). kmesg (the kernel's message ring) since 2026-12-04. /dev has wctl and plumb since 2026-12-08 (the terminal's size, the plumber). time and timezone since 2026-12-12 (the clock and the zone as files). Since 2026-12-12 also user and hostowner (docs/users.md). Since 2026-12-14 also eia2, the modem's serial line on the QEMU boards (docs/phone.md).
+@ 14 | /dev has flash and flashctl since flash storage; ticks and gpioev since the robot files; sd (the card's export) since the USB functions. Since 2026-12-04 the QEMU boards have /net (the LAN9118 Ethernet controller as /net/ether0: the boot namespace binds #c/net there). kmesg (the kernel's message ring) since 2026-12-04. /dev has wctl and plumb since 2026-12-08 (the terminal's size, the plumber). time and timezone since 2026-12-12 (the clock and the zone as files). Since 2026-12-12 also user and hostowner (docs/users.md). Since 2026-12-14 also eia2, the modem's serial line on the QEMU boards (docs/phone.md). Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
 === ls /dev
 hamsh$ ls /dev
-console
-null
-zero
-user
-hostowner
-sd
-kmesg
-ticks
 consctl
-power
-i2c
-mux
-wctl
-plumb
-time
-timezone
-model
-sht4x
-gpio
-gpioev
+console
 eia1
 eia2
-net
 flash
 flashctl
-screen
+gpio
+gpioev
+hostowner
+i2c
 keys
+kmesg
+model
+mux
+net
+null
+plumb
+power
+screen
+sd
+sht4x
+ticks
+time
+timezone
+user
+wctl
+zero
 --- status 0
-@ 15 | /dev has flash and flashctl since flash storage; ticks and gpioev since the robot files; sd (the card's export) since the USB functions. Since 2026-12-04 the QEMU boards have /net (the LAN9118 Ethernet controller as /net/ether0: the boot namespace binds #c/net there). kmesg (the kernel's message ring) since 2026-12-04. /dev has wctl and plumb since 2026-12-08 (the terminal's size, the plumber). time and timezone since 2026-12-12 (the clock and the zone as files). Since 2026-12-12 also user and hostowner (docs/users.md). Since 2026-12-14 also eia2, the modem's serial line on the QEMU boards (docs/phone.md).
+@ 15 | /dev has flash and flashctl since flash storage; ticks and gpioev since the robot files; sd (the card's export) since the USB functions. Since 2026-12-04 the QEMU boards have /net (the LAN9118 Ethernet controller as /net/ether0: the boot namespace binds #c/net there). kmesg (the kernel's message ring) since 2026-12-04. /dev has wctl and plumb since 2026-12-08 (the terminal's size, the plumber). time and timezone since 2026-12-12 (the clock and the zone as files). Since 2026-12-12 also user and hostowner (docs/users.md). Since 2026-12-14 also eia2, the modem's serial line on the QEMU boards (docs/phone.md). Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
 === ls '#c'
 hamsh$ ls '#c'
-console
-null
-zero
-user
-hostowner
-sd
-kmesg
-ticks
 consctl
-power
-i2c
-mux
-wctl
-plumb
-time
-timezone
-model
-sht4x
-gpio
-gpioev
+console
 eia1
 eia2
-net
 flash
 flashctl
-screen
+gpio
+gpioev
+hostowner
+i2c
 keys
+kmesg
+model
+mux
+net
+null
+plumb
+power
+screen
+sd
+sht4x
+ticks
+time
+timezone
+user
+wctl
+zero
+--- status 0
+@ 21 | head and tail take -n N and -c N since 2026-12-15 (0.8 knew only -N: 'bad -N')
+=== cat /dev/random | head -c 4 | wc
+hamsh$ cat /dev/random | head -c N | wc
+cat: cannot open /dev/random: file does not exist
+N N N
 --- status 0
 @ 29 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04). Since 2026-12-08 the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it): the root has mnt, and the namespace one more line.
 === cat /proc/self/ns
@@ -187,6 +208,19 @@ bind -b '#t/tmp/mybin' /bin
 hamsh$ ls /bin | grep -v flash | wc
 66 66 362
 --- status 0
+@ 39 | ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
+=== ls /tmp/mybin
+hamsh$ ls /tmp/mybin
+scratch
+seq
+--- status 0
+@ 43 | ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
+=== ls /tmp/mybin
+hamsh$ ls /tmp/mybin
+scratch
+scratch2
+seq
+--- status 0
 @ 45 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04). Since 2026-12-08 the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it): the root has mnt, and the namespace one more line.
 === cat /proc/self/ns
 hamsh$ cat /proc/self/ns
@@ -199,16 +233,48 @@ bind '#c/plumb' /mnt/plumb
 bind '#c/net' /net
 bind '#d' /fd
 --- status 0
-@ 63 | /mnt is a name since 2026-12-08: the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it), so `ls /mnt` lists plumb where there was no such directory (0.8: "ls: listdir failed: /mnt"). A directory bound over /mnt shows its own files and nothing else (the listing inside the block is as it was), and the plumber is there again after the unmount.
+@ 47 | ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
+=== ls /mnt
+hamsh$ ls /mnt
+scratch
+scratch2
+seq
+--- status 0
+@ 51 | a built-in's message names it once, in one write on the standard error, since 2026-12-15 (run_builtin; it was 'cmd: cmd: text')
+=== bind
+hamsh$ bind
+bind: usage: bind [-b|-a|-c|-r] src dst  (-r: read-only view, EROFS on write)
+--- status 1
+@ 53 | a built-in's message names it once, in one write on the standard error, since 2026-12-15 (run_builtin; it was 'cmd: cmd: text')
+=== bind /tmp
+hamsh$ bind /tmp
+bind: usage: bind [-b|-a|-c|-r] src dst  (-r: read-only view, EROFS on write)
+--- status 1
+@ 58 | a built-in's message names it once, in one write on the standard error, since 2026-12-15 (run_builtin; it was 'cmd: cmd: text')
+=== unmount
+hamsh$ unmount
+unmount: usage: unmount label | [new] old
+--- status 1
+@ 59 | ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
+=== ns clean { bind '#c/gpio' /pins ; bind '#r' /bin ; ls / ; ls /pins | head -3 }
+hamsh$ ns clean { bind '#c/gpio' /pins ; bind '#r' /bin ; ls / ; ls /pins | head -3 }
+bin
+fd
+pins
+0
+1
+2
+--- status 0
+@ 63 | /mnt is a name since 2026-12-08: the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it), so `ls /mnt` lists plumb where there was no such directory (0.8: "ls: listdir failed: /mnt"). A directory bound over /mnt shows its own files and nothing else (the listing inside the block is as it was), and the plumber is there again after the unmount. Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
 === ns { bind /tmp/mybin /mnt ; ns { ls /mnt ; unmount /mnt ; ls /mnt } ; ls /mnt }
 hamsh$ ns { bind /tmp/mybin /mnt ; ns { ls /mnt ; unmount /mnt ; ls /mnt } ; ls /mnt }
-seq
 scratch
 scratch2
+seq
 plumb
-seq
 scratch
 scratch2
+seq
 --- status 0
 @ 64 | /mnt is a name since 2026-12-08: the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it), so `ls /mnt` lists plumb where there was no such directory (0.8: "ls: listdir failed: /mnt"). A directory bound over /mnt shows its own files and nothing else (the listing inside the block is as it was), and the plumber is there again after the unmount.
 === ls /mnt
@@ -234,6 +300,27 @@ hamsh$ ls -l /n/ex
 -rw-rw-rw- hmicro 4	a
 -rw-rw-rw- hmicro 6393	big
 drwxrwxrwx hmicro 0	sub
+--- status 0
+@ 100 | ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
+=== mv /n/ex/big2 /n/ex/big3 ; ls /n/ex
+hamsh$ mv /n/ex/big2 /n/ex/big3 ; ls /n/ex
+a
+big
+big3
+new
+sub
+sub2
+--- status 0
+@ 101 | ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
+=== mkdir /n/ex/made ; ls /tmp/ex
+hamsh$ mkdir /n/ex/made ; ls /tmp/ex
+a
+big
+big3
+made
+new
+sub
+sub2
 --- status 0
 @ 110 | a redirection's target is a whole word since 2026-12-11 (`> /n/ex/f$i`): 0.8 cut it at the `$`, wrote one file (`/n/ex/f`, `/tmp/many`) and passed the rest to the command as an argument. The twelve files exist, so the export lists 18 names
 === ls /n/ex | wc
@@ -294,10 +381,10 @@ bind '#d' /fd
 bind '#t/tmp/mybin' /tmp/mybin
 mount /srv/ex /n/ex
 --- status 0
-@ 122 | mount takes Plan 9's SPEC (the server's tree) since 2026-12-04 (network mounts): its usage says so. Since 2026-12-12 also -P and -k KEYLINE (a network mount in the clear; the server's key: docs/9p.md "Encryption between machines").
+@ 122 | mount takes Plan 9's SPEC (the server's tree) since 2026-12-04 (network mounts): its usage says so. Since 2026-12-12 also -P and -k KEYLINE (a network mount in the clear; the server's key: docs/9p.md "Encryption between machines"). A built-in's message names it once, in one write on the standard error, since 2026-12-15 (run_builtin; it was 'cmd: cmd: text')
 === mount /srv/ex
 hamsh$ mount /srv/ex
-mount: mount: usage: mount [-b|-a] [-P] [-k KEYLINE] src path [spec] [as label]
+mount: usage: mount [-b|-a] [-P] [-k KEYLINE] src path [spec] [as label]
 --- status 1
 @ 124 | ls now lists a path as POSIX's ls does (2026-12-04): a missing path is "ls: PATH: no such file or directory" (0.8: "ls: listdir failed: PATH")
 === ls /n/ex
@@ -321,11 +408,36 @@ hamsh$ rm /tmp/ex
 hamsh$ ls /tmp
 mybin
 --- status 0
+@ 143 | a built-in's message names it once, in one write on the standard error, since 2026-12-15 (run_builtin; it was 'cmd: cmd: text')
+=== svc start nosuch
+hamsh$ svc start nosuch
+svc: no such service definition
+--- status 1
+@ 152 | a built-in's message names it once, in one write on the standard error, since 2026-12-15 (run_builtin; it was 'cmd: cmd: text')
+=== svc bogus
+hamsh$ svc bogus
+svc: unknown verb (status/start/stop/restart/reload/enable/disable/runlevel)
+--- status 1
 @ 154 | a service stopped and started again is restarted as its definition says (2026-12-11: runlevels stop and start services); 0.8 left it at `never`, the policy `svc stop` sets for that run, until a reload
 === service nap status
 hamsh$ service nap status
 nap state=running ns=init pid=N restart=on-failure restarts=N uptime=Ns exec=/bin/sleep N
 --- status 0
+@ 159 | a built-in's message names it once, in one write on the standard error, since 2026-12-15 (run_builtin; it was 'cmd: cmd: text')
+=== svc start quick
+hamsh$ svc start quick
+svc: definition missing required key 'ns'
+--- status 1
+@ 163 | a built-in's message names it once, in one write on the standard error, since 2026-12-15 (run_builtin; it was 'cmd: cmd: text')
+=== svc start broken
+hamsh$ svc start broken
+svc: definition missing required key 'ns'
+--- status 1
+@ 166 | a built-in's message names it once, in one write on the standard error, since 2026-12-15 (run_builtin; it was 'cmd: cmd: text')
+=== svc start junk
+hamsh$ svc start junk
+svc: definition missing required key 'name'
+--- status 1
 @ 171 | a redirection's target is a whole word since 2026-12-11: `> /proc/$p/ctl` is the process's file; 0.8 cut the target at the `$` and tried to open the directory /proc/. The stop reaches ptest: its state is stop
 === !nowait echo stop > /proc/$(ps | grep ptest | head -1 | tr -s ' ' | cut -d ' ' -f 2)/ctl
 === ps | grep ptest

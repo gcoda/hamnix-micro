@@ -1,4 +1,11 @@
 # redirect.ses is compared with this tree's own recorded answer; nothing is listed here.
+@ 63 | ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
+=== ls -a /tmp
+[2]+ Done cat
+hamsh$ ls -a /tmp
+ex
+g
+--- status 0
 @ 74 | hamsh is one language since 2026-12-04, Python with commands in it (docs/hamsh-python.md): `hamsh FILE` runs the script and ends, printing nothing of its own (no start-up banner, no prompt after)
 === hamsh /tmp/g/s1
 hamsh$ hamsh /tmp/g/s1
@@ -7,3 +14,27 @@ tabbed, a tab taken off, no expansion: $name
 two taken off
 after-the-script
 --- status 3
+@ 77 | ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
+=== ls -a /tmp
+hamsh$ ls -a /tmp
+ex
+g
+--- status 0
+@ 87 | ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
+=== ls /tmp/rw ; cat /tmp/rw/k2.svc
+hamsh$ ls /tmp/rw ; cat /tmp/rw/k2.svc
+[z]
+a,b
+a-b-7
+k0.svc
+k1.svc
+k2.svc
+m7.svc
+n7.txt
+q r.txt
+s t7
+u=v
+x.7.y
+x:y+z@w
+v2
+--- status 0

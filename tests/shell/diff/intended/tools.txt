@@ -29,6 +29,11 @@ hamsh$ cat /nonexistent /tmp/long | wc
 cat: cannot open /nonexistent: file does not exist
 6 47 282
 --- status 0
+@ 10 | cat refuses a directory by name, status 1, since 2026-12-15 (it printed the directory's names)
+=== cat /tmp
+hamsh$ cat /tmp
+cat: /tmp: is a directory
+--- status 1
 @ 12 | /tmp/long has its third line since 2026-12-11: command 3 (`echo the third line: punctuation, tabs ...`) was a parse error in 0.8 and writes the line now
 === cat < /tmp/long | cat | wc
 hamsh$ cat < /tmp/long | cat | wc
@@ -59,11 +64,12 @@ hamsh$ wc -c < /tmp/long
 hamsh$ wc -lw < /tmp/long
 6 47
 --- status 0
-@ 18 | /tmp/long has its third line since 2026-12-11: command 3 (`echo the third line: punctuation, tabs ...`) was a parse error in 0.8 and writes the line now
+@ 18 | /tmp/long has its third line since 2026-12-11: command 3 (`echo the third line: punctuation, tabs ...`) was a parse error in 0.8 and writes the line now. An option a program does not have is an error since 2026-12-15: the program's name, the option, the usage line, status 2 (lib/cli.ad); 0.8 ignored it or said 'unknown flag'
 === wc -x < /tmp/long
 hamsh$ wc -x < /tmp/long
-6 47 282
---- status 0
+wc: unknown option -x
+usage: wc [-lwc] [FILE...]   (lines, words, bytes; no FILE, or -: standard input)
+--- status 2
 @ 20 | /tmp/long has its third line since 2026-12-11: command 3 (`echo the third line: punctuation, tabs ...`) was a parse error in 0.8 and writes the line now
 === head < /tmp/long
 hamsh$ head < /tmp/long
@@ -72,6 +78,13 @@ the second line has UPPER and lower and 12345
 the third line: punctuation, tabs and double spaces
 the second line has UPPER and lower and 12345
 last
+--- status 0
+@ 22 | head and tail take -n N and -c N since 2026-12-15 (0.8 knew only -N: 'bad -N')
+=== head -n 3 < /tmp/long
+hamsh$ head -n 3 < /tmp/long
+one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty
+the second line has UPPER and lower and 12345
+the third line: punctuation, tabs and double spaces
 --- status 0
 @ 24 | /tmp/long has its third line since 2026-12-11: command 3 (`echo the third line: punctuation, tabs ...`) was a parse error in 0.8 and writes the line now
 === head -100 < /tmp/long
@@ -82,12 +95,22 @@ the third line: punctuation, tabs and double spaces
 the second line has UPPER and lower and 12345
 last
 --- status 0
+@ 25 | head and tail take -n N and -c N since 2026-12-15 (0.8 knew only -N: 'bad -N')
+=== head -c 10 < /tmp/long
+hamsh$ head -c 10 < /tmp/long
+--- status 0
 @ 26 | /tmp/long has its third line since 2026-12-11: command 3 (`echo the third line: punctuation, tabs ...`) was a parse error in 0.8 and writes the line now
 === tail < /tmp/long
 hamsh$ tail < /tmp/long
 one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty
 the second line has UPPER and lower and 12345
 the third line: punctuation, tabs and double spaces
+the second line has UPPER and lower and 12345
+last
+--- status 0
+@ 28 | head and tail take -n N and -c N since 2026-12-15 (0.8 knew only -N: 'bad -N')
+=== tail -n 3 < /tmp/long
+hamsh$ tail -n 3 < /tmp/long
 the second line has UPPER and lower and 12345
 last
 --- status 0
@@ -100,10 +123,10 @@ the third line: punctuation, tabs and double spaces
 the second line has UPPER and lower and 12345
 last
 --- status 0
-@ 31 | 0.8's tail read standard input only and ignored a word that was not an option; a word is now the FILE to read (flash-storage merge), so `+2` is looked for as a file. `tail -N` and `tail < FILE` are unchanged.
+@ 31 | 0.8's tail read standard input only and ignored a word that was not an option; a word is now the FILE to read (flash-storage merge), so `+2` is looked for as a file. `tail -N` and `tail < FILE` are unchanged. The file that cannot be opened is named, with the reason (2026-12-15)
 === tail +2 < /tmp/long
 hamsh$ tail +2 < /tmp/long
-tail: cannot open file
+tail: cannot open +2: file does not exist
 --- status 1
 @ 34 | 0.8's tail (Hamnix's) kept the FIRST 8192 bytes and 512 lines of its input and printed the last lines of that, so for a longer input the answer was wrong without a word. tail now keeps the END of its input, whatever its length.
 === seq 1 3000 | tail -3
@@ -136,6 +159,53 @@ hamsh$ cut -d ' ' -f 1,350,700 < /tmp/wide
 8
 9
 --- status 0
+@ 46 | seq takes FIRST STEP LAST and negative numbers since 2026-12-15 (0.8: `seq 1 2 10` printed 1 2, a negative number was 'bad number')
+=== seq 10 -2 1
+hamsh$ seq 10 -2 1
+10
+8
+6
+4
+2
+--- status 0
+@ 47 | seq takes FIRST STEP LAST and negative numbers since 2026-12-15 (0.8: `seq 1 2 10` printed 1 2, a negative number was 'bad number')
+=== seq 1 2 10
+hamsh$ seq 1 2 10
+1
+3
+5
+7
+9
+--- status 0
+@ 49 | seq takes FIRST STEP LAST and negative numbers since 2026-12-15 (0.8: `seq 1 2 10` printed 1 2, a negative number was 'bad number')
+=== seq -3 3
+hamsh$ seq -3 3
+-3
+-2
+-1
+0
+1
+2
+3
+--- status 0
+@ 51 | seq takes FIRST STEP LAST and negative numbers since 2026-12-15 (0.8: `seq 1 2 10` printed 1 2, a negative number was 'bad number'); a usage error says what is missing, prints the usage line and ends with status 2 since 2026-12-15 (lib/cli.ad)
+=== seq
+hamsh$ seq
+seq: one, two or three numbers
+usage: seq [-s SEP] [-w] [FIRST [STEP]] LAST   (whole numbers; STEP may be negative)
+--- status 2
+@ 52 | seq takes FIRST STEP LAST and negative numbers since 2026-12-15 (0.8: `seq 1 2 10` printed 1 2, a negative number was 'bad number'); a usage error says what is missing, prints the usage line and ends with status 2 since 2026-12-15 (lib/cli.ad)
+=== seq a b
+hamsh$ seq a b
+seq: not a whole number (of at most 9 digits) among the operands
+usage: seq [-s SEP] [-w] [FIRST [STEP]] LAST   (whole numbers; STEP may be negative)
+--- status 2
+@ 53 | seq takes FIRST STEP LAST and negative numbers since 2026-12-15 (0.8: `seq 1 2 10` printed 1 2, a negative number was 'bad number'); a usage error says what is missing, prints the usage line and ends with status 2 since 2026-12-15 (lib/cli.ad)
+=== seq 1 0 5
+hamsh$ seq 1 0 5
+seq: the step is 0
+usage: seq [-s SEP] [-w] [FIRST [STEP]] LAST   (whole numbers; STEP may be negative)
+--- status 2
 @ 54 | /tmp/long has its third line since 2026-12-11: command 3 (`echo the third line: punctuation, tabs ...`) was a parse error in 0.8 and writes the line now
 === sort < /tmp/long
 hamsh$ sort < /tmp/long
@@ -180,6 +250,59 @@ the third line: punctuation, tabs and double spaces
 the second line has UPPER and lower and 12345
 last
 --- status 0
+@ 59 | seq takes FIRST STEP LAST and negative numbers since 2026-12-15 (0.8: `seq 1 2 10` printed 1 2, a negative number was 'bad number')
+=== seq 10 -1 1 | sort
+hamsh$ seq 10 -1 1 | sort
+1
+10
+2
+3
+4
+5
+6
+7
+8
+9
+--- status 0
+@ 60 | seq takes FIRST STEP LAST and negative numbers since 2026-12-15 (0.8: `seq 1 2 10` printed 1 2, a negative number was 'bad number')
+=== seq 10 -1 1 | sort -n
+hamsh$ seq 10 -1 1 | sort -n
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+--- status 0
+@ 61 | seq takes FIRST STEP LAST and negative numbers since 2026-12-15 (0.8: `seq 1 2 10` printed 1 2, a negative number was 'bad number')
+=== seq 10 -1 1 | sort -nr
+hamsh$ seq 10 -1 1 | sort -nr
+10
+9
+8
+7
+6
+5
+4
+3
+2
+1
+--- status 0
+@ 67 | the message has the kernel's reason since 2026-12-15 (lib/cli.ad: cannot VERB PATH: reason)
+=== sort /nonexistent
+hamsh$ sort /nonexistent
+sort: cannot open /nonexistent: file does not exist
+--- status 2
+@ 68 | an option a program does not have is an error since 2026-12-15: the program's name, the option, the usage line, status 2 (lib/cli.ad); 0.8 ignored it or said 'unknown flag'
+=== sort -z < /tmp/long
+hamsh$ sort -z < /tmp/long
+sort: unknown option -z
+usage: sort [-r] [-n] [-u] [-f] [-k FIELD] [-t SEP] [FILE...]
+--- status 2
 @ 70 | /tmp/long has its third line since 2026-12-11: command 3 (`echo the third line: punctuation, tabs ...`) was a parse error in 0.8 and writes the line now
 === uniq < /tmp/long
 hamsh$ uniq < /tmp/long
@@ -220,6 +343,21 @@ last
 one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty
 the third line: punctuation, tabs and double spaces
 --- status 0
+@ 76 | seq takes FIRST STEP LAST and negative numbers since 2026-12-15 (0.8: `seq 1 2 10` printed 1 2, a negative number was 'bad number')
+=== seq 10 -2 1 | sort | uniq -c
+hamsh$ seq 10 -2 1 | sort | uniq -c
+1 10
+1 2
+1 4
+1 6
+1 8
+--- status 0
+@ 77 | an option a program does not have is an error since 2026-12-15: the program's name, the option, the usage line, status 2 (lib/cli.ad); 0.8 ignored it or said 'unknown flag'
+=== uniq -z < /tmp/long
+hamsh$ uniq -z < /tmp/long
+uniq: unknown option -z
+usage: uniq [-c | -d | -u] [FILE]   (-c: counts; -d: repeated lines only; -u: lines not repeated)
+--- status 2
 @ 78 | /tmp/long has its third line since 2026-12-11: command 3 (`echo the third line: punctuation, tabs ...`) was a parse error in 0.8 and writes the line now
 === tr a-z A-Z < /tmp/long
 hamsh$ tr a-z A-Z < /tmp/long
@@ -270,6 +408,12 @@ the third line: punctuation, tabs and double spaces
 the second line has UPPER and lower and 12345
 last
 --- status 0
+@ 87 | a usage error says what is missing, prints the usage line and ends with status 2 since 2026-12-15 (lib/cli.ad)
+=== tr < /tmp/long
+hamsh$ tr < /tmp/long
+tr: a set of characters is needed
+usage: tr [-d] [-s] [-c] SET1 [SET2]   (a-z ranges, [:lower:] classes, \n \t \NNN)
+--- status 2
 @ 88 | hamsh is one language since 2026-12-04, Python with commands in it (docs/hamsh-python.md): a command's arguments are words, as typed (`0-9`, `2-5`, `295-305`); 0.8 read them as numbers and the program got pieces
 === tr 0-9 a-j < /tmp/long | tail -3
 hamsh$ tr 0-9 a-j < /tmp/long | tail -3
@@ -373,6 +517,12 @@ the third line: punctuation, tabs and double spaces
 the second line has UPPER and lower and 12345
 last
 --- status 0
+@ 100 | a usage error says what is missing, prints the usage line and ends with status 2 since 2026-12-15 (lib/cli.ad)
+=== cut < /tmp/long
+hamsh$ cut < /tmp/long
+cut: one of -f, -c and -b is needed
+usage: cut -f LIST [-d C] [-s] [FILE] | cut -c LIST [FILE] | cut -b LIST [FILE]   (LIST: 1,3-5,7-)
+--- status 2
 @ 103 | /tmp/long has its third line since 2026-12-11: command 3 (`echo the third line: punctuation, tabs ...`) was a parse error in 0.8 and writes the line now
 === grep line < /tmp/long
 hamsh$ grep line < /tmp/long
@@ -440,17 +590,27 @@ hamsh$ grep line /tmp/long /tmp/long
 /tmp/long:the third line: punctuation, tabs and double spaces
 /tmp/long:the second line has UPPER and lower and 12345
 --- status 0
-@ 126 | /tmp/long has its third line since 2026-12-11: command 3 (`echo the third line: punctuation, tabs ...`) was a parse error in 0.8 and writes the line now
+@ 126 | /tmp/long has its third line since 2026-12-11: command 3 (`echo the third line: punctuation, tabs ...`) was a parse error in 0.8 and writes the line now. The message has the kernel's reason since 2026-12-15 (lib/cli.ad: cannot VERB PATH: reason)
 === grep -c line /tmp/long /nonexistent
 hamsh$ grep -c line /tmp/long /nonexistent
 /tmp/long:3
-grep: cannot open /nonexistent
+grep: cannot open /nonexistent: file does not exist
 --- status 2
 @ 127 | /tmp/long has its third line since 2026-12-11: command 3 (`echo the third line: punctuation, tabs ...`) was a parse error in 0.8 and writes the line now
 === grep -n last /tmp/long /tmp/long
 hamsh$ grep -n last /tmp/long /tmp/long
 /tmp/long:6:last
 /tmp/long:6:last
+--- status 0
+@ 128 | a usage error says what is missing, prints the usage line and ends with status 2 since 2026-12-15 (lib/cli.ad)
+=== grep
+hamsh$ grep
+grep: a pattern is needed
+usage: grep [-EFivcnowxqlsh] [-e PATTERN]... PATTERN [FILE...]   (status 0: a line was selected; 1: none; 2: an error)
+--- status 2
+@ 129 | grep has -q, -l, -s and -h since 2026-12-15
+=== grep -q line < /tmp/long
+hamsh$ grep -q line < /tmp/long
 --- status 0
 @ 132 | /tmp/long has its third line since 2026-12-11: command 3 (`echo the third line: punctuation, tabs ...`) was a parse error in 0.8 and writes the line now
 === grep -vin THE < /tmp/long
@@ -464,6 +624,19 @@ hamsh$ grep -vin THE < /tmp/long
 hamsh$ grep -ci the < /tmp/long
 3
 --- status 0
+@ 135 | od -c prints characters since 2026-12-15 (0.8 ignored the option)
+=== od -c < /tmp/long | head -3
+hamsh$ od -c < /tmp/long | head -3
+  o   n   e       t   w   o       t   h   r   e   e       f   o
+  u   r       f   i   v   e       s   i   x       s   e   v   e
+  n       e   i   g   h   t       n   i   n   e       t   e   n
+--- status 0
+@ 136 | an option a program does not have is an error since 2026-12-15: the program's name, the option, the usage line, status 2 (lib/cli.ad); 0.8 ignored it or said 'unknown flag'
+=== od -x < /tmp/long | head -3
+hamsh$ od -x < /tmp/long | head -3
+od: unknown option -x
+usage: od [-c] [FILE...]   (hexadecimal bytes, 16 a line; -c: characters; -A n and -t x1 are what it prints)
+--- status 0
 @ 139 | /tmp/long has its third line since 2026-12-11: command 3 (`echo the third line: punctuation, tabs ...`) was a parse error in 0.8 and writes the line now
 === tee /tmp/tee1 < /tmp/long | wc
 hamsh$ tee /tmp/tee1 < /tmp/long | wc
@@ -474,16 +647,56 @@ hamsh$ tee /tmp/tee1 < /tmp/long | wc
 hamsh$ cat /tmp/tee1 | wc
 6 47 282
 --- status 0
-@ 142 | /tmp/long has its third line since 2026-12-11: command 3 (`echo the third line: punctuation, tabs ...`) was a parse error in 0.8 and writes the line now
+@ 142 | /tmp/long has its third line since 2026-12-11: command 3 (`echo the third line: punctuation, tabs ...`) was a parse error in 0.8 and writes the line now. Tee -a adds to the file since 2026-12-15 (0.8 made a file named -a)
 === cat /tmp/tee1 | wc
 hamsh$ cat /tmp/tee1 | wc
-6 47 282
+7 48 287
+--- status 0
+@ 143 | tee writes every file it is given since 2026-12-15 (0.8: the first)
+=== echo x | tee /tmp/t1 /tmp/t2 ; cat /tmp/t1 /tmp/t2
+hamsh$ echo x | tee /tmp/t1 /tmp/t2 ; cat /tmp/t1 /tmp/t2
+x
+x
+x
+--- status 0
+@ 144 | the message has the kernel's reason since 2026-12-15 (lib/cli.ad: cannot VERB PATH: reason)
+=== echo x | tee /nonexistent/t
+hamsh$ echo x | tee /nonexistent/t
+tee: cannot open /nonexistent/t: directory does not exist
+x
+--- status 1
+@ 145 | tee without a file copies its input to its output, as POSIX's, since 2026-12-15 (0.8: a usage error)
+=== echo x | tee
+hamsh$ echo x | tee
+x
 --- status 0
 @ 147 | /tmp/long has its third line since 2026-12-11: command 3 (`echo the third line: punctuation, tabs ...`) was a parse error in 0.8 and writes the line now
 === cat /tmp/copy1 | wc
 hamsh$ cat /tmp/copy1 | wc
 6 47 282
 --- status 0
+@ 149 | the message has the kernel's reason since 2026-12-15 (lib/cli.ad: cannot VERB PATH: reason)
+=== cp /nonexistent /tmp/copy2
+hamsh$ cp /nonexistent /tmp/copy2
+cp: cannot open /nonexistent: file does not exist
+--- status 1
+@ 151 | a usage error says what is missing, prints the usage line and ends with status 2 since 2026-12-15 (lib/cli.ad)
+=== cp /tmp/long
+hamsh$ cp /tmp/long
+cp: a source and a destination are needed
+usage: cp [-r] SRC DST | cp [-r] SRC... DIR   (-r: directories with what is in them)
+--- status 2
+@ 152 | a usage error says what is missing, prints the usage line and ends with status 2 since 2026-12-15 (lib/cli.ad)
+=== cp
+hamsh$ cp
+cp: a source and a destination are needed
+usage: cp [-r] SRC DST | cp [-r] SRC... DIR   (-r: directories with what is in them)
+--- status 2
+@ 153 | the message has the kernel's reason since 2026-12-15 (lib/cli.ad: cannot VERB PATH: reason)
+=== cp /tmp/long /nonexistent/dir/x
+hamsh$ cp /tmp/long /nonexistent/dir/x
+cp: cannot create /nonexistent/dir/x: directory does not exist
+--- status 1
 @ 154 | cp of a file onto the directory it is in is refused as the same file (2026-12-04); 0.8 refused every directory destination
 === cp /tmp/long /tmp
 hamsh$ cp /tmp/long /tmp
@@ -503,12 +716,12 @@ long
 hamsh$ cp /tmp/d1 /tmp/d2
 cp: /tmp/d1 is a directory (not copied; cp -r copies it)
 --- status 1
-@ 168 | cp -r copies a /tmp directory as a tree (2026-12-04): 0.8's cp did not see /tmp directories as directories and wrote the directory's listing to a FILE /tmp/d2, which 0.8's ls then printed as if it were a listing; with several paths ls lists each under a "PATH:" line (0.8 listed only the last path)
+@ 168 | cp -r copies a /tmp directory as a tree (2026-12-04): 0.8's cp did not see /tmp directories as directories and wrote the directory's listing to a FILE /tmp/d2, which 0.8's ls then printed as if it were a listing; with several paths ls lists each under a "PATH:" line (0.8 listed only the last path). Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
 === ls /tmp/d2 /tmp/d2/sub /tmp/d2/sub/deep /tmp/d2/sub/deep/deeper /tmp/d2/sub/deep/deeper/deepest
 hamsh$ ls /tmp/d2 /tmp/d2/sub /tmp/d2/sub/deep /tmp/d2/sub/deep/deeper /tmp/d2/sub/deep/deeper/deepest
 /tmp/d2:
-long
 inner
+long
 sub
 /tmp/d2/sub:
 deep
@@ -526,91 +739,160 @@ hamsh$ cat /tmp/d2/sub/deep/deeper/deepest/leaf /tmp/d2/sub/deep/mid
 leaf
 mid
 --- status 0
-@ 171 | cp -r copies a /tmp directory as a tree (2026-12-04): 0.8's cp did not see /tmp directories as directories and wrote the directory's listing to a FILE /tmp/d2, which 0.8's ls then printed as if it were a listing; the second cp -r copies d1 into the existing directory d2, as POSIX's does
+@ 171 | cp -r copies a /tmp directory as a tree (2026-12-04): 0.8's cp did not see /tmp directories as directories and wrote the directory's listing to a FILE /tmp/d2, which 0.8's ls then printed as if it were a listing; the second cp -r copies d1 into the existing directory d2, as POSIX's does. Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
 === ls /tmp/d2
 hamsh$ ls /tmp/d2
-long
-inner
-sub
 d1
+inner
+long
+sub
 --- status 0
 @ 172 | /tmp/long has its third line since 2026-12-11: command 3 (`echo the third line: punctuation, tabs ...`) was a parse error in 0.8 and writes the line now
 === cp -r /tmp/long /tmp/copy3 ; cat /tmp/copy3 | wc
 hamsh$ cp -r /tmp/long /tmp/copy3 ; cat /tmp/copy3 | wc
 6 47 282
 --- status 0
+@ 173 | the message has the kernel's reason since 2026-12-15 (lib/cli.ad: cannot VERB PATH: reason)
+=== cp -r /nonexistent /tmp/d3
+hamsh$ cp -r /nonexistent /tmp/d3
+cp: cannot open /nonexistent: file does not exist
+--- status 1
+@ 175 | ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order); and the files are those the commands before it leave now
+=== ls /tmp
+hamsh$ ls /tmp
+copy3
+d1
+d2
+long
+moved1
+t1
+t2
+tee1
+--- status 0
 @ 176 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
 === mv /tmp/moved1 /tmp/d1
 hamsh$ mv /tmp/moved1 /tmp/d1
 --- status 0
-@ 177 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
+@ 177 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made. Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
 === ls /tmp/d1
 hamsh$ ls /tmp/d1
-moved1
-long
 inner
+long
+moved1
 sub
 --- status 0
+@ 178 | the message has the kernel's reason since 2026-12-15 (lib/cli.ad: cannot VERB PATH: reason)
+=== mv /nonexistent /tmp/x
+hamsh$ mv /nonexistent /tmp/x
+mv: cannot open /nonexistent: file does not exist
+--- status 1
+@ 180 | a usage error says what is missing, prints the usage line and ends with status 2 since 2026-12-15 (lib/cli.ad)
+=== mv /tmp/long
+hamsh$ mv /tmp/long
+mv: a source and a destination are needed
+usage: mv SRC DST | mv SRC... DIR
+--- status 2
+@ 181 | a usage error says what is missing, prints the usage line and ends with status 2 since 2026-12-15 (lib/cli.ad)
+=== mv
+hamsh$ mv
+mv: a source and a destination are needed
+usage: mv SRC DST | mv SRC... DIR
+--- status 2
 @ 182 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
 === mv /tmp/d1/moved1 /tmp/d1/renamed
 hamsh$ mv /tmp/d1/moved1 /tmp/d1/renamed
 --- status 0
-@ 183 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
+@ 183 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made. Mv renames a directory where the kernel has a rename (files in memory, the flash file system) since 2026-12-15
 === mv /tmp/d1/sub /tmp/d1/sub2
 hamsh$ mv /tmp/d1/sub /tmp/d1/sub2
-mv: /tmp/d1/sub is a directory (not moved)
---- status 1
-@ 184 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
+--- status 0
+@ 184 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made. Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order); and the files are those the commands before it leave now
 === ls /tmp/d1
 hamsh$ ls /tmp/d1
-long
 inner
-sub
+long
 renamed
+sub2
 --- status 0
-@ 186 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
+@ 186 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made. Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order); and the files are those the commands before it leave now
 === ls /tmp
 hamsh$ ls /tmp
-long
-tee1
-t1
-touched
+copy3
 d1
 d2
-copy3
+long
+t1
+t2
+tee1
+touched
 --- status 0
-@ 196 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
+@ 188 | the message has the kernel's reason since 2026-12-15 (lib/cli.ad: cannot VERB PATH: reason)
+=== touch /nonexistent/dir/t
+hamsh$ touch /nonexistent/dir/t
+touch: cannot touch /nonexistent/dir/t: directory does not exist
+--- status 1
+@ 189 | a usage error says what is missing, prints the usage line and ends with status 2 since 2026-12-15 (lib/cli.ad)
+=== touch
+hamsh$ touch
+touch: missing operand
+usage: touch FILE...   (makes the files that are not there; one that is there is not changed)
+--- status 2
+@ 190 | the message has the kernel's reason since 2026-12-15 (lib/cli.ad: cannot VERB PATH: reason)
+=== mkdir /tmp/d1
+hamsh$ mkdir /tmp/d1
+mkdir: cannot create directory /tmp/d1: file exists
+--- status 1
+@ 193 | the message has the kernel's reason since 2026-12-15 (lib/cli.ad: cannot VERB PATH: reason)
+=== mkdir /nonexistent/a/b
+hamsh$ mkdir /nonexistent/a/b
+mkdir: cannot create directory /nonexistent/a/b: directory does not exist
+--- status 1
+@ 194 | a usage error says what is missing, prints the usage line and ends with status 2 since 2026-12-15 (lib/cli.ad)
+=== mkdir
+hamsh$ mkdir
+mkdir: missing operand
+usage: mkdir [-p] DIR...   (-p: the directories above too; one that is there is no error)
+--- status 2
+@ 195 | mkdir -p since 2026-12-15 (0.8 made a directory named -p and failed on the path)
+=== mkdir -p /tmp/p1/p2/p3
+hamsh$ mkdir -p /tmp/p1/p2/p3
+--- status 0
+@ 196 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made. Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order); and the files are those the commands before it leave now
 === ls /tmp
 hamsh$ ls /tmp
-long
-tee1
-t1
-touched
+copy3
 d1
 d2
-copy3
-touched2
+long
 m1
 m2
+p1
+t1
+t2
+tee1
+touched
+touched2
 --- status 0
-@ 197 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made ls -l of a directory prints a long line for each name since 2026-12-12 (mode, owner, size, and the date when the file has one; 0.8 printed the names alone).
+@ 197 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made ls -l of a directory prints a long line for each name since 2026-12-12 (mode, owner, size, and the date when the file has one; 0.8 printed the names alone). Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order); and the files are those the commands before it leave now
 === ls -l /tmp
 hamsh$ ls -l /tmp
--rw-r--r-- hmicro 282	long
--rw-r--r-- hmicro 282	tee1
--rw-r--r-- hmicro 2	t1
--rw-r--r-- hmicro 0	touched
+-rw-r--r-- hmicro 282	copy3
 drwxr-xr-x hmicro 0	d1
 drwxr-xr-x hmicro 0	d2
--rw-r--r-- hmicro 282	copy3
--rw-r--r-- hmicro 0	touched2
+-rw-r--r-- hmicro 282	long
 drwxr-xr-x hmicro 0	m1
 drwxr-xr-x hmicro 0	m2
+drwxr-xr-x hmicro 0	p1
+-rw-r--r-- hmicro 2	t1
+-rw-r--r-- hmicro 2	t2
+-rw-r--r-- hmicro 287	tee1
+-rw-r--r-- hmicro 0	touched
+-rw-r--r-- hmicro 0	touched2
 --- status 0
-@ 198 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. Since 2026-12-04 /tmp/d1 also holds the file long (cp into a directory). /bin has plumb since the plumber (2026-12-08). sntp since 2026-12-12 (the clock from a time server). Since 2026-12-12 also chmod and usertest (users and permissions, docs/users.md). Since 2026-12-12 also hget, httpd and sftpd (docs/net.md 2b). Since 2026-12-13 also mkhmfs and fsck (docs/fs.md). Since 2026-12-13 also adderc (Adder compiled on the device, docs/onboard-compiler.md). Since 2026-12-14 also phoned, phone and sms (the phone, docs/phone.md).
+@ 198 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. Since 2026-12-04 /tmp/d1 also holds the file long (cp into a directory). /bin has plumb since the plumber (2026-12-08). sntp since 2026-12-12 (the clock from a time server). Since 2026-12-12 also chmod and usertest (users and permissions, docs/users.md). Since 2026-12-12 also hget, httpd and sftpd (docs/net.md 2b). Since 2026-12-13 also mkhmfs and fsck (docs/fs.md). Since 2026-12-13 also adderc (Adder compiled on the device, docs/onboard-compiler.md). Since 2026-12-14 also phoned, phone and sms (the phone, docs/phone.md). Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order); and the files are those the commands before it leave now
 === ls /tmp/d1 /bin | grep -v flash | wc
 hamsh$ ls /tmp/d1 /bin | grep -v flash | wc
-73 72 401
+73 72 402
 --- status 0
 @ 199 | ls now lists a path as POSIX's ls does (2026-12-04): a missing path is "ls: PATH: no such file or directory" (0.8: "ls: listdir failed: PATH")
 === ls /nonexistent
@@ -627,158 +909,159 @@ hamsh$ ls /tmp/long
 hamsh$ ls -l /tmp/long
 -rw-r--r-- hmicro 282	/tmp/long
 --- status 0
-@ 203 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
+@ 203 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made. Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order); and the files are those the commands before it leave now
 === ls -a /tmp
 hamsh$ ls -a /tmp
-long
-tee1
-t1
-touched
+copy3
 d1
 d2
-copy3
-touched2
+long
 m1
 m2
+p1
+t1
+t2
+tee1
+touched
+touched2
 --- status 0
-@ 204 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made ls -l of a directory prints a long line for each name since 2026-12-12 (mode, owner, size, and the date when the file has one; 0.8 printed the names alone).
+@ 204 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made ls -l of a directory prints a long line for each name since 2026-12-12 (mode, owner, size, and the date when the file has one; 0.8 printed the names alone). Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order); and the files are those the commands before it leave now
 === ls -la /tmp/d1
 hamsh$ ls -la /tmp/d1
--rw-r--r-- hmicro 282	long
 -rw-r--r-- hmicro 282	inner
-drwxr-xr-x hmicro 0	sub
+-rw-r--r-- hmicro 282	long
 -rw-r--r-- hmicro 282	renamed
+drwxr-xr-x hmicro 0	sub2
 --- status 0
-@ 205 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
+@ 205 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made. An option a program does not have is an error since 2026-12-15: the program's name, the option, the usage line, status 2 (lib/cli.ad); 0.8 ignored it or said 'unknown flag'
 === ls -z /tmp
 hamsh$ ls -z /tmp
-long
-tee1
-t1
-touched
-d1
-d2
-copy3
-touched2
-m1
-m2
---- status 0
-@ 206 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04). Since 2026-12-08 the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it): the root has mnt, and the namespace one more line.
+ls: unknown option -z
+usage: ls [-l] [-a] [-d] [-r] [-h] [PATH...]   (-l: long; -a: names with a dot too; -d: a directory itself; -r: reversed; -h: sizes with a unit)
+--- status 2
+@ 206 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04). Since 2026-12-08 the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it): the root has mnt, and the namespace one more line. Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order); and the files are those the commands before it leave now
 === ls
 hamsh$ ls
-tmp
-etc
-home
--a
--p
-dev
 bin
-proc
-srv
+dev
+etc
+fd
+home
 mnt
 net
-fd
+proc
+srv
+tmp
 --- status 0
-@ 207 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04). Since 2026-12-08 the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it): the root has mnt, and the namespace one more line.
+@ 207 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04). Since 2026-12-08 the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it): the root has mnt, and the namespace one more line. Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order); and the files are those the commands before it leave now
 === ls /
 hamsh$ ls /
-tmp
-etc
-home
--a
--p
-dev
 bin
-proc
-srv
+dev
+etc
+fd
+home
 mnt
 net
-fd
+proc
+srv
+tmp
 --- status 0
 @ 208 | /proc has blocks since the PSRAM work and 9p since 2026-12-03 (the kernel's 9P connections). /proc/overflow went with the Feather's overflow part (2026-12-05).
 === ls /proc | wc
 hamsh$ ls /proc | wc
 17 17 102
 --- status 0
-@ 209 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. /bin has plumb since the plumber (2026-12-08). sntp since 2026-12-12 (the clock from a time server). Since 2026-12-12 also chmod and usertest (users and permissions, docs/users.md). Since 2026-12-12 also hget, httpd and sftpd (docs/net.md 2b). Since 2026-12-13 also mkhmfs and fsck (docs/fs.md). Since 2026-12-13 also adderc (Adder compiled on the device, docs/onboard-compiler.md). Since 2026-12-14 also phoned, phone and sms (the phone, docs/phone.md).
+@ 209 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. /bin has plumb since the plumber (2026-12-08). sntp since 2026-12-12 (the clock from a time server). Since 2026-12-12 also chmod and usertest (users and permissions, docs/users.md). Since 2026-12-12 also hget, httpd and sftpd (docs/net.md 2b). Since 2026-12-13 also mkhmfs and fsck (docs/fs.md). Since 2026-12-13 also adderc (Adder compiled on the device, docs/onboard-compiler.md). Since 2026-12-14 also phoned, phone and sms (the phone, docs/phone.md). Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
 === ls /bin | grep -v flash
 hamsh$ ls /bin | grep -v flash
-hello
-help
-ptest
-crel
-halt
-regprobe
-sleep
-setdate
-suspend
-idlestat
-keypress
-exportfs
-srv
-notetest
-mkhmfs
-fsck
-uptime
-uname
-cmp
-thrtest
-p9test
-cpu
-trace
-plumb
-rmdir
-chmod
-usertest
 adderc
-phoned
-phone
-sms
-netd
-ping
-nc
-ssh
-sntp
-hget
-httpd
-sftpd
-echo
 cat
-ls
+chmod
+cmp
 cp
-rm
-mkdir
-wc
-head
-grep
-hamsh
-mv
-touch
-tail
-sort
-uniq
-tr
+cpu
+crel
+cut
 date
 df
+echo
+exportfs
 free
-ps
+fsck
+grep
+halt
+hamsh
+head
+hello
+help
+hget
+httpd
+idlestat
+keypress
 kill
+ls
+mkdir
+mkhmfs
+mv
+nc
+netd
+notetest
 od
-tee
-cut
-seq
-vi
 p9srv_demo
+p9test
+phone
+phoned
+ping
+plumb
+ps
+ptest
+regprobe
+rm
+rmdir
+seq
+setdate
+sftpd
+sleep
+sms
+sntp
+sort
+srv
+ssh
+suspend
+tail
+tee
+thrtest
+touch
+tr
+trace
+uname
+uniq
+uptime
+usertest
+vi
+wc
 --- status 0
-@ 210 | ls -l of a directory prints a long line for each name since 2026-12-12 (mode, owner, size, and the date when the file has one; 0.8 printed the names alone)
+@ 210 | ls -l of a directory prints a long line for each name since 2026-12-12 (mode, owner, size, and the date when the file has one; 0.8 printed the names alone). Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order); and the files are those the commands before it leave now. Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order); and the files are those the commands before it leave now
 === ls -l /bin | grep -v flash | head -5
-hamsh$ ls -l /bin | grep -v flash | head -5
--r-xr-xr-x hmicro 1400	hello
--r-xr-xr-x hmicro 4476	help
--r-xr-xr-x hmicro 37052	ptest
--r-xr-xr-x hmicro 1576	crel
--r-xr-xr-x hmicro 1248	halt
+hamsh$ ls -l /bin | grep -v flash | head N
+-r-xr-xr-x hmicro N adderc
+-r-xr-xr-x hmicro N cat
+-r-xr-xr-x hmicro N chmod
+-r-xr-xr-x hmicro N cmp
+-r-xr-xr-x hmicro N cp
 --- status 0
+@ 212 | the message has the kernel's reason since 2026-12-15 (lib/cli.ad: cannot VERB PATH: reason)
+=== rm /nonexistent
+hamsh$ rm /nonexistent
+rm: cannot remove /nonexistent: file does not exist
+--- status 1
+@ 214 | a usage error says what is missing, prints the usage line and ends with status 2 since 2026-12-15 (lib/cli.ad)
+=== rm
+hamsh$ rm
+rm: missing operand
+usage: rm [-rf] NAME...   (-r: a directory and what is in it; -f: a name that is not there is no error)
+--- status 2
 @ 215 | /tmp/d2 is a real directory with files in it (cp -r, 2026-12-04), so rm (no -r) does not remove it, and since 2026-12-12 it says why and what does; 0.8's d2 was a file
 === rm /tmp/d2
 hamsh$ rm /tmp/d2
@@ -788,119 +1071,147 @@ rm: cannot remove /tmp/d2: directory not empty (rm -r removes it and what is in 
 === rm -r /tmp/d2
 hamsh$ rm -r /tmp/d2
 --- status 0
-@ 218 | /tmp/d2 is gone since rm -r removes a tree (2026-12-12); /tmp/moved1 is in /tmp/d1 (mv into a directory)
+@ 218 | /tmp/d2 is gone since rm -r removes a tree (2026-12-12); /tmp/moved1 is in /tmp/d1 (mv into a directory). Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order); and the files are those the commands before it leave now
 === ls /tmp
 hamsh$ ls /tmp
-long
-tee1
-t1
-d1
 copy3
-touched2
+d1
+long
 m1
 m2
+p1
+t1
+t2
+tee1
+touched2
 --- status 0
-@ 219 | rm -r removes /tmp/d1 with what is in it, and the two files; /tmp/p1 is not there, which rm says (2026-12-12; 0.8 took -r for a name)
+@ 219 | rm -r removes /tmp/d1 with what is in it, and the two files; /tmp/p1 is not there, which rm says (2026-12-12; 0.8 took -r for a name). /tmp/p1 is there to remove: mkdir -p made it (2026-12-15)
 === rm -r /tmp/d1 /tmp/p1 /tmp/m1 /tmp/m2
 hamsh$ rm -r /tmp/d1 /tmp/p1 /tmp/m1 /tmp/m2
-rm: cannot remove /tmp/p1
---- status 1
+--- status 0
 @ 220 | rm -f says nothing about a name that is not there, status 0 (2026-12-12; 0.8 took -f for a name)
 === rm -f /nonexistent
 hamsh$ rm -f /nonexistent
+--- status 0
+@ 221 | /tmp/t2 is there to remove: tee wrote its second file (2026-12-15)
+=== rm /tmp/touched2 /tmp/tee1 /tmp/t1 /tmp/t2 /tmp/copy3
+hamsh$ rm /tmp/touched2 /tmp/tee1 /tmp/t1 /tmp/t2 /tmp/copy3
 --- status 0
 @ 222 | /tmp/d1 and /tmp/d2 are gone since rm -r removes a tree (2026-12-12)
 === ls /tmp
 hamsh$ ls /tmp
 long
 --- status 0
-@ 224 | `+%s` is an argument since 2026-12-11 (a `%` in a command's argument is plain text); 0.8 answered with a parse error. date has no clock on this board and says so
+@ 223 | date without a clock says so in a user's words since 2026-12-15
+=== date
+hamsh$ date
+date: the clock is not set (date -s sets it)
+--- status 1
+@ 224 | `+%s` is an argument since 2026-12-11 (a `%` in a command's argument is plain text); 0.8 answered with a parse error. date has no clock on this board and says so. Date without a clock says so in a user's words since 2026-12-15
 === date +%s | wc
 hamsh$ date +%s | wc
-date: RTC unavailable (boot epoch unset)
+date: the clock is not set (date -s sets it)
 0 0 0
 --- status 0
-@ 239 | help has more lines: flash storage, installing new firmware, the everyday built-in commands and the robot device files. Since 2026-12-05 the restart and firmware lines name the Teensy's way (make BOARD=teensy41 flash, echo loader > /dev/power/ctl), not the retired Feather's (halt uf2, tools/hmflash.py).
+@ 230 | free has a 'used' column, and the numbers stand under their headings, since 2026-12-15
+=== free
+hamsh$ free
+total used free
+Mem: N N N
+--- status 0
+@ 231 | ps prints the table of processes alone since 2026-12-15 (0.8: /proc/version and /proc/uptime before it, each under a '--- NAME ---' line)
+=== ps
+hamsh$ ps
+PID PPID STATE PRI KIND MEM-KB KSTK USTK TIME-MS NAME
+N N ready N kern N N N N idle
+N N wait N kern N N N N reaper
+N N wait N kern N N N N display
+N N wait N kern N N N N keyboard
+N N wait N kern N N N N init
+N N ready N proc N N N N hamsh
+N N run N proc N N N N ps
+--- status 0
+@ 232 | ps prints the table of processes alone since 2026-12-15 (0.8: /proc/version and /proc/uptime before it, each under a '--- NAME ---' line)
+=== ps -l
+hamsh$ ps -l
+PID PPID STATE PRI KIND MEM-KB KSTK USTK TIME-MS NAME
+N N ready N kern N N N N idle
+N N wait N kern N N N N reaper
+N N wait N kern N N N N display
+N N wait N kern N N N N keyboard
+N N wait N kern N N N N init
+N N ready N proc N N N N hamsh
+N N run N proc N N N N ps
+--- status 0
+@ 233 | help has more lines: flash storage, installing new firmware, the everyday built-in commands and the robot device files. Since 2026-12-05 the restart and firmware lines name the Teensy's way (make BOARD=teensy41 flash, echo loader > /dev/power/ctl), not the retired Feather's (halt uf2, tools/hmflash.py). Help's index has a line more: the topics (2026-12-15)
 === help | wc
 hamsh$ help | wc
-23 208 1545
+24 221 1634
 --- status 0
-@ 240 | help has more lines: flash storage, installing new firmware, the everyday built-in commands and the robot device files. Since 2026-12-05 the restart and firmware lines name the Teensy's way (make BOARD=teensy41 flash, echo loader > /dev/power/ctl), not the retired Feather's (halt uf2, tools/hmflash.py).
+@ 234 | help has more lines: flash storage, installing new firmware, the everyday built-in commands and the robot device files. Since 2026-12-05 the restart and firmware lines name the Teensy's way (make BOARD=teensy41 flash, echo loader > /dev/power/ctl), not the retired Feather's (halt uf2, tools/hmflash.py). Help PROGRAM is PROGRAM --help since 2026-12-15 (0.8 printed the index for any argument)
 === help ls
 hamsh$ help ls
-hamsh, the Hamnix shell, on a microcontroller.
-  programs      ls /bin
-  built in      cd pwd echo export unset alias source read exit
-                jobs fg bg wait kill history env which printf
-                clear basename dirname   mount  (alone: what is bound)
-  pipes, files  a | b    a > f    a >> f    a < f    a &
-  keys          Tab completes, Up/Down history, Ctrl-C stops a job
-  namespace     bind [-b|-a|-c] SRC NAME    unmount NAME    cat /proc/self/ns
-                ns { ... }   ns clean { ... }   enter T { ... }
-  9P            exportfs -s N DIR &    mount /srv/N NAME    ls /srv
-                exportfs /dev/console  (serve a PC: tools/hm9p.py)
-  with a PC     tools/hmterm.py on the PC shares this console line:
-                mount /srv/pc /n/pc    exportfs /dev/mux/export &
-  devices       ls /dev    cat /dev/gpio/NAME    echo 1 > /dev/gpio/NAME
-  robot         /dev/pwm /dev/servo /dev/adc /dev/gpioev /dev/ticks
-                /dev/spi /dev/uart/1   (where the board has them: ls /dev)
-  flash         ls /n/flash   cat /dev/flashctl   mkflashfs  (files that survive a reset)
-  notes         echo TEXT > /proc/PID/note    echo stop|start|kill > /proc/PID/ctl
-  services      svc start NAME   svc status   (/etc/services.d/NAME.svc, /proc/svc)
-  system        uptime  uname -a  ps  cat /proc/version /proc/console
-  memory        cat /proc/meminfo /proc/stacks   (a full / : rm something)
-  restart       halt 0
-  new firmware  Teensy: make BOARD=teensy41 flash on the PC (it types: echo loader > /dev/power/ctl)
+usage: ls [-l] [-a] [-d] [-r] [-h] [PATH...]   (-l: long; -a: names with a dot too; -d: a directory itself; -r: reversed; -h: sizes with a unit)
 --- status 0
-@ 258 | since 2026-12-04 the language's command lines run on the shell's command-line runner: the job-control built-ins (kill, wait, fg, bg) take a job spec %N and say on the standard error why they failed (status 1); 0.8 read %N as an operator and gave a parse error, or failed without a word
+@ 247 | echo -n since 2026-12-15, in the shell and in /bin/echo (0.8 printed '-n')
+=== echo -n abc ; echo
+hamsh$ echo -n abc ; echo
+abc
+--- status 0
+@ 250 | echo -n since 2026-12-15, in the shell and in /bin/echo (0.8 printed '-n')
+=== /bin/echo -n no newline ; /bin/echo
+hamsh$ /bin/echo -n no newline ; /bin/echo
+no newline
+--- status 0
+@ 252 | since 2026-12-04 the language's command lines run on the shell's command-line runner: the job-control built-ins (kill, wait, fg, bg) take a job spec %N and say on the standard error why they failed (status 1); 0.8 read %N as an operator and gave a parse error, or failed without a word. Kill takes a signal (-KILL -TERM -INT -HUP, -0, -l) and several processes, and says when a number is no process, since 2026-12-15
 === kill
 hamsh$ kill
-kill: usage: kill handle
---- status 1
-@ 259 | since 2026-12-04 the language's command lines run on the shell's command-line runner: the job-control built-ins (kill, wait, fg, bg) take a job spec %N and say on the standard error why they failed (status 1); 0.8 read %N as an operator and gave a parse error, or failed without a word
+usage: kill [-KILL | -TERM | -INT | -HUP] PID|%JOB...   (kill -l lists the signals)
+--- status 2
+@ 253 | since 2026-12-04 the language's command lines run on the shell's command-line runner: the job-control built-ins (kill, wait, fg, bg) take a job spec %N and say on the standard error why they failed (status 1); 0.8 read %N as an operator and gave a parse error, or failed without a word. Kill takes a signal (-KILL -TERM -INT -HUP, -0, -l) and several processes, and says when a number is no process, since 2026-12-15
 === kill abc
 hamsh$ kill abc
-kill: bad handle
+kill: not a process number, a %job or a process handle
 --- status 1
-@ 260 | since 2026-12-04 the language's command lines run on the shell's command-line runner: the job-control built-ins (kill, wait, fg, bg) take a job spec %N and say on the standard error why they failed (status 1); 0.8 read %N as an operator and gave a parse error, or failed without a word
+@ 254 | since 2026-12-04 the language's command lines run on the shell's command-line runner: the job-control built-ins (kill, wait, fg, bg) take a job spec %N and say on the standard error why they failed (status 1); 0.8 read %N as an operator and gave a parse error, or failed without a word. Kill takes a signal (-KILL -TERM -INT -HUP, -0, -l) and several processes, and says when a number is no process, since 2026-12-15
 === kill -l
 hamsh$ kill -l
-kill: bad handle
---- status 1
-@ 261 | since 2026-12-04 the language's command lines run on the shell's command-line runner: the job-control built-ins (kill, wait, fg, bg) take a job spec %N and say on the standard error why they failed (status 1); 0.8 read %N as an operator and gave a parse error, or failed without a word
-=== kill -0 1
-hamsh$ kill -0 1
-kill: bad handle
---- status 1
-@ 265 | since 2026-12-04 the language's command lines run on the shell's command-line runner: the job-control built-ins (kill, wait, fg, bg) take a job spec %N and say on the standard error why they failed (status 1); 0.8 read %N as an operator and gave a parse error, or failed without a word.  Since 2026-12-05 kill waits for a job it killed to end (half a second at most), so its "Done" is at the next prompt, always
+KILL (9, the default)  TERM (15)  INT (2)  HUP (1)  0 (only asks whether the process is there)
+--- status 0
+@ 256 | kill takes a signal (-KILL -TERM -INT -HUP, -0, -l) and several processes, and says when a number is no process, since 2026-12-15
+=== kill -99 1
+hamsh$ kill -99 1
+kill: unknown signal (kill -l lists them)
+--- status 2
+@ 259 | since 2026-12-04 the language's command lines run on the shell's command-line runner: the job-control built-ins (kill, wait, fg, bg) take a job spec %N and say on the standard error why they failed (status 1); 0.8 read %N as an operator and gave a parse error, or failed without a word.  Since 2026-12-05 kill waits for a job it killed to end (half a second at most), so its "Done" is at the next prompt, always
 === kill %1
 hamsh$ kill %1
 [1]+ Done ptest loop
 --- status 0
-@ 266 | `kill %1` above ends the job since 2026-12-04 (the job-control built-ins take a job spec), so no ptest is left for grep (status 1)
+@ 260 | `kill %1` above ends the job since 2026-12-04 (the job-control built-ins take a job spec), so no ptest is left for grep (status 1)
 === ps | grep ptest
 hamsh$ ps | grep ptest
 --- status 1
-@ 315 | srv dials and mounts network 9P servers too since 2026-12-04 (srv ADDRESS NAME, srv -m ...): its usage says so. Since 2026-12-12 also -P and -k KEYLINE (the call in the clear; the server's key: docs/9p.md "Encryption between machines").
+@ 309 | srv dials and mounts network 9P servers too since 2026-12-04 (srv ADDRESS NAME, srv -m ...): its usage says so. Since 2026-12-12 also -P and -k KEYLINE (the call in the clear; the server's key: docs/9p.md "Encryption between machines").
 === srv
 hamsh$ srv
 usage: srv [-P] [-k KEYLINE] DEVICE|ADDRESS NAME | srv -m [-a|-b] [-c] [-P] [-k KEYLINE] ADDRESS OLD [SPEC]
 --- status 2
-@ 316 | srv names what it could not open in its error since 2026-12-04.
+@ 310 | srv names what it could not open in its error since 2026-12-04.
 === srv /dev/nonexistent x
 hamsh$ srv /dev/nonexistent x
 srv: /dev/nonexistent: cannot open the device
 --- status 1
-@ 317 | exportfs serves a network call too since 2026-12-03 (exportfs -n, docs/net.md): the usage says so. Since 2026-12-04 also exportfs -r (a raw listener's descriptors, docs/9p.md "import and cpu"). Since 2026-12-11 also exportfs DIR (the USB port's 9P line as the default transport, docs/9p.md "in one line"). Since 2026-12-12 exportfs -r encrypts the call, and -P after it takes it in the clear (docs/9p.md "Encryption between machines").
+@ 311 | exportfs serves a network call too since 2026-12-03 (exportfs -n, docs/net.md): the usage says so. Since 2026-12-04 also exportfs -r (a raw listener's descriptors, docs/9p.md "import and cpu"). Since 2026-12-11 also exportfs DIR (the USB port's 9P line as the default transport, docs/9p.md "in one line"). Since 2026-12-12 exportfs -r encrypts the call, and -P after it takes it in the clear (docs/9p.md "Encryption between machines").
 === exportfs
 hamsh$ exportfs
 usage: exportfs DIR | exportfs -s NAME [DIR] | exportfs -n [DIR] | exportfs -r [-P] [DIR] | exportfs [-t SECONDS] DEVICE [DIR]
 --- status 2
-@ 331 | /tmp/d1 and /tmp/d2 were removed by rm -r (2026-12-12); /tmp/moved1 was in /tmp/d1 (mv into a directory)
+@ 325 | /tmp/d1 and /tmp/d2 were removed by rm -r (2026-12-12); /tmp/moved1 was in /tmp/d1 (mv into a directory). Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order)
 === ls /tmp
 hamsh$ ls /tmp
-redir.out
 held.txt
 mine.txt
 notelf
+redir.out
 --- status 0

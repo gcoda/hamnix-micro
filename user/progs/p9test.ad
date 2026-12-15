@@ -16,6 +16,7 @@
 # /n/p9t/fd/12 waits in exportfs (a worker thread) until something is
 # written, which is how a request that the server answers late is made.
 
+from lib.clihelp import help_if
 from lib.thread import thr_new, thr_join, threadint
 
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -263,6 +264,7 @@ def t_reader(arg: uint64) -> int64:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: p9test [READERS WORKERS]   (a test program: many 9P requests at once on one mount)\n", 1)
     nmore: uint32 = 5
     if argc > 1:
         a: Ptr[uint8] = cast[Ptr[uint8]](argv[1])

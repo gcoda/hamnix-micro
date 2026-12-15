@@ -26,6 +26,7 @@
 # at most SF_IO bytes (a short read: the client asks for the rest), so no
 # buffer here is larger than SF_BUF, whatever the client sends.
 
+from lib.clihelp import help_if
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open(path: Ptr[uint8]) -> int32
@@ -711,6 +712,7 @@ def request(t: uint32, id: uint32, n: uint32) -> int32:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: sftpd   (the ssh server starts it for scp and sftp; it speaks SFTP on standard input and output)\n", 1)
     # relative names start in the user's home: /home, or /tmp for the
     # user none (the homes of /etc/passwd, init/main.ad)
     home: Ptr[uint8] = "/home"

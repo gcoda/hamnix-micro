@@ -211,6 +211,7 @@ ls
 ls /
 ls /proc | wc
 ls /bin | grep -v flash
+!mask
 ls -l /bin | grep -v flash | head -5
 rm /tmp/touched
 rm /nonexistent

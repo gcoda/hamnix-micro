@@ -13,6 +13,8 @@
 # because the user expects SRC to be gone after mv returns.
 
 from board.progs import CP_BUF
+from lib.cli import cli_prog, cli_usage, cli_noopts, cli_bad, cli_reason, out_piece
+extern def sys_rename(oldpath: Ptr[uint8], newpath: Ptr[uint8]) -> int32
 extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_open_write(path: Ptr[char]) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -51,7 +53,7 @@ def strlen_u8(s: Ptr[uint8]) -> uint64:
 
 
 def write_str(fd: int32, s: Ptr[uint8]):
-    sys_write(fd, s, strlen_u8(s))
+    out_piece(fd, s)             # a message is one write (lib/cli.ad)
 
 
 # 1 if two paths name the same file (as text, repeated and trailing
@@ -80,20 +82,13 @@ def mv_same(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
         j = j + 1
 
 
-def main(argc: int32, argv: Ptr[uint64]) -> int32:
-    if argc < 3:
-        write_str(2, "mv: usage: mv SRC DST\n")
-        return 1
-    src: Ptr[char] = cast[Ptr[char]](argv[1])
-    dst: Ptr[char] = cast[Ptr[char]](argv[2])
-    # A directory is not moved (its listing was copied as a file's text
-    # until 2026-12-04); a file moved onto a directory lands inside it as
-    # DIR/NAME, as POSIX mv does.
-    if mv_is_dir(src) != 0:
-        write_str(2, "mv: ")
-        write_str(2, cast[Ptr[uint8]](src))
-        write_str(2, " is a directory (not moved)\n")
-        return 1
+# One source to one destination (a new name, or a directory it goes
+# into, as DIR/NAME).  The kernel's rename where it has one (files and
+# directories of / and of the flash file system: nothing is copied); else
+# a file is copied and the old one removed, and a directory is refused
+# (its listing was copied as a file's text until 2026-12-04).
+def mv_one(src: Ptr[char], dst: Ptr[char]) -> int32:
+    src_dir: int32 = mv_is_dir(src)
     if mv_is_dir(dst) != 0:
         base: uint64 = 0
         k: uint64 = 0
@@ -127,19 +122,34 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         write_str(2, cast[Ptr[uint8]](dst))
         write_str(2, " are the same file (not moved)\n")
         return 1
+    if sys_rename(cast[Ptr[uint8]](src), cast[Ptr[uint8]](dst)) == 0:
+        return 0
+    if src_dir != 0:
+        write_str(2, "mv: ")
+        write_str(2, cast[Ptr[uint8]](src))
+        write_str(2, " is a directory (not moved: ")
+        write_str(2, cli_reason())
+        write_str(2, "; cp -r and rm -r move one between file systems)\n")
+        return 1
     in_fd: int32 = sys_open(src)
     if in_fd < 0:
         write_str(2, "mv: cannot open ")
         write_str(2, cast[Ptr[uint8]](src))
+        write_str(2, ": ")
+        write_str(2, cli_reason())
         write_str(2, "\n")
         return 1
     out_fd: int32 = sys_open_write(dst)
     if out_fd < 0:
+        why: Ptr[uint8] = cli_reason()
         sys_close(in_fd)
-        write_str(2, "mv: cannot open ")
+        write_str(2, "mv: cannot create ")
         write_str(2, cast[Ptr[uint8]](dst))
+        write_str(2, ": ")
         if out_fd == -13:
-            write_str(2, ": mounted directory forbids creation (union has no -c member)")
+            write_str(2, "mounted directory forbids creation (union has no -c member)")
+        else:
+            write_str(2, why)
         write_str(2, "\n")
         return 1
     while True:
@@ -170,8 +180,35 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     # atomically inside one syscall; until then we accept the race.
     rc: int32 = sys_unlink(src)
     if rc != 0:
-        write_str(2, "mv: cannot unlink ")
+        write_str(2, "mv: cannot remove ")
         write_str(2, cast[Ptr[uint8]](src))
-        write_str(2, "\n")
+        write_str(2, ": ")
+        write_str(2, cli_reason())
+        write_str(2, " (its copy is made)\n")
         return 1
     return 0
+
+
+# mv SRC DST | mv SRC... DIR (the QA pass of 2026-12-15: with more than
+# two operands the last must be a directory; until then `mv a b dir` moved
+# a onto b and said nothing.  A directory is renamed where the kernel can.)
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    cli_prog = "mv"
+    cli_usage = "usage: mv SRC DST | mv SRC... DIR"
+    first: int32 = cli_noopts(argc, argv)
+    n: int32 = argc - first
+    if n < 2:
+        cli_bad("a source and a destination are needed", cast[Ptr[uint8]](0))
+    dst: Ptr[char] = cast[Ptr[char]](argv[cast[uint64](argc - 1)])
+    if n > 2 and mv_is_dir(dst) == 0:
+        write_str(2, "mv: ")
+        write_str(2, cast[Ptr[uint8]](dst))
+        write_str(2, " is not a directory (several sources go into one)\n")
+        return 1
+    rc: int32 = 0
+    i: int32 = first
+    while i < argc - 1:
+        if mv_one(cast[Ptr[char]](argv[cast[uint64](i)]), dst) != 0:
+            rc = 1
+        i = i + 1
+    return rc

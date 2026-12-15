@@ -13,6 +13,7 @@
 #
 #   edit FILE
 
+from lib.clihelp import help_if
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_getcwd(buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_fdslot_kind(pid: int32, fdnum: int32) -> int32
@@ -32,6 +33,7 @@ def wr(fd: int32, s: Ptr[uint8]):
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: edit FILE   (opens FILE in flick's editor)\n", 1)
     if argc != 2:
         wr(2, "usage: edit FILE\n")
         return 2

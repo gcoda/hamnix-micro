@@ -13,6 +13,7 @@
 # before the program's first instruction; this program opens its syscall
 # file and writes "start" to its ctl.  The exit status is the command's.
 
+from lib.clihelp import help_if
 extern def sys_open(path: Ptr[uint8]) -> int32
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -99,6 +100,7 @@ def usage() -> int32:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: trace COMMAND [ARG...] | trace -p PID   (the system calls of a program, a line each)\n", 1)
     if argc < 2:
         return usage()
     a1: Ptr[uint8] = cast[Ptr[uint8]](argv[1])

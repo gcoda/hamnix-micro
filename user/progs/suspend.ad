@@ -8,6 +8,7 @@
 # Prints what ended it and how long it lasted.  System call 520
 # (kernel/power.ad); what "asleep" means is the board's business.
 
+from lib.clihelp import help_if
 extern def sys_suspend(ms: uint64, sources: uint32) -> int32
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open(path: Ptr[uint8]) -> int32
@@ -69,6 +70,7 @@ def put_dec(v: uint64):
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: suspend [SECONDS] [-n]\n", 1)
     ms: uint64 = 0
     sources: uint32 = 1
     a: int32 = 1

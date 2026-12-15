@@ -17,6 +17,7 @@
 # each file once and writes commands to the open descriptor, which is what
 # makes it faster than the shell, which opens the file for every `echo`.
 
+from lib.clihelp import help_if
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
@@ -164,6 +165,7 @@ def rate(pin: uint64, count: uint64) -> int32:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: servosweep SERVO PIN [SWEEPS [STEP_DEG [STEP_MS]]]\n       servosweep -rate PIN COUNT\n", 1)
     ok: uint32 = 0
     if argc == 4 and slen(cast[Ptr[uint8]](argv[1])) == 5:
         a: Ptr[uint8] = cast[Ptr[uint8]](argv[1])

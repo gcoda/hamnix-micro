@@ -3,68 +3,32 @@
 # this is ordinary source here and is changed where needed (docs/PROVENANCE.md).
 # user/free.ad
 #
-# Hamnix `free`: reads /proc/meminfo and reformats the first two
-# lines (MemTotal, MemFree) as a coreutils-`free`-style table.
-# /proc/meminfo emits Linux-shaped lines:
-#
-#   MemTotal:        <NNN> kB
-#   MemFree:         <NNN> kB
-#
-# We skip past the label + spaces, parse the integer, then stop at
-# the unit ("kB"). Two columns only — no swap row, no cache
-# breakdown — because the kernel has neither yet.  Hamnix Micro: on a
-# board with external RAM, a row per memory pool after "Mem:".
+# free [-k | -m | -h]: memory, from /proc/meminfo, as Linux's free prints
+# it: total, used and free, in kB (-k, the default), in MB (-m) or with a
+# unit (-h: 512K, 14.7M).  "Mem:" is all of it; on a board with external
+# RAM a row per pool follows (the kernel heap's two pools, the program
+# arena's two ranges).  The QA pass of 2026-12-15: the "used" column, the
+# numbers under their headings, -m and -h (options were ignored).
 
 extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_close(fd: int32) -> int32
-extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+from lib.cli import cli_prog, cli_usage, cli_opt, cli_i, cli_bad, cli_cannot, out_s, out_c, out_sw, out_uw, out_nl
+
+fr_unit: int32 = 0                  # 0 kB, 1 MB, 2 with a unit
 
 
-def strlen_u8(s: Ptr[uint8]) -> uint64:
-    n: uint64 = 0
-    while s[n] != 0:
-        n = n + 1
-    return n
-
-
-def write_str(fd: int32, s: Ptr[uint8]):
-    sys_write(fd, s, strlen_u8(s))
-
-
-def write_dec(v: uint64):
-    if v == 0:
-        sys_write(1, "0", 1)
-        return
-    digits: Array[24, uint8]
-    i: uint64 = 0
-    while v != 0:
-        digits[i] = cast[uint8](v % 10) + 48
-        v = v / 10
-        i = i + 1
-    out: Array[24, uint8]
-    j: uint64 = 0
-    while j < i:
-        out[j] = digits[i - 1 - j]
-        j = j + 1
-    sys_write(1, &out[0], i)
-
-
-def parse_kb_at(buf: Ptr[uint8], n: uint64, start: uint64) -> uint64:
-    # Skip the label and its trailing spaces, then accumulate digits
-    # until the first non-digit. Returns the integer kB value.
+def parse_kb_at(buf: Ptr[uint8], n: uint64, start: uint64) -> uint32:
     i: uint64 = start
     while i < n and (buf[i] < 48 or buf[i] > 57):
         i = i + 1
-    v: uint64 = 0
+    v: uint32 = 0
     while i < n and buf[i] >= 48 and buf[i] <= 57:
-        v = v * 10 + cast[uint64](buf[i] - 48)
+        v = v * 10 + cast[uint32](buf[i] - 48)
         i = i + 1
     return v
 
 
-# Hamnix Micro: the value of the line `label` (e.g. "ExtArena:"), or -1 when
-# /proc/meminfo has no such line.
 def kb_of(buf: Ptr[uint8], n: uint64, label: Ptr[uint8]) -> int64:
     i: uint64 = 0
     while i < n:
@@ -79,23 +43,54 @@ def kb_of(buf: Ptr[uint8], n: uint64, label: Ptr[uint8]) -> int64:
     return -1
 
 
+# One number in a column of 12, right-aligned.
+def fr_col(kb: uint32):
+    if fr_unit == 0:
+        out_uw(kb, 12, 32)
+    elif fr_unit == 1:
+        out_uw(kb / 1024, 12, 32)
+    elif kb < 1024:
+        out_uw(kb, 11, 32)
+        out_c(75)
+    else:
+        tenths: uint32 = (kb * 10) / 1024
+        out_uw(tenths / 10, 9, 32)
+        out_c(46)
+        out_c(cast[uint8](48 + tenths % 10))
+        out_c(77)
+
+
 def write_row(name: Ptr[uint8], total: int64, free_kb: int64):
-    write_str(1, name)
-    write_dec(cast[uint64](total))
-    write_str(1, "        ")
-    write_dec(cast[uint64](free_kb))
-    write_str(1, "\n")
+    if total < 0 or free_kb < 0:
+        return
+    out_sw(name, 14)
+    fr_col(cast[uint32](total))
+    fr_col(cast[uint32](total - free_kb))
+    fr_col(cast[uint32](free_kb))
+    out_nl()
 
 
-# Hamnix Micro: the whole of /proc/meminfo (about 700 bytes with external
-# RAM); static, so that it is not on the program's small stack.
 mi_buf: Array[1536, uint8]
 
 
-def main() -> int32:
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    cli_prog = "free"
+    cli_usage = "usage: free [-k | -m | -h]   (kB; -m: MB; -h: with a unit)"
+    while True:
+        c: int32 = cli_opt(argc, argv, "kmh")
+        if c == 0:
+            break
+        if c == 109:
+            fr_unit = 1
+        elif c == 104:
+            fr_unit = 2
+        else:
+            fr_unit = 0
+    if cli_i < argc:
+        cli_bad("no operands: ", cast[Ptr[uint8]](argv[cast[uint64](cli_i)]))
     fd: int32 = sys_open("/proc/meminfo")
     if fd < 0:
-        write_str(2, "free: cannot open /proc/meminfo\n")
+        cli_cannot("open", "/proc/meminfo")
         return 1
     buf: Ptr[uint8] = &mi_buf[0]
     n: int64 = 0
@@ -105,34 +100,14 @@ def main() -> int32:
             break
         n = n + r
     sys_close(fd)
-    if n <= 0:
-        write_str(2, "free: empty /proc/meminfo\n")
-        return 1
     nu: uint64 = cast[uint64](n)
-    # Find newline ending the first line; second line begins right after.
-    line2: uint64 = 0
-    i: uint64 = 0
-    while i < nu:
-        if buf[i] == 10:
-            line2 = i + 1
-            break
-        i = i + 1
-    total: uint64 = parse_kb_at(buf, nu, 0)
-    free_kb: uint64 = parse_kb_at(buf, nu, line2)
-    write_str(1, "               total       free\n")
-    write_str(1, "Mem:           ")
-    write_dec(total)
-    write_str(1, "        ")
-    write_dec(free_kb)
-    write_str(1, "\n")
-    # Hamnix Micro: with external RAM (the Teensy 4.1's PSRAM) the pools it
-    # is made of: the kernel heap on-chip, the kernel's pool in PSRAM
-    # (pipes, 9P messages, files in /), programs in on-chip RAM, programs
-    # in PSRAM.
+    out_s("                     total        used        free")
+    out_nl()
+    write_row("Mem:", kb_of(buf, nu, "MemTotal:"), kb_of(buf, nu, "MemFree:"))
     et: int64 = kb_of(buf, nu, "ExtArena:")
     if et >= 0:
-        write_row("kernel:        ", kb_of(buf, nu, "KernelHeap:"), kb_of(buf, nu, "KernelHeapFree:"))
-        write_row("kernel-psram:  ", kb_of(buf, nu, "KernelExt:"), kb_of(buf, nu, "KernelExtFree:"))
-        write_row("ram:           ", kb_of(buf, nu, "ProgArena:"), kb_of(buf, nu, "ProgArenaFree:"))
-        write_row("psram:         ", et, kb_of(buf, nu, "ExtArenaFree:"))
+        write_row("kernel:", kb_of(buf, nu, "KernelHeap:"), kb_of(buf, nu, "KernelHeapFree:"))
+        write_row("kernel-psram:", kb_of(buf, nu, "KernelExt:"), kb_of(buf, nu, "KernelExtFree:"))
+        write_row("ram:", kb_of(buf, nu, "ProgArena:"), kb_of(buf, nu, "ProgArenaFree:"))
+        write_row("psram:", et, kb_of(buf, nu, "ExtArenaFree:"))
     return 0

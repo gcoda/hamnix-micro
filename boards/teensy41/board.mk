@@ -38,6 +38,7 @@ GROW_cp := 65536
 GROW_ls := 65536
 GROW_tail := 131072
 GROW_cut := 131072
+GROW_uniq := 196608
 GROW_exportfs := 65536
 # flick's heap (lib/flick/fheap.ad: Files' tables, the editor's text, the
 # clipboard) behind its 64 KiB (40 until 2026-12-12, 48 until 2026-12-14:

@@ -3,51 +3,17 @@
 # this is ordinary source here and is changed where needed (docs/PROVENANCE.md).
 # user/wc.ad
 #
-# Minimal Hamnix `wc`. Reads stdin to EOF and reports counts. With no
-# flags it writes "<lines> <words> <byte_ct>\n" — the same three
-# columns, in the same order, as POSIX wc. A "word" is a run of
-# non-whitespace separated by whitespace; the line count is the number
-# of newline bytes seen.
-#
-# Flags (QA-by-using): `-l` (lines only), `-w` (words only), `-c`
-# (bytes only), `-m` (chars — same as bytes here, ASCII/byte streams).
-# Flags may be combined (`-lw`) and select which columns print, in the
-# canonical wc order (lines, words, bytes). Without any count flag all
-# three print. Any argv token starting with `-` is parsed as flags;
-# everything else is a file to count (Hamnix Micro; Hamnix's wc read
-# stdin only and ignored operands). With files, each line ends with the
-# file's name, and more than one file gets a `total` line.
+# wc [-lwc] [FILE...]: lines, words and bytes of each file (of standard
+# input when there is none, or for "-"), a "total" line for several.
+# -m is -c (bytes; characters are not counted).  The QA pass of
+# 2026-12-15: the file that cannot be opened is named with the reason, a
+# directory is refused, an unknown option is an error, a line is one
+# write.
 
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
-extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_close(fd: int32) -> int32
-
-
-def is_ws(c: uint8) -> int32:
-    if c == 32 or c == 9 or c == 10 or c == 13:
-        return 1
-    return 0
-
-
-def put_dec(n: uint64):
-    if n == 0:
-        sys_write(1, "0", 1)
-        return
-    digits: Array[24, uint8]
-    i: uint64 = 0
-    while n != 0:
-        digits[i] = cast[uint8](n % 10) + 48
-        n = n / 10
-        i = i + 1
-    # Reverse-print.
-    out: Array[24, uint8]
-    j: uint64 = 0
-    while j < i:
-        out[j] = digits[i - 1 - j]
-        j = j + 1
-    sys_write(1, &out[0], i)
-
+from lib.cli import cli_prog, cli_usage, cli_opt, cli_i, cli_cannot, cli_fail, cli_isdir, out_s, out_c, out_nl, out_u64w
 
 want_l: int32 = 0
 want_w: int32 = 0
@@ -55,86 +21,70 @@ want_c: int32 = 0
 lines: uint64 = 0
 words: uint64 = 0
 byte_ct: uint64 = 0
+wc_buf: Array[1024, uint8]
 
 
-# Count everything `fd` gives, into lines/words/byte_ct.
 def count_fd(fd: int32):
-    buf: Array[1024, uint8]
     in_word: int32 = 0
     lines = 0
     words = 0
     byte_ct = 0
     while True:
-        n: int64 = sys_read(fd, &buf[0], 1024)
+        n: int64 = sys_read(fd, &wc_buf[0], 1024)
         if n <= 0:
             break
         i: uint64 = 0
         while i < cast[uint64](n):
-            c: uint8 = buf[i]
-            byte_ct = byte_ct + 1
+            c: uint8 = wc_buf[i]
             if c == 10:
                 lines = lines + 1
-            if is_ws(c) != 0:
+            if c == 32 or c == 9 or c == 10 or c == 13:
                 in_word = 0
-            else:
-                if in_word == 0:
-                    words = words + 1
-                    in_word = 1
+            elif in_word == 0:
+                words = words + 1
+                in_word = 1
             i = i + 1
+        byte_ct = byte_ct + cast[uint64](n)
 
 
-# The selected columns, space-separated in canonical wc order (lines,
-# words, bytes), then the name if there is one, then a newline.
 def emit(l: uint64, w: uint64, c: uint64, name: Ptr[uint8]):
     printed: int32 = 0
     if want_l != 0:
-        put_dec(l)
+        out_u64w(l, 0)
         printed = 1
     if want_w != 0:
         if printed != 0:
-            sys_write(1, " ", 1)
-        put_dec(w)
+            out_c(32)
+        out_u64w(w, 0)
         printed = 1
     if want_c != 0:
         if printed != 0:
-            sys_write(1, " ", 1)
-        put_dec(c)
+            out_c(32)
+        out_u64w(c, 0)
     if cast[uint64](name) != 0:
-        sys_write(1, " ", 1)
-        k: uint64 = 0
-        while name[k] != 0:
-            k = k + 1
-        sys_write(1, name, k)
-    sys_write(1, "\n", 1)
+        out_c(32)
+        out_s(name)
+    out_nl()
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
-    # Flags: -l lines, -w words, -c bytes, -m chars (==bytes for byte
-    # streams). Combinable (`-lw`). No count flag selected => all three.
-    nfiles: int32 = 0
-    ai: int32 = 1
-    while ai < argc:
-        a: Ptr[uint8] = cast[Ptr[uint8]](argv[ai])
-        if a[0] == 45 and a[1] != 0:      # '-' followed by flag letters
-            fi: uint64 = 1
-            while a[fi] != 0:
-                f: uint8 = a[fi]
-                if f == 108:              # 'l'
-                    want_l = 1
-                elif f == 119:            # 'w'
-                    want_w = 1
-                elif f == 99 or f == 109:  # 'c' / 'm'
-                    want_c = 1
-                fi = fi + 1
+    cli_prog = "wc"
+    cli_usage = "usage: wc [-lwc] [FILE...]   (lines, words, bytes; no FILE, or -: standard input)"
+    while True:
+        f: int32 = cli_opt(argc, argv, "lwcm")
+        if f == 0:
+            break
+        if f == 108:
+            want_l = 1
+        elif f == 119:
+            want_w = 1
         else:
-            nfiles = nfiles + 1
-        ai = ai + 1
+            want_c = 1
     if want_l == 0 and want_w == 0 and want_c == 0:
         want_l = 1
         want_w = 1
         want_c = 1
-
-    if nfiles == 0:
+    if cli_i >= argc:
         count_fd(0)
         emit(lines, words, byte_ct, cast[Ptr[uint8]](0))
         return 0
@@ -142,17 +92,20 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     tl: uint64 = 0
     tw: uint64 = 0
     tc: uint64 = 0
-    ai = 1
+    nfiles: int32 = argc - cli_i
+    ai: int32 = cli_i
     while ai < argc:
-        a2: Ptr[uint8] = cast[Ptr[uint8]](argv[ai])
+        a2: Ptr[uint8] = cast[Ptr[uint8]](argv[cast[uint64](ai)])
         ai = ai + 1
-        if a2[0] == 45 and a2[1] != 0:
-            continue
         fd: int32 = 0
-        if a2[0] != 45:                   # a lone "-" is stdin
+        if a2[0] != 45 or a2[1] != 0:
+            if cli_isdir(a2) == 1:
+                cli_fail(a2, "is a directory")
+                rc = 1
+                continue
             fd = sys_open(cast[Ptr[char]](a2))
             if fd < 0:
-                sys_write(2, "wc: cannot open file\n", 21)
+                cli_cannot("open", a2)
                 rc = 1
                 continue
         count_fd(fd)

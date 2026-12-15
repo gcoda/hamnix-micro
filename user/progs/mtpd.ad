@@ -28,6 +28,7 @@
 # lists it, and those that have gone from it are dropped.  Handles are not
 # kept across a restart of mtpd (MTP allows that between sessions).
 
+from lib.clihelp import help_if
 extern def sys_open(path: Ptr[uint8]) -> int32
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
 extern def sys_create(path: Ptr[uint8], flags: uint32, mode: uint32) -> int32
@@ -773,6 +774,7 @@ def command(n: int64):
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: mtpd [-r] [DIR]\n", 1)
     dir: Ptr[uint8] = cast[Ptr[uint8]](0)
     a: int32 = 1
     while a < argc:

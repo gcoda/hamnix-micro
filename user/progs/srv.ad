@@ -36,6 +36,7 @@
 # server that wants it, mount the address.  The name stays until
 # `rm /srv/NAME` (or the call ends).
 
+from lib.clihelp import help_if
 from lib.net.dial import net_dial_raw_num, net_err
 from lib.auth9p import a9_mount, a9_bind
 from lib.p9s import p9s_client, p9s_dial_ctl, p9s_keyline, p9s_err, p9s_peer, p9s_new
@@ -100,6 +101,7 @@ def dialstring(ad: Ptr[uint8], a: Ptr[uint8]):
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: srv [-P] [-k KEYLINE] DEVICE|ADDRESS NAME | srv -m [-a|-b] [-c] [-P] [-k KEYLINE] ADDRESS OLD [SPEC]\n", 1)
     mnt: uint32 = 0
     flag: int32 = 0
     plain: uint32 = 0

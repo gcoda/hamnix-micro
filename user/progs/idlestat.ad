@@ -10,6 +10,7 @@
 # running for the measurement (tickless idle off, by writing to
 # /proc/power) and switched back afterwards: the figure to compare with.
 
+from lib.clihelp import help_if
 extern def sys_sleep_ms(ms: uint64) -> int32
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open(path: Ptr[uint8]) -> int32
@@ -98,6 +99,7 @@ def per_second(label: Ptr[uint8], delta: uint64, ms: uint64):
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: idlestat [SECONDS] [-p]\n", 1)
     secs: uint64 = 5
     periodic: uint32 = 0
     a: int32 = 1

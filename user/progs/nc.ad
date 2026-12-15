@@ -14,6 +14,7 @@
 # When standard input ends (a pipe, a file) nc says it is done sending (TCP:
 # FIN) and goes on reading until the other end is done too.  Ctrl-C ends it.
 
+from lib.clihelp import help_if
 from lib.net.dial import NetConn, net_dial, net_announce, net_read, net_write, net_hangup, net_close, net_err
 
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -75,6 +76,7 @@ def usage() -> int32:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: nc [-u] [-v] [-t BYTES] ADDRESS PORT | nc -l [-u] [-v] [-t BYTES] PORT\n", 1)
     lis: uint32 = 0
     udp: uint32 = 0
     verbose: uint32 = 0

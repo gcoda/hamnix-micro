@@ -1187,6 +1187,11 @@ def _c_cmd(n: uint32):
         else:
             if pn_c(x) != 0:
                 _load_shname(pn_a(x))
+            elif pn_kind(pn_a(x)) == PN_NAME:
+                # ${NAME} is $NAME, as in sh: the braces only end the name
+                # (2026-12-15: ${HOME} was the expression HOME, a
+                # NameError, while $HOME was the environment's)
+                _load_shname(pn_a(pn_a(x)))
             else:
                 _c_expr(pn_a(x))
             _emitb(OP_SHQUOTE, pn_b(x))

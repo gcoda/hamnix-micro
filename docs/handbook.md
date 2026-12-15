@@ -1683,6 +1683,9 @@ while it runs: [`shell-memory.md`](shell-memory.md), section 6).
   namespace (`/proc/self/ns`). `kill %N` (or a job's pid) waits, half a
   second at most, for the job to end, so that its `Done` line comes at the
   next prompt (since 2026-12-05; it came there or one prompt later).
+  Since 2026-12-15 (section 8.6e): `true` and `false` also as a pipeline's
+  stage, `. FILE` (as `source`), `type` (as `which`), `echo -n`, `kill`
+  with a signal and several processes, `%%` and `%+` (the current job).
 * **Programs:** `cat cp cut date df echo free grep head kill ls mkdir mv od
   ps rm seq sort tail tee touch tr uniq vi wc` (from Hamnix; `rm -r` and
   `rm -f` since 2026-12-12: one listing buffer of 1 KB for a whole tree, no
@@ -1843,6 +1846,31 @@ width is:
   recorded sessions of the tests type lines longer than that at the QEMU
   boards and compare what comes back.)
 
+**The keys** (`help keys` on the device): Left, Right, Home, End, Up, Down,
+Delete, Backspace; Ctrl-A, Ctrl-E, Ctrl-K, Ctrl-U, Ctrl-W, Ctrl-L, Ctrl-R
+(Ctrl-G leaves the search), Ctrl-C, Tab; and since 2026-12-15 Ctrl-B and
+Ctrl-F (left, right), Ctrl-P and Ctrl-N (history), Ctrl-D (deletes under
+the cursor; on an empty line it ends a nested or login shell as before),
+Ctrl-Left and Ctrl-Right or Alt-B and Alt-F (a word), Alt-D and
+Alt-Backspace (delete a word). A key with a modifier, `ESC [ 1 ; 5 D`,
+ended at the `;` until then and "5D" was typed into the line. Not there:
+Ctrl-T, Ctrl-Y (nothing is kept of what was cut), `!!`.
+
+**UTF-8** (2026-12-15): the cursor is placed by characters, and Left,
+Right, Backspace and Delete take a whole character (it stood by bytes: a
+column too far right for every `é` before it, and Backspace took half a
+character). Every character is counted one column wide; East Asian wide
+characters are not known.
+
+**A burst of keys is painted once** (2026-12-15): the line is painted when
+no further key waits, not after every key. A pasted line of 200
+characters was 20 KB of repaints (two seconds at 115200 baud), one of 1000
+half a megabyte; typed by hand, every key is painted at once as before.
+
+**Tab** completes a command (first word), a path, an option of some
+commands, `$NAME` of the environment; a name with a blank or a quote in
+it is completed with backslashes (2026-12-15; `sp ace` became two words).
+
 The reverse history search (Ctrl-R) paints its line the same way, in rows
 (2026-12-12; it was one row, and a match longer than the terminal was
 painted again a row lower for every key).
@@ -1971,6 +1999,143 @@ test` and `make test-m4`, section 8c). Emulator only.
   1 and 2: a write through any other descriptor to a pipe nobody reads
   returns the error as before (a server and its client's pipe). The
   pipeline's status is its last command's, as before.
+
+* **Every program answers `--help`** with its usage on standard output
+  and status 0, and `-h` too where it has no `-h` of its own (`ls -h` is
+  sizes with a unit, `grep -h` no file names, `free -h` units). `help
+  PROGRAM` is the same. Before, 23 of the 67 programs printed a usage (to
+  standard error, status 1 or 2) and the others took `--help` for a file
+  (`cat`, `rm`), ran as if nothing had been said (`ls`, `df`, `ps`),
+  made a directory named `--help` (`mkdir`), waited for input (`wc`,
+  `od`) or did their work: `halt --help` halted. Not `echo` (it prints
+  its arguments, as bash's), the test programs `hello`, `crel` and
+  `regprobe`, and `adderc`, whose usage comes with status 2 (its source
+  is the Adder tree's).
+* **Options are read as getopt reads them** (`lib/cli.ad`, `cli_opt`):
+  `-la` is `-l -a`, `-n 5` is `-n5`, `--` ends the options, `-` alone is
+  standard input. An option a program does not have is an error: `ls:
+  unknown option -z`, the usage line, status 2 (`ls`, `wc`, `od`, `ps`,
+  `free` and `df` ignored what they did not know; `sort` and `uniq` said
+  "unknown flag"). A usage error says what is missing, prints the usage
+  and is status 2 in every program (it was 1 in some).
+* **Messages** are `prog: text`, in lower case, one line, on standard
+  error, and a file that cannot be used is named with the kernel's
+  reason: `wc: cannot open nofile: file does not exist`, `cp: cannot
+  create /nodir/x: directory does not exist`, `rm: cannot remove x:
+  permission denied`, `cat: d: is a directory` (`wc`, `head`, `tail`,
+  `uniq`, `od` and `cut` said "cannot open file", `cp`, `mv`, `rm`,
+  `mkdir` and `touch` gave no reason).
+* **A line is one write** (`lib/cli.ad`: `out_s`, `out_u`, `out_nl`
+  collect a line in 256 bytes and write it at its end; a longer line goes
+  out in pieces). Two programs printing at once, two stages of a pipeline
+  on one terminal or a job in the background, no longer mix the pieces of
+  their lines: `ls -l` wrote a line in nine writes and every digit of a
+  size by itself, an error message was three or four writes. Audited and
+  changed: `cat -n`, `ls`, `cp`, `mv`, `rm`, `mkdir`, `touch`, `tee`,
+  `od`, `seq`, `echo`, `head`, `tail`, `wc`, `uniq`, `grep`, `sort`, `tr`,
+  `cut`, `ps`, `free`, the shell's messages for its built-in commands.
+  Left as they were: `date`, `df`, `uptime`, `uname`, `cmp`, `chmod`,
+  `rmdir` and the network and system programs of `user/progs`, most of
+  whose lines are one write already; their error messages of several
+  writes are not.
+* **Exit statuses**: 0 done; 1 it failed (a file that is not there);
+  2 wrong usage; `grep` 0 a line was selected, 1 none, 2 an error; `cmp`
+  0 the same, 1 different, 2 an error; 126 a program that is there cannot
+  be run; 127 command not found; 130 ended by Ctrl-C; 137 killed; 141
+  nobody read its output; 143 `kill -TERM`. `help status` says this on
+  the device.
+* **What the programs gained** on the way, because a Linux user types
+  it: `cat -n`, `-` and `--`; `ls` sorted (the names came in the
+  directory's order), `ls -d` (`ls -d DIR` and `ls -ld DIR` printed
+  nothing), `-r`, `-h`; `cp SRC... DIR` and `mv SRC... DIR` (`cp a b dir`
+  copied a onto b and said nothing), `cp -R`; `mv` of a directory where
+  the kernel has a rename (files in memory, the flash file system:
+  nothing is copied); `mkdir -p` (it made a directory named `-p`);
+  `touch` leaves a file that is there as it is (it emptied it: it opened
+  it as `>` does); `head` and `tail` `-n N`, `-c N`, several files under
+  `==> NAME <==` lines, `tail -n +N`, `tail -f`; `wc` refuses a
+  directory; `grep -q -l -s -h`, a directory refused with status 2;
+  `uniq` with lines of up to 64 KB (it cut a line at 1023 bytes, so two
+  long lines that began alike became one); `od -c` (and `-A n -t x1`,
+  which is what it prints); `tee -a` and several files (`tee -a f` wrote
+  a file named `-a`); `seq FIRST STEP LAST`, negative numbers, `-s`, `-w`
+  (`seq 1 2 7` printed 1 2); `echo -n`; `ps` prints the table alone and
+  takes `aux`, `-ef` (every process is always shown); `free` has a `used`
+  column, `-m` and `-h`; `kill -TERM|-INT|-HUP|-KILL|-0 PID|%JOB...`,
+  `kill -l`, and `kill 99999` says `no such process`; `wait PID` for
+  what is no child says so with status 127 (the status was -10); `true`
+  and `false` as a pipeline's stage; `. FILE`; `date` without a clock
+  says `the clock is not set (date -s sets it)`.
+* **`help TOPIC`**: `sh` (what is different for a sh user), `python`
+  (for a Python user), `keys`, `jobs`, `status`: texts of 10 to 18
+  lines, 52 columns wide for flick's terminal, kept in `/bin/help` (3.2
+  KB of flash on the Teensy for the five); any other word is that program's `--help`.
+  There are no manual pages and the handbook is not on the device.
+* **What it costs**, measured on the Teensy 4.1 build: 60 KB of flash for
+  the 67 programs together (the image 2,621,284 -> 2,681,316 bytes): the
+  shell 6.9 KB, `help` 3.2, the rewritten tools 1 to 3.3 KB each (`tail`
+  3.3, `uniq` 3.1, `head` 2.6, `od` 2.4, `cat` 2.3), a program that only
+  gained `--help` 0.2 to 0.3 KB. A program that uses `lib/cli.ad` has 0.35
+  KB of static data for the line and the message, 0.2 KB more with the
+  directory check (`cat` 144 -> 880 bytes, with its read buffer no longer
+  on the stack).
+
+* **A background shell leaves the terminal alone, and `wait` can be
+  interrupted.** `hamsh -c '...' &` (the way to run a block in the
+  background) took the terminal for its own group when its engine
+  started, as the shell in front does: Ctrl-C then went to the job. The
+  shell that starts a job now says so in the job's environment
+  (`HAMSH_BG=1`, handed down to every shell below it); such a shell hands
+  the terminal to nobody and keeps the programs it runs in its own group,
+  so `fg` and Ctrl-C reach all of them. Ctrl-C at a `wait` ends the
+  waiting with status 130 and the job goes on (it printed `^C` and the
+  prompt stayed away until the job ended).
+* **A command with arguments is a condition** of `if`, `elif` and `while`
+  (`if grep -q x f { }`, `while not cat /sd/ready 2> /dev/null { }`:
+  [`hamsh-python.md`](hamsh-python.md) 4a); it was `SyntaxError: expected
+  ':'`.
+
+**What hamsh does differently from sh, on purpose.** The command line is
+sh's; the language around it is Python's. One table (`help sh` on the
+device has its short form):
+
+| a sh user types | hamsh | why |
+|--|--|--|
+| `x=5`, `x="a b"` | the same; `x = 5` with blanks too | an assignment is Python's; the value of `x="a $n"` is the text as written (`$` is expanded in a command line only) |
+| `V=x cmd` | the same | the environment of one command |
+| `export V=x`, `unset V` | the same | |
+| `$x`, `${x}`, `"$x"` | the same; a variable of the language first, then the environment; a name that is neither is empty | `${x}` is `$x` since 2026-12-15 (it was the expression `x`: a NameError for `${HOME}`) |
+| `${x:-w}`, `${x:+w}`, `${x:=w}` | the same | |
+| `${#x}`, `${x%.c}`, `${x/a/b}`, `$((1+2))` | not there: `${len(x)}`, `${x.removesuffix(".c")}`, `${x.replace("a","b")}`, `${1 + 2}` | `${ }` holds an expression of the language |
+| `$x` with blanks in it is several words; `$x` with `*` is globbed | **one word, never split, never globbed**; a list gives a word an item | no quoting accidents; `for f in $(ls)` goes over the lines |
+| `$?` | `$status`; `$?` too, inside `"..."` since 2026-12-15 | |
+| `$1`, `$@`, `$#`, `$0`, `shift` | `sys.argv` | a script is a Python program |
+| `` `cmd` `` | `$(cmd)` | a backquote is plain text |
+| `'...'` | the same | |
+| `"..."` | `$x`, `${ }` are expanded; `\n` and `\t` are a line feed and a tab; a backslash before any other character is dropped | (sh keeps the backslash there; `printf "\\303"` needs `'...'`) |
+| `a\ b`, `\$x` in a word | the same since 2026-12-15 | Tab completes a name with a blank that way |
+| a quote left open continues on the next line | `SyntaxError: unterminated string literal` | a text of several lines is a here-document |
+| `cmd \` at a line's end continues the line | not at the prompt (the backslash is dropped, the next line is a new command); in a script too | open: see the proposals of 2026-12-15 |
+| `*`, `?`, `[a-z]` | the same; a pattern that matches nothing stays as typed; names with a dot are matched | |
+| `{a,b}`, `{1..5}` | a parse error: `{` opens a block | `for x in ("a", "b") { }`, `range(1, 6)` |
+| `echo Hello!`, `a,b`, `x:y`, `a=b`, `[x]` | plain text (`!` since 2026-12-15) | |
+| `echo Note:` | quote it: `echo "Note:"` | a line that ends in a colon opens a block |
+| `if cmd; then ...; fi` | `if cmd { ... } else { ... }`, or indented under `if cmd:` | a command is true when its status is 0 |
+| `[ -f x ]`, `test`, `[[ ]]` | a command or an expression as the condition: `if ls x > /dev/null 2> /dev/null { }`, `if n == "41" { }`, `if grep -q a f { }` | `[` opens a list |
+| `for f in *.c; do ...; done` | `for f in $(ls) { ... }`, `for i in range(3) { ... }` | |
+| `while read l; do ...; done < f` | `for l in open("f") { ... }`, `for l in $(cat f) { ... }` | |
+| `f() { ...; }`, `f a b` | `def f(a, b) { ... }`, `f("a", "b")` | functions are Python's |
+| `( cmd; cmd )`, `{ cmd; cmd; } > f`, `for ...; done \| wc`, `... done &` | a block cannot be piped, redirected or put in the background (it says so); `hamsh -c '...' &` | rfork is vfork here: the shell cannot run on beside a copy of itself |
+| `a && b`, `a \|\| b`, `a ; b`, `a &`, `a \| b` | the same | |
+| `! cmd` | `not cmd` in a condition | |
+| `: > f`, `> f` | `echo -n > f` (emptied or made), `touch f` (made, kept if it is there) | `:` is no command, and a redirection needs one |
+| `cmd 2>&1`, `> f`, `>> f`, `< f`, `2> f`, `<< EOF` | the same | `&> f`, `<<<`, `>&2` and other descriptors are not there (`cmd > f 2>&1`) |
+| `cd -`, `~`, `pushd`, `alias`, `history`, `jobs`, `fg`, `bg`, `wait`, `kill %1`, `source f`, `. f` | the same | |
+| `!!`, `!$`, `^a^b` | not there: Up, Ctrl-R | |
+| `type cmd`, `command -v cmd` | `which cmd`; `type cmd` too since 2026-12-15 | |
+| `exit 3` | the same | |
+| `trap`, `set -e`, `set -x`, `ulimit`, `umask` | not there: `try: ... except KeyboardInterrupt`, `trace cmd`, `chmod` | |
+| Ctrl-D at an empty prompt ends the shell | a nested or a login shell; not the console's | nothing is behind the console's shell |
 
 ### 8.7 The shell's language
 

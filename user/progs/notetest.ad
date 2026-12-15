@@ -41,6 +41,7 @@
 # A small program of its own rather than part of ptest: two of it fit
 # beside the shell in the Feather's program arena.
 
+from lib.clihelp import help_if
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open_write(path: Ptr[uint8]) -> int32
 extern def sys_close(fd: int32) -> int32
@@ -367,6 +368,7 @@ def stack_low(argc: int32, argv: Ptr[uint64]) -> uint64:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: notetest CASE   (a test program: notes, tests/run_all.sh)\n", 1)
     if argc < 2:
         return t_notes()
     cmd: Ptr[uint8] = cast[Ptr[uint8]](argv[1])

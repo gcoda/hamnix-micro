@@ -14,6 +14,7 @@
 #   phone wait            the next thing that happens (/phone/event), a line
 #
 # What phoned refuses it says itself ("phone: no service"); status 1.
+from lib.clihelp import help_if
 from lib.phone.client import ph_mount, ph_write, ph_read, ph_err
 
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
@@ -60,6 +61,7 @@ def cat(path: Ptr[uint8]) -> int32:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: phone [dial NUMBER | answer | hangup | power on|off | mute on|off | speaker on|off | dtmf KEYS | ussd CODE | pin CODE | log | status | wait]\n", 1)
     if ph_mount() < 0:
         say(2, "phone: ")
         say(2, &ph_err[0])

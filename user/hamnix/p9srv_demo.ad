@@ -68,6 +68,7 @@
 #       user/p9srv_demo.ad -o build/user/p9srv_demo.elf
 #   scripts/build_user.sh's auto-discovery already lists it.
 
+from lib.clihelp import help_if
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_exit(code: uint64)
@@ -606,6 +607,7 @@ def _cstr_eq(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: p9srv_demo   (a test program: a 9P server on standard input and output)\n", 1)
     write_str(2, "[p9demo] server starting\n")
     # `p9srv_demo post <name>` — a spawnable daemon shape (§15): create
     # a socketpair, publish ONE end on /srv/<name>, and serve 9P over

@@ -27,6 +27,7 @@
 # No cookies, no authentication, no compression (none is asked for), no
 # proxy, no HTTP/2.
 
+from lib.clihelp import help_if
 from lib.net.dial import NetConn, net_dial, net_read, net_write, net_close, net_err
 from lib.tls.tls import Tls, tls_init, tls_handshake, tls_read, tls_write, tls_close, tls_clock, tls_net_rd, tls_net_wr, tls_err, tls_roots
 
@@ -384,6 +385,7 @@ def usage() -> int32:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: hget [-v] URL [-o FILE]   (http:// and https://)\n", 1)
     ofile: Ptr[uint8] = cast[Ptr[uint8]](0)
     have: uint32 = 0
     i: int32 = 1

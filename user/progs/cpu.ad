@@ -42,6 +42,7 @@
 #
 # The session waits at most 30 s for the PC's answer in step 1.
 
+from lib.clihelp import help_if
 from lib.auth9p import a9_nonce, a9_challenge_of, a9_message_of, a9_verify, a9_mount, a9_bind, a9_user, a9_mount_as_none
 from lib.user import AK_OWNER, AK_NONE
 from lib.p9s import p9s_server, p9s_listener_ctl, p9s_err
@@ -347,6 +348,7 @@ def serve(plain: uint32) -> int32:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: cpu -R [-P]   (netd's listener: listen tcp 17013 raw /bin/cpu -R; -P: the call in the clear)\n", 1)
     if argc == 2 or argc == 3:
         a: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
         pl: uint32 = 0

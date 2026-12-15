@@ -30,6 +30,7 @@
 #     net 192.168.7.2           netd's arguments; "net none": no program
 # The Flick hook (lib/usbmode.ad) runs `usb set ...` too.
 
+from lib.clihelp import help_if
 extern def sys_open(path: Ptr[uint8]) -> int32
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -214,6 +215,7 @@ def read_conf() -> uint32:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: usb [set [-n] FUNCTION... | start | reenumerate | detach | attach | boot]\n  functions: serial 9p drive mtp net ecm\n", 1)
     if argc < 2:
         readf("/dev/usb/ctl", &ctl[0], 512)
         say(&ctl[0])

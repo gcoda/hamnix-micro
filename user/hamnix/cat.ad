@@ -3,94 +3,86 @@
 # this is ordinary source here and is changed where needed (docs/PROVENANCE.md).
 # user/cat.ad
 #
-# Hamnix `cat`: opens each path in argv[1..] and streams it to
-# stdout. Mirrors coreutils' `cat` at minimum scope — no flags, no
-# stdin-when-no-args path, no error-recovery beyond skipping a path
-# that fails to open. Designed to verify tmpfs reads end-to-end
-# alongside echo + hamsh's `>` redirect (M16.37).
+# cat [-n] [FILE...]: the files, one after the other, to standard output;
+# standard input when there is none, and for "-".  -n numbers the lines.
+# Rewritten in the QA pass of 2026-12-15 (lib/cli.ad's conventions): "-"
+# and "--", -n, a directory is refused by name, and every message is one
+# write.
 
 extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_close(fd: int32) -> int32
-
-# TODO net-item closure: surface the kernel's per-backend errstr
-# ("ext4: no such file", "tmpfs: open: path is a directory", ...) on
-# `cat: cannot open` instead of just naming the path.
-from lib.perror import perror
+from lib.cli import cli_prog, cli_usage, cli_opt, cli_i, cli_fail, cli_fail_sys, cli_cannot, cli_isdir, out_uw, out_c, out_n, out_flush, out_s
 
 
-CHUNK: uint64 = 128
+CHUNK: uint64 = 256
+cat_buf: Array[256, uint8]
+cat_number: int32 = 0
+cat_line: uint32 = 0
+cat_bol: int32 = 1
 
 
-def strlen_u8(s: Ptr[uint8]) -> uint64:
-    n: uint64 = 0
-    while s[n] != 0:
-        n = n + 1
-    return n
-
-
-def write_str(fd: int32, s: Ptr[uint8]):
-    sys_write(fd, s, strlen_u8(s))
-
-
-def cat_one(path: Ptr[char]) -> int32:
-    fd: int32 = sys_open(path)
-    if fd < 0:
-        write_str(2, "cat: cannot open ")
-        write_str(2, cast[Ptr[uint8]](path))
-        write_str(2, ": ")
-        # perror reads SYS_ERRSTR and emits "<msg>: <errstr>\n". We
-        # already wrote the "cat: cannot open <path>: " prefix above;
-        # pass NULL so perror only appends "<errstr>\n", keeping the
-        # path on the same line.
-        perror(cast[Ptr[uint8]](0))
-        return -1
-    buf: Array[128, uint8]
+def cat_fd(fd: int32, name: Ptr[uint8]) -> int32:
     while True:
-        n: int64 = sys_read(fd, &buf[0], CHUNK)
+        n: int64 = sys_read(fd, &cat_buf[0], CHUNK)
         if n < 0:
             # a read that fails (a damaged block of the flash or the card's
             # hmfs, a card pulled) is said, and the status is 1
-            write_str(2, "cat: ")
-            write_str(2, cast[Ptr[uint8]](path))
-            write_str(2, ": ")
-            perror(cast[Ptr[uint8]](0))
-            sys_close(fd)
-            return -1
+            cli_fail_sys(name)
+            return 1
         if n == 0:
-            break
-        sys_write(1, &buf[0], cast[uint64](n))
+            return 0
+        if cat_number == 0:
+            if sys_write(1, &cat_buf[0], cast[uint64](n)) < 0:
+                return 1
+        else:
+            i: uint64 = 0
+            while i < cast[uint64](n):
+                if cat_bol != 0:
+                    cat_line = cat_line + 1
+                    out_uw(cat_line, 6, 32)
+                    out_c(9)
+                    cat_bol = 0
+                out_c(cat_buf[i])
+                if cat_buf[i] == 10:
+                    out_flush()
+                    cat_bol = 1
+                i = i + 1
+            out_flush()
+
+
+def cat_one(path: Ptr[uint8]) -> int32:
+    if path[0] == 45 and path[1] == 0:
+        return cat_fd(0, "standard input")
+    if cli_isdir(path) == 1:
+        cli_fail(path, "is a directory")
+        return 1
+    fd: int32 = sys_open(cast[Ptr[char]](path))
+    if fd < 0:
+        cli_cannot("open", path)
+        return 1
+    rc: int32 = cat_fd(fd, path)
     sys_close(fd)
-    return 0
-
-
-def drain_stdin():
-    # Stream fd 0 until EOF. When fd 0 is a pipe (the `|` case in
-    # hamsh) reads block via the kernel's yield loop and return 0
-    # only once every writer has closed.
-    buf: Array[128, uint8]
-    while True:
-        n: int64 = sys_read(0, &buf[0], CHUNK)
-        if n <= 0:
-            break
-        sys_write(1, &buf[0], cast[uint64](n))
+    return rc
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
-    if argc < 2:
-        # No file args → stream stdin to stdout (Linux behavior;
-        # what makes `... | /cat` work as the right-hand side of a
-        # shell pipeline).
-        drain_stdin()
-        return 0
-    # Exit nonzero if ANY path fails to open, matching coreutils `cat`.
-    # Scripts (e.g. /etc/rc.boot's try/except marker probe) rely on this
-    # exit status to test file existence, so a failed open MUST NOT exit 0.
+    cli_prog = "cat"
+    cli_usage = "usage: cat [-n] [FILE...]   (no FILE, or -: standard input; -n: number the lines)"
+    while True:
+        c: int32 = cli_opt(argc, argv, "n")
+        if c == 0:
+            break
+        cat_number = 1
+    if cli_i >= argc:
+        return cat_fd(0, "standard input")
+    # the status is 1 if any file failed, as coreutils' cat: scripts
+    # (/etc/rc.boot's probe of a marker file) test a file with it
     rc: int32 = 0
-    i: int32 = 1
+    i: int32 = cli_i
     while i < argc:
-        if cat_one(cast[Ptr[char]](argv[cast[uint64](i)])) != 0:
+        if cat_one(cast[Ptr[uint8]](argv[cast[uint64](i)])) != 0:
             rc = 1
         i = i + 1
     return rc

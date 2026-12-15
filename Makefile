@@ -168,6 +168,7 @@ GROW_cp      ?= 131072
 GROW_ls      ?= 131072
 GROW_tail    ?= 524288
 GROW_cut     ?= 131072
+GROW_uniq    ?= 196608
 GROW_exportfs ?= 65536
 # Where a program's memory comes from on a board with external RAM (PSRAM):
 # EXTMEM_<prog> := 1 there first, FASTMEM_<prog> := 1 on-chip RAM first;

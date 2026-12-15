@@ -18,6 +18,7 @@
 #     thrtest exec       exec while another thread runs is refused: 46
 #     thrtest view       /proc/self/threads and /proc/tasks show the threads: 0
 
+from lib.clihelp import help_if
 from lib.thread import QLock, qlock, qunlock, canqlock, thr_new, thr_join, thr_exit, thr_self, semacquire, semrelease, tsemacquire, threadint
 
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -605,6 +606,7 @@ def full() -> int32:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: thrtest [bench|lastexit|exitall|fault|guard|block|note|exec|view|seg]   (a test program: threads in a process)\n", 1)
     if argc < 2:
         return full()
     m: Ptr[uint8] = cast[Ptr[uint8]](argv[1])

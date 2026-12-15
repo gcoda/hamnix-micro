@@ -34,6 +34,8 @@
 from board.progs import GREP_PATBUF, GREP_LINE_BUF, GREP_CHUNK
 from lib.regex import (rx_compile, rx_search, rx_mstart, rx_mend)
 
+from lib.cli import cli_prog, cli_usage, cli_help, cli_bad, cli_reason, cli_isdir, cli_streq, out_piece, out_n, out_s, out_c, out_u, out_nl
+extern def sys_exit(code: uint64)
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open(path: Ptr[char]) -> int32
@@ -47,7 +49,7 @@ def strlen_u8(s: Ptr[uint8]) -> uint64:
     return n
 
 def write_err(s: Ptr[uint8]):
-    sys_write(2, s, strlen_u8(s))
+    out_piece(2, s)              # a message is one write (lib/cli.ad)
 
 def str_eq(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
     i: uint64 = 0
@@ -264,17 +266,21 @@ def write_uint(v: uint64):
     sys_write(1, &buf[0], n)
 
 
+f_quiet: int32 = 0                  # -q: no output, status 0 at the first selected line
+f_list: int32 = 0                   # -l: the names of the files with a selected line
+f_nomsg: int32 = 0                  # -s: no message for a file that cannot be read
+f_nofn: int32 = 0                   # -h: no file names before the lines
+
+
 def emit_prefix(fname: Ptr[uint8], multi: int32, lnum: uint64):
     if multi == 1:
-        sys_write(1, fname, strlen_u8(fname))
-        sys_write(1, ":", 1)
+        out_s(fname)
+        out_c(58)
     if f_num == 1:
-        write_uint(lnum)
-        sys_write(1, ":", 1)
+        out_u(cast[uint32](lnum))
+        out_c(58)
 
 
-# Process one assembled line. `cnt` accumulates the per-source match
-# count (for -c).
 def handle_line(len: uint64, lnum: uint64, fname: Ptr[uint8], multi: int32, cnt: Ptr[int32]):
     sel: int32 = find_match(len, 0)
     if f_inv == 1:
@@ -283,25 +289,27 @@ def handle_line(len: uint64, lnum: uint64, fname: Ptr[uint8], multi: int32, cnt:
         return
     cnt[0] = cnt[0] + 1
     any_selected = 1
-    if f_count == 1:
+    if f_quiet == 1:
+        sys_exit(0)
+    if f_count == 1 or f_list == 1:
         return
+    # a line is one write while it fits lib/cli.ad's buffer
     if f_only == 1 and f_inv == 0:
         pos: uint64 = 0
         while find_match(len, pos) == 1:
             emit_prefix(fname, multi, lnum)
-            sys_write(1, &line[gm_s], gm_e - gm_s)
-            sys_write(1, "\n", 1)
+            out_n(&line[gm_s], gm_e - gm_s)
+            out_nl()
             if gm_e > gm_s:
                 pos = gm_e
             else:
                 pos = gm_s + 1
         return
     emit_prefix(fname, multi, lnum)
-    sys_write(1, &line[0], len)
-    sys_write(1, "\n", 1)
+    out_n(&line[0], len)
+    out_nl()
 
 
-# Scan an open fd line-by-line.
 def grep_fd(fd: int32, fname: Ptr[uint8], multi: int32):
     chunk: Array[GREP_CHUNK, uint8]        # Hamnix Micro: the board's (it was 4096, on the stack)
     line_pos: uint64 = 0
@@ -318,6 +326,10 @@ def grep_fd(fd: int32, fname: Ptr[uint8], multi: int32):
                 lnum = lnum + 1
                 handle_line(line_pos, lnum, fname, multi, &cnt)
                 line_pos = 0
+                if f_list == 1 and cnt > 0:
+                    out_s(fname)
+                    out_nl()
+                    return
             else:
                 if line_pos + 1 < GREP_LINE_BUF:
                     line[line_pos] = c
@@ -326,15 +338,22 @@ def grep_fd(fd: int32, fname: Ptr[uint8], multi: int32):
     if line_pos > 0:
         lnum = lnum + 1
         handle_line(line_pos, lnum, fname, multi, &cnt)
+    if f_list == 1:
+        if cnt > 0:
+            out_s(fname)
+            out_nl()
+        return
     if f_count == 1:
         if multi == 1:
-            sys_write(1, fname, strlen_u8(fname))
-            sys_write(1, ":", 1)
-        write_uint(cast[uint64](cnt))
-        sys_write(1, "\n", 1)
+            out_s(fname)
+            out_c(58)
+        out_u(cast[uint32](cnt))
+        out_nl()
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    cli_prog = "grep"
+    cli_usage = "usage: grep [-EFivcnowxqlsh] [-e PATTERN]... PATTERN [FILE...]   (status 0: a line was selected; 1: none; 2: an error)"
     # Hamnix Micro: the file operands are moved to the front of argv as they
     # are found (argv[1 + k]: never ahead of the word being looked at), not
     # copied to a table of 256 on the stack.
@@ -374,6 +393,14 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                     f_word = 1
                 elif fc == 120:                                 # x
                     f_line = 1
+                elif fc == 113:                                 # q
+                    f_quiet = 1
+                elif fc == 108:                                 # l
+                    f_list = 1
+                elif fc == 115:                                 # s
+                    f_nomsg = 1
+                elif fc == 104:                                 # h
+                    f_nofn = 1
                 elif fc == 101:                                 # e (takes arg)
                     if arg[j + 1] != 0:
                         add_pattern(&arg[j + 1])
@@ -387,8 +414,9 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                     have_pat = 1
                     bad = 2                                     # consumed rest of arg
                 else:
-                    write_err("grep: unknown option\n")
-                    return 2
+                    if cli_streq(arg, "--help") != 0:
+                        cli_help()
+                    cli_bad("unknown option ", arg)
                 if bad == 2:
                     break
                 j = j + 1
@@ -402,8 +430,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         i = i + 1
 
     if have_pat == 0:
-        write_err("grep: usage: grep [OPTIONS] PATTERN [FILE...]\n")
-        return 2
+        cli_bad("a pattern is needed", cast[Ptr[uint8]](0))
 
     # Validate regex patterns up front (bad pattern -> exit 2).
     if f_fixed == 0:
@@ -416,7 +443,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         active_pat = -1
 
     multi: int32 = 0
-    if n_files > 1:
+    if n_files > 1 and f_nofn == 0:
         multi = 1
 
     if n_files == 0:
@@ -426,11 +453,27 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         fi: int32 = 0
         while fi < n_files:
             path: Ptr[char] = cast[Ptr[char]](argv[cast[uint64](1 + fi)])
-            fd: int32 = sys_open(path)
+            fd: int32 = -1
+            pb: Ptr[uint8] = cast[Ptr[uint8]](path)
+            if pb[0] == 45 and pb[1] == 0:
+                grep_fd(0, "(standard input)", multi)
+                fi = fi + 1
+                continue
+            isd: int32 = cli_isdir(pb)
+            if isd != 1:
+                fd = sys_open(path)
             if fd < 0:
-                write_err("grep: cannot open ")
-                write_err(cast[Ptr[uint8]](path))
-                write_err("\n")
+                if f_nomsg == 0:
+                    if isd == 1:
+                        write_err("grep: ")
+                        write_err(pb)
+                        write_err(": is a directory\n")
+                    else:
+                        write_err("grep: cannot open ")
+                        write_err(pb)
+                        write_err(": ")
+                        write_err(cli_reason())
+                        write_err("\n")
                 open_err = 1
             else:
                 grep_fd(fd, cast[Ptr[uint8]](path), multi)

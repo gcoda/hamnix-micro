@@ -49,6 +49,7 @@
 # fit (and flagged), which is plenty for editing config/source files on
 # a small OS.
 
+from lib.clihelp import help_if
 from board.progs import VI_MAX_LINES, VI_MAX_COLS
 extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def hmicro_heap(bytes: uint64) -> uint64
@@ -861,6 +862,7 @@ def win_size():
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: vi FILE   (i a A I o O: insert; Esc: commands; h j k l or the arrows, 0 $ w gg G; x dd; :w :q :wq :q! :x)\n", 1)
     if argc < 2:
         write_cstr(2, cast[Ptr[uint8]]("vi: usage: vi FILE\n"))
         return 1

@@ -5,8 +5,20 @@
 # microcontroller image carries neither, and Hamnix's shell has no help
 # built in (it runs /bin/help), so without this program `help` at the
 # prompt did nothing at all -- found on the first real board.
+#
+# help TOPIC (the QA pass of 2026-12-15): a few short texts kept in this
+# program (the shell as a sh user and as a Python user meets it, the keys,
+# jobs, statuses), every line at most 52 columns so that flick's terminal
+# shows it unbroken (a topic is one text and one write: tests/shell/
+# cli_cases.txt measures the lines); and for a program of /bin, `help ls` is `ls --help`
+# (every program answers that: handbook 8.6e).  The handbook itself is not
+# on the device.
 
+from lib.clihelp import help_if
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_open(path: Ptr[char]) -> int32
+extern def sys_close(fd: int32) -> int32
+extern def sys_execve_env(path: Ptr[uint8], argv: Ptr[uint64], envp: Ptr[uint64]) -> int32
 
 
 def out(s: Ptr[uint8]):
@@ -16,28 +28,65 @@ def out(s: Ptr[uint8]):
     sys_write(1, s, n)
 
 
-def main(argc: int32, argv: Ptr[uint64]) -> int32:
-    out("hamsh, the Hamnix shell, on a microcontroller.\n")
-    out("  programs      ls /bin\n")
-    out("  built in      cd pwd echo export unset alias source read exit\n")
-    out("                jobs fg bg wait kill history env which printf\n")
-    out("                clear basename dirname   mount  (alone: what is bound)\n")
-    out("  pipes, files  a | b    a > f    a >> f    a < f    a &\n")
-    out("  keys          Tab completes, Up/Down history, Ctrl-C stops a job\n")
-    out("  namespace     bind [-b|-a|-c] SRC NAME    unmount NAME    cat /proc/self/ns\n")
-    out("                ns { ... }   ns clean { ... }   enter T { ... }\n")
-    out("  9P            exportfs -s N DIR &    mount /srv/N NAME    ls /srv\n")
-    out("                exportfs /dev/console  (serve a PC: tools/hm9p.py)\n")
-    out("  with a PC     tools/hmterm.py on the PC shares this console line:\n")
-    out("                mount /srv/pc /n/pc    exportfs /dev/mux/export &\n")
-    out("  devices       ls /dev    cat /dev/gpio/NAME    echo 1 > /dev/gpio/NAME\n")
-    out("  robot         /dev/pwm /dev/servo /dev/adc /dev/gpioev /dev/ticks\n")
-    out("                /dev/spi /dev/uart/1   (where the board has them: ls /dev)\n")
-    out("  flash         ls /n/flash   cat /dev/flashctl   mkflashfs  (files that survive a reset)\n")
-    out("  notes         echo TEXT > /proc/PID/note    echo stop|start|kill > /proc/PID/ctl\n")
-    out("  services      svc start NAME   svc status   (/etc/services.d/NAME.svc, /proc/svc)\n")
-    out("  system        uptime  uname -a  ps  cat /proc/version /proc/console\n")
-    out("  memory        cat /proc/meminfo /proc/stacks   (a full / : rm something)\n")
-    out("  restart       halt 0\n")
-    out("  new firmware  Teensy: make BOARD=teensy41 flash on the PC (it types: echo loader > /dev/power/ctl)\n")
+def eq(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
+    i: uint64 = 0
+    while a[i] != 0 and a[i] == b[i]:
+        i = i + 1
+    if a[i] == 0 and b[i] == 0:
+        return 1
     return 0
+
+
+def index():
+    out("hamsh, the Hamnix shell, on a microcontroller.\n  programs      ls /bin\n  built in      cd pwd echo export unset alias source read exit\n                jobs fg bg wait kill history env which printf\n                clear basename dirname   mount  (alone: what is bound)\n  pipes, files  a | b    a > f    a >> f    a < f    a &\n  keys          Tab completes, Up/Down history, Ctrl-C stops a job\n  namespace     bind [-b|-a|-c] SRC NAME    unmount NAME    cat /proc/self/ns\n                ns { ... }   ns clean { ... }   enter T { ... }\n  9P            exportfs -s N DIR &    mount /srv/N NAME    ls /srv\n                exportfs /dev/console  (serve a PC: tools/hm9p.py)\n  with a PC     tools/hmterm.py on the PC shares this console line:\n                mount /srv/pc /n/pc    exportfs /dev/mux/export &\n  devices       ls /dev    cat /dev/gpio/NAME    echo 1 > /dev/gpio/NAME\n  robot         /dev/pwm /dev/servo /dev/adc /dev/gpioev /dev/ticks\n                /dev/spi /dev/uart/1   (where the board has them: ls /dev)\n  flash         ls /n/flash   cat /dev/flashctl   mkflashfs  (files that survive a reset)\n  notes         echo TEXT > /proc/PID/note    echo stop|start|kill > /proc/PID/ctl\n  services      svc start NAME   svc status   (/etc/services.d/NAME.svc, /proc/svc)\n  system        uptime  uname -a  ps  cat /proc/version /proc/console\n  memory        cat /proc/meminfo /proc/stacks   (a full / : rm something)\n  restart       halt 0\n  new firmware  Teensy: make BOARD=teensy41 flash on the PC (it types: echo loader > /dev/power/ctl)\n  more          help TOPIC: sh python keys jobs status;  help PROGRAM, or PROGRAM --help\n")
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: help [TOPIC | PROGRAM]   (topics: sh python keys jobs status; a program: its --help)\n", 1)
+    if argc < 2:
+        index()
+        return 0
+    t: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+    if eq(t, "sh") != 0:
+        out("hamsh for a sh user.  As in sh: commands, | pipes,\n> >> < 2> 2>&1, &, && ||, globs, << here-documents.\nDifferent, because the language is Python:\n  x = 5   x = \"text\"   assignment, blanks allowed\n  V=x cmd             V in cmd's environment\n  export V=x          in every command's\n  $x ${x + 1} $(cmd)  a value is ONE word, never\n                      split or globbed; a list\n                      gives a word an item\n  $status             the last status (also $?)\n  if cmd { } else { } no then/fi; blocks in { }\n  for f in $(ls) { }  no do/done: the lines of ls\n  while x < 3 { }     conditions are expressions\n  if n == \"41\" { }    or commands; no test, no [ ]\n  def f(a) { }  f(1)  functions are Python's\n  { ... } & | >       not for a block:\n                      hamsh -c '...' &\n  echo \"Note:\"        quote a last word with a colon\n  `cmd`  !!  {a,b}    not there: $(cmd), Up, a list\n")
+        return 0
+    if eq(t, "python") != 0:
+        out("hamsh for a Python user.  A line is Python when it\nstarts with a keyword, an assignment, a call f(x),\na literal or a variable; else it is a command.\n  files = ls /bin     a command's output as a value\n  files.lines .text .status  len(files)\n  for f in files { echo $f }\n  n = int($(cat f | wc -l))\n  blocks: indented, or { } on one line; the colon\n  is optional; an empty line ends an indented one\n  import os, sys, time, math, json, re, struct,\n    machine, asyncio, random, collections, io\n  open(F).read()  print(x, file=f)  os.listdir(D)\n  integers have 64 bits (OverflowError beyond)\n  a name is a variable first, then a command:\n    ls = 3 hides ls (del ls)\n  hamsh FILE runs a script; sys.argv\n")
+        return 0
+    if eq(t, "keys") != 0:
+        out("The prompt's keys:\n  Left Right          move (Ctrl-B Ctrl-F)\n  Home End            Ctrl-A Ctrl-E\n  Ctrl-Left/Right     a word (Alt-B Alt-F)\n  Up Down             history (Ctrl-P Ctrl-N)\n  Ctrl-R              search the history\n  Tab                 complete a command, a path\n  Backspace  Delete   (Ctrl-D: under the cursor)\n  Ctrl-K  Ctrl-U      delete to the end / start\n  Ctrl-W  Alt-D       delete a word back / forward\n  Ctrl-L              clear the screen\n  Ctrl-C              drop the line; stop a program\n  Ctrl-Z              stop the program in front\n  Ctrl-D, empty line  end a nested or login shell\n  Ctrl-\\              what every process is doing\n")
+        return 0
+    if eq(t, "jobs") != 0:
+        out("Jobs:\n  cmd &          in the background: [1] PID\n  jobs           the jobs of this shell\n  fg [%N]        bring one to the front\n  bg [%N]        let a stopped one run on\n  wait [%N|PID]  wait for jobs (Ctrl-C ends it)\n  kill %N | PID  end one (-TERM -INT -HUP; kill -l)\n  Ctrl-C         ends the program in front (130)\n  Ctrl-Z         stops it: a job, fg brings it back\n  a block is no job: hamsh -c 'for ... { }' &\n")
+        return 0
+    if eq(t, "status") != 0:
+        out("Exit statuses ($status; a command is true when it\nis 0: if grep -q x f { ... }):\n  0    done               1    it failed\n  2    wrong usage (the usage line is printed)\n  126  cannot be run      127  command not found\n  130  ended by Ctrl-C    137  killed\n  139  a fault (reported) 141  nobody read it\n  143  kill -TERM         129  kill -HUP\n  grep: 1 no line selected; cmp: 1 they differ\n")
+        return 0
+    # a program of /bin: its own --help
+    path: Array[80, uint8]
+    p: Ptr[uint8] = "/bin/"
+    n: uint64 = 0
+    while p[n] != 0:
+        path[n] = p[n]
+        n = n + 1
+    k: uint64 = 0
+    while t[k] != 0 and t[k] != 47 and n < 78:
+        path[n] = t[k]
+        n = n + 1
+        k = k + 1
+    path[n] = 0
+    if t[k] == 0 and k > 0:
+        fd: int32 = sys_open(cast[Ptr[char]](&path[0]))
+        if fd >= 0:
+            sys_close(fd)
+            av: Array[3, uint64]
+            av[0] = cast[uint64](t)
+            av[1] = cast[uint64]("--help")
+            av[2] = 0
+            sys_execve_env(&path[0], &av[0], cast[Ptr[uint64]](0))
+    w: Ptr[uint8] = "help: no topic and no program of that name (topics: sh python keys jobs status)\n"
+    n = 0
+    while w[n] != 0:
+        n = n + 1
+    sys_write(2, w, n)
+    return 1

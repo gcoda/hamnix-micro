@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- --help for a program that reads its arguments itself
+# (handbook 8.6e): every program in /bin answers `PROG --help`, and `PROG
+# -h` where -h is no option of its own, with its usage on standard output
+# and status 0.  The programs that take their options through lib/cli.ad
+# get this from cli_opt; the others call help_if first thing in main.
+
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_exit(code: uint64)
+
+
+# argv[1] is "--help" (or "-h" when `dash_h` is 1): print `text` (the
+# usage, with its line feed) and end with status 0.
+@noinline
+def help_if(argc: int32, argv: Ptr[uint64], text: Ptr[uint8], dash_h: int32):
+    if argc < 2:
+        return
+    a: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+    hit: int32 = 0
+    if a[0] == 45 and a[1] == 45 and a[2] == 104 and a[3] == 101 and a[4] == 108 and a[5] == 112 and a[6] == 0:
+        hit = 1
+    if dash_h != 0 and a[0] == 45 and a[1] == 104 and a[2] == 0:
+        hit = 1
+    if hit == 0:
+        return
+    n: uint64 = 0
+    while text[n] != 0:
+        n = n + 1
+    sys_write(1, text, n)
+    sys_exit(0)

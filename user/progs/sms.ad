@@ -12,6 +12,7 @@
 #   sms -r ID             mark as read        sms -d ID    delete
 #
 # The text is the arguments joined with blanks; \n in it is a new line.
+from lib.clihelp import help_if
 from lib.phone.client import ph_mount, ph_write, ph_err
 
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
@@ -108,6 +109,7 @@ def list() -> int32:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: sms [[-q] NUMBER [TEXT...] | -r ID | -d ID]   (alone: the messages; the text from standard input when not given)\n", 1)
     if ph_mount() < 0:
         return die(&ph_err[0])
     if argc < 2:

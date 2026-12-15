@@ -10,6 +10,7 @@
 # ("format" written to /dev/flashctl); this program is the name to type and
 # the place for the messages.
 
+from lib.clihelp import help_if
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open(path: Ptr[uint8]) -> int32
@@ -54,6 +55,7 @@ def seq(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: mkflashfs [-f] [-t hmfs]\n  makes an empty file system on the flash device (/dev/flash), mounted at /n/flash\n  -f  also when the device is not blank: EVERYTHING ON IT IS ERASED\n  -t hmfs  hmfs (docs/fs.md) in place of norfs\n", 1)
     force: uint32 = 0
     hm: uint32 = 0
     i: int32 = 1

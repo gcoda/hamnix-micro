@@ -3,66 +3,105 @@
 # this is ordinary source here and is changed where needed (docs/PROVENANCE.md).
 # user/od.ad
 #
-# Hamnix `od -An -tx1` (unconditional): hex dump of stdin, 16 bytes
-# per line, lowercase hex, space-separated, no address column. No
-# flags consumed (an argument that starts with `-` is skipped; the
-# first other argument is a FILE to dump instead of stdin: Hamnix
-# Micro) — matches the most common `od` invocation pattern
-# we use in hamsh pipelines for binary verification.
+# od [-c] [-A n] [-t x1] [FILE...]: the bytes in hexadecimal, 16 a line,
+# two digits each (what POSIX's od prints for `-A n -t x1`, which is taken
+# and changes nothing).  -c: printable characters as themselves, the
+# others as \n \t \r \0 or three octal digits.  A line is one write.
+# Rewritten in the QA pass of 2026-12-15: -c, several files, the file that
+# cannot be opened named, unknown options refused (they were ignored).
 
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
-extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open(path: Ptr[char]) -> int32
+extern def sys_close(fd: int32) -> int32
+from lib.cli import cli_prog, cli_usage, cli_opt, cli_i, cli_arg, cli_bad, cli_cannot, cli_streq, out_c, out_nl
+
+od_buf: Array[256, uint8]
+od_col: int32 = 0
+od_chars: int32 = 0
 
 
 def hex_digit(v: uint8) -> uint8:
-    # 0..9 -> '0'..'9' (48..57); 10..15 -> 'a'..'f' (97..102).
     if v < 10:
         return v + 48
     return v + 87
 
 
-def emit_byte(b: uint8, first: int32):
-    # 3 bytes per slot: optional leading space + 2 hex digits.
-    out: Array[3, uint8]
-    out[0] = 32
-    out[1] = hex_digit(b >> 4)
-    out[2] = hex_digit(b & 15)
-    if first != 0:
-        sys_write(1, cast[Ptr[uint8]](cast[uint64](&out[0]) + 1), 2)
+def od_byte(b: uint8):
+    if od_col != 0:
+        out_c(32)
+    if od_chars == 0:
+        out_c(hex_digit(b >> 4))
+        out_c(hex_digit(b & 15))
+    elif b >= 32 and b < 127:
+        out_c(32)
+        out_c(32)
+        out_c(b)
+    elif b == 10 or b == 9 or b == 13 or b == 0:
+        out_c(32)
+        out_c(92)
+        if b == 10:
+            out_c(110)
+        elif b == 9:
+            out_c(116)
+        elif b == 13:
+            out_c(114)
+        else:
+            out_c(48)
     else:
-        sys_write(1, &out[0], 3)
+        out_c(48 + (b >> 6))
+        out_c(48 + ((b >> 3) & 7))
+        out_c(48 + (b & 7))
+    od_col = od_col + 1
+    if od_col == 16:
+        out_nl()
+        od_col = 0
 
 
-def main(argc: int32, argv: Ptr[uint64]) -> int32:
-    in_fd: int32 = 0
-    ai: int32 = 1
-    while ai < argc and in_fd == 0:
-        a: Ptr[uint8] = cast[Ptr[uint8]](argv[ai])
-        ai = ai + 1
-        if a[0] != 45:
-            in_fd = sys_open(cast[Ptr[char]](a))
-            if in_fd < 0:
-                sys_write(2, "od: cannot open file\n", 21)
-                return 1
-    buf: Array[256, uint8]
-    col: int32 = 0
+def od_fd(fd: int32):
     while True:
-        n: int64 = sys_read(in_fd, &buf[0], 256)
+        n: int64 = sys_read(fd, &od_buf[0], 256)
         if n <= 0:
             break
         i: uint64 = 0
         while i < cast[uint64](n):
-            if col == 0:
-                emit_byte(buf[i], 1)
-            else:
-                emit_byte(buf[i], 0)
-            col = col + 1
-            if col == 16:
-                sys_write(1, "\n", 1)
-                col = 0
+            od_byte(od_buf[i])
             i = i + 1
-    # Flush partial line so the final dump has a trailing newline.
-    if col != 0:
-        sys_write(1, "\n", 1)
-    return 0
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    cli_prog = "od"
+    cli_usage = "usage: od [-c] [FILE...]   (hexadecimal bytes, 16 a line; -c: characters; -A n and -t x1 are what it prints)"
+    while True:
+        c: int32 = cli_opt(argc, argv, "cA:t:")
+        if c == 0:
+            break
+        if c == 99:
+            od_chars = 1
+        elif c == 65 and cli_streq(cli_arg, "n") == 0:
+            cli_bad("no addresses are printed: only -A n, not -A ", cli_arg)
+        elif c == 116:
+            if cli_streq(cli_arg, "c") != 0:
+                od_chars = 1
+            elif cli_streq(cli_arg, "x1") == 0:
+                cli_bad("only -t x1 and -t c, not -t ", cli_arg)
+    rc: int32 = 0
+    if cli_i >= argc:
+        od_fd(0)
+    i: int32 = cli_i
+    while i < argc:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[cast[uint64](i)])
+        if a[0] == 45 and a[1] == 0:
+            od_fd(0)
+        else:
+            fd: int32 = sys_open(cast[Ptr[char]](a))
+            if fd < 0:
+                cli_cannot("open", a)
+                rc = 1
+            else:
+                od_fd(fd)
+                sys_close(fd)
+        i = i + 1
+    # the last line, when it is not full
+    if od_col != 0:
+        out_nl()
+    return rc

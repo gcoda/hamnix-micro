@@ -306,7 +306,7 @@ for name, fn in CASES:
         e.pump(0.5)
         p0 = len(e.buf)
         e.send(b"ps\r")
-        e.wait(rb"/proc/tasks[^\x00]*?\r?\n[^\n]*\bps\r?\n", 6, p0); e.pump(0.5)
+        e.wait(rb"PID +PPID[^\x00]*?\r?\n[^\n]*\bps\r?\n", 6, p0); e.pump(0.5)
         t = e.buf[p0:].decode("latin-1")
         shells = [l for l in t.replace("\r", "").split("\n") if re.search(r"\bproc\b.*\bhamsh$", l)]
         m = re.search(r"\n\s*(\d+)\s+\d+\s+\w+\s+\d+\s+proc\b.*\bps\r?\n", t)

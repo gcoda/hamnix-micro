@@ -7,8 +7,8 @@ True 0 True
 --- status 0
 === for f in files.lines[:2] { echo first $f }
 hamsh$ for f in files.lines[:2] { echo first $f }
-first hello
-first help
+first adderc
+first cat
 --- status 0
 === print(files[0] == files.lines[0], files[-1] == files.lines[-1], files[:2] == files.lines[:2], 'ls' in files, list(reversed(files))[0] == files[-1])
 hamsh$ print(files[0] == files.lines[0], files[-1] == files.lines[-1], files[:2] == files.lines[:2], 'ls' in files, list(reversed(files))[0] == files[-1])
@@ -169,8 +169,8 @@ hamsh$ box = ns clean { bind '#r' /bin }
 --- status 0
 === enter box { ls / }
 hamsh$ enter box { ls / }
-fd
 bin
+fd
 --- status 0
 === p = spawn box { sleep 1 }
 hamsh$ p = spawn box { sleep 1 }
@@ -201,8 +201,8 @@ hamsh$ ns clean:
 >     bind '#r' /bin
 >     ls /
 >
-fd
 bin
+fd
 hamsh$ rm /tmp/wb/f /tmp/wb
 --- status 0
 === va = "A" ; vb = "B" ; ve = "" ; vs = "two words"

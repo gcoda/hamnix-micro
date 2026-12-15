@@ -18,6 +18,7 @@
 # directory inside that is not empty is entered by making the path longer
 # (256 bytes at most, as every path here).
 
+from lib.cli import cli_prog, cli_usage, cli_opt, cli_i, cli_bad, cli_reason, out_piece
 extern def sys_unlink(path: Ptr[char]) -> int32
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 
@@ -40,13 +41,19 @@ def strlen_u8(s: Ptr[uint8]) -> uint64:
 
 
 def write_str(fd: int32, s: Ptr[uint8]):
-    sys_write(fd, s, strlen_u8(s))
+    out_piece(fd, s)             # a message is one write (lib/cli.ad)
 
 
 def complain(path: Ptr[uint8], why: Ptr[uint8]):
+    # `why`, or the kernel's reason when the caller has none ("")
+    r: Ptr[uint8] = cli_reason()
     write_str(2, "rm: cannot remove ")
     write_str(2, path)
-    write_str(2, why)
+    if why[0] == 0:
+        write_str(2, ": ")
+        write_str(2, r)
+    else:
+        write_str(2, why)
     write_str(2, "\n")
 
 
@@ -112,34 +119,23 @@ def rm_tree(len0: uint64) -> int32:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    cli_prog = "rm"
+    cli_usage = "usage: rm [-rf] NAME...   (-r: a directory and what is in it; -f: a name that is not there is no error)"
     recursive: int32 = 0
     force: int32 = 0
-    i: int32 = 1
-    while i < argc:
-        a: Ptr[uint8] = cast[Ptr[uint8]](argv[cast[uint64](i)])
-        if a[0] != 45 or a[1] == 0:
+    while True:
+        c: int32 = cli_opt(argc, argv, "rRf")
+        if c == 0:
             break
-        if a[1] == 45 and a[2] == 0:
-            i = i + 1
-            break
-        k: uint64 = 1
-        while a[k] != 0:
-            if a[k] == 114 or a[k] == 82:       # r, R
-                recursive = 1
-            elif a[k] == 102:                   # f
-                force = 1
-            else:
-                write_str(2, "rm: unknown option ")
-                write_str(2, a)
-                write_str(2, " (rm [-rf] NAME...)\n")
-                return 1
-            k = k + 1
-        i = i + 1
+        if c == 102:
+            force = 1
+        else:
+            recursive = 1
+    i: int32 = cli_i
     if i >= argc:
         if force != 0:
             return 0
-        write_str(2, "rm: missing operand\n")
-        return 1
+        cli_bad("missing operand", cast[Ptr[uint8]](0))
     failed: int32 = 0
     while i < argc:
         path: Ptr[uint8] = cast[Ptr[uint8]](argv[cast[uint64](i)])

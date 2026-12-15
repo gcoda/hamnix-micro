@@ -60,6 +60,7 @@
 # idle round ends in yield, which the kernel turns into a wait for the next
 # pipe write or semaphore release (at most 250 ms: the retransmission clock).
 
+from lib.clihelp import help_if
 from board.progs import NET_NCONN, NET_TXBUF, NET_RXBUF, NET_NQ, NET_DNSC
 from lib.thread import thr_start, semacquire, semrelease
 from lib.crypto.chacha import ccp_seal, ccp_open, ccp_length
@@ -3378,6 +3379,7 @@ def readconf():
 
 
 def main(argc: int32, argv0: Ptr[uint64]) -> int32:
+    help_if(argc, argv0, "usage: netd [IPv4 address]\n", 1)
     t: Array[340, uint8]
     qi: uint32 = 0
     while qi < NET_NQ:

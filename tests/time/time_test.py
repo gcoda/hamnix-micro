@@ -168,8 +168,8 @@ def main():
     print("[time] --- run 1: the build's card and a network", flush=True)
     r = rc.Run(card0, ["-nic", "user,net=192.168.7.0/24,host=192.168.7.1"])
     o = out(r.sh("date ; echo d-$status ; cat /dev/time /dev/timezone ; date -u ; date +%s"))
-    check(o[0] == "date: RTC unavailable (boot epoch unset)" and o[1] == "d-1" and re.match(r"^0 0 \d+ 1000$", o[2]) and o[3] == "UTC0"
-          and o.count("date: RTC unavailable (boot epoch unset)") == 3,
+    check(o[0] == "date: the clock is not set (date -s sets it)" and o[1] == "d-1" and re.match(r"^0 0 \d+ 1000$", o[2]) and o[3] == "UTC0"
+          and o.count("date: the clock is not set (date -s sets it)") == 3,
           "the clock is not set at boot: date says so (status 1), /dev/time reads \"0 0 TICKS 1000\", the zone is UTC0 (%r)" % o[:4])
     o = out(r.sh("echo before > /sd/UNSET.TXT ; echo before > /tmp/unset ; ls -l /sd/UNSET.TXT /tmp/unset ; date -s 12:00 ; echo t-$status ; date -s soon ; echo g-$status"))
     check(len(o) == 6 and re.match(r"^-\S+ \S+ 7\t/sd/UNSET.TXT$", o[0]) and re.match(r"^-\S+ \S+ 7\t/tmp/unset$", o[1]) and "t-1" in o and "g-2" in o,

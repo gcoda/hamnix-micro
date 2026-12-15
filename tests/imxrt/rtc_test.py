@@ -121,7 +121,7 @@ def main():
     print("[rtc] --- run 1: a battery that holds nothing", flush=True)
     r = Run(card, None)
     o = out(r.sh("cat /dev/rtc /dev/time ; date ; echo d-$status"))
-    check(len(o) == 4 and o[0] == "unset" and re.match(r"^0 0 \d+ 1000$", o[1]) and o[2] == "date: RTC unavailable (boot epoch unset)" and o[3] == "d-1",
+    check(len(o) == 4 and o[0] == "unset" and re.match(r"^0 0 \d+ 1000$", o[1]) and o[2] == "date: the clock is not set (date -s sets it)" and o[3] == "d-1",
           "boot: /dev/rtc says \"unset\", the system clock is not set, date says so (%r)" % o)
     o = out(r.sh("date -s '2026-12-12 20:00:00' ; cat /dev/rtc ; sleep 3 ; cat /dev/rtc /dev/time ; date"))
     ok = len(o) == 5 and o[0] == "2026-12-12 20:00:00 UTC"
@@ -157,7 +157,7 @@ def main():
     print("[rtc] --- run 3: no battery", flush=True)
     r = Run(card, None)
     o = out(r.sh("cat /dev/rtc ; date ; echo d-$status"))
-    check(o == ["unset", "date: RTC unavailable (boot epoch unset)", "d-1"], "without the battery the chip holds no time and the clock is not set (%r)" % o)
+    check(o == ["unset", "date: the clock is not set (date -s sets it)", "d-1"], "without the battery the chip holds no time and the clock is not set (%r)" % o)
     r.end()
     return 1 if fails else 0
 

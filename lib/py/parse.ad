@@ -500,10 +500,91 @@ def _brace_block2() -> uint32:
     return head
 
 
+def _cond_cmd_end(s: uint64) -> uint64:
+    # where a command that is a condition ends: at the `{` of the block (a
+    # blank before it, outside quotes, brackets and ${ }), else at the
+    # line's end, without the colon there
+    q: uint8 = 0
+    d: int32 = 0
+    p: uint64 = s
+    while p < lx_end:
+        c: uint8 = lx_src[p]
+        if q != 0:
+            if c == 92 and q == 34 and p + 1 < lx_end:
+                p = p + 2
+                continue
+            if c == q:
+                q = 0
+            p = p + 1
+            continue
+        if c == 39 or c == 34:
+            q = c
+        elif c == 92 and p + 1 < lx_end:
+            p = p + 1
+        elif c == 36 and (_src(p + 1) == 123 or _src(p + 1) == 40):
+            d = d + 1
+            p = p + 1
+        elif c == 40 or c == 91:
+            d = d + 1
+        elif c == 41 or c == 93 or c == 125:
+            if d > 0:
+                d = d - 1
+        elif c == 123:
+            if d == 0 and p > s and (lx_src[p - 1] == 32 or lx_src[p - 1] == 9):
+                return p
+            d = d + 1
+        elif c == 10 and d <= 0:
+            break
+        p = p + 1
+    while p > s and (lx_src[p - 1] == 32 or lx_src[p - 1] == 9 or lx_src[p - 1] == 13):
+        p = p - 1
+    if p > s and lx_src[p - 1] == 58:
+        p = p - 1
+    return p
+
+
+def _p_cond() -> uint32:
+    # the condition of if, elif and while.  A command with arguments is
+    # one (2026-12-15; the first example of docs/hamsh-python.md, `if cat
+    # /etc/hostname > /dev/null { ... }`, was "SyntaxError: expected ':'":
+    # only a command's name alone, or $( ), could be a condition): `if grep
+    # -q x f { }`, `while not ping -c 1 host { }`.  It runs as a statement
+    # does (its output is shown), and the condition is true when its
+    # status is 0.  A name followed by words, as after `=`.
+    neg: int32 = 0
+    back: uint64 = lx_tstart
+    line: int32 = lx_tline
+    if py_shell_syntax != 0 and _iskw(KW_NOT) != 0:
+        # look behind the `not`; when no command stands there, back to it
+        # (with the brackets the look has counted taken off again)
+        d0: int32 = lx_depth
+        k0: uint64 = lx_nbk
+        lx_next()
+        if lx_kind == PK_NAME and _words_follow() != 0:
+            neg = 1
+        else:
+            lx_depth = d0
+            lx_nbk = k0
+            lx_seek(back, line)
+    if py_shell_syntax != 0 and lx_kind == PK_NAME and _words_follow() != 0:
+        ln: int32 = lx_tline
+        cs: uint64 = lx_tstart
+        ce: uint64 = _cond_cmd_end(cs)
+        c: uint32 = _p_cmd_range(cs, ce, 0, ln)
+        if c == 0:
+            return 0
+        lx_seek(ce, ln)
+        # a statement's value is its status: true when it is 0
+        if neg != 0:
+            return c
+        return pn_mk(PN_NOT, c, 0, 0)
+    return p_namedexpr()
+
+
 def _p_if() -> uint32:
     n: uint32 = pn_new(PN_IF)
     lx_next()
-    t: uint32 = p_namedexpr()
+    t: uint32 = _p_cond()
     if t == 0:
         return 0
     pn_seta(n, t)
@@ -528,7 +609,7 @@ def _p_if() -> uint32:
 def _p_while() -> uint32:
     n: uint32 = pn_new(PN_WHILE)
     lx_next()
-    t: uint32 = p_namedexpr()
+    t: uint32 = _p_cond()
     if t == 0:
         return 0
     pn_seta(n, t)

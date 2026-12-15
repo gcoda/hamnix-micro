@@ -4,6 +4,7 @@
 # /bin with a sub-command in argv[1]; the exit code carries the result (a
 # bit per sub-check where there are several).
 
+from lib.clihelp import help_if
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open(path: Ptr[uint8]) -> int32
@@ -930,6 +931,7 @@ def t_ticks() -> int32:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: ptest CASE [ARG...]   (a test program: the cases of the kernel's process tests, tests/run_all.sh)\n", 1)
     if argc < 2:
         return 200
     cmd: Ptr[uint8] = cast[Ptr[uint8]](argv[1])

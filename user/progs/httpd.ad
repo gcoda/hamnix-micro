@@ -33,6 +33,7 @@
 # With -o it stays the host owner, as listeners are, and serves what the
 # owner can read below DIR (the card's /sd/www, say).
 
+from lib.clihelp import help_if
 from lib.tz import tz_civil
 from lib.user import user_become_none
 
@@ -591,6 +592,7 @@ def serve() -> int32:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: httpd [-o] /DIR   (a listener's command: listen tcp 80 raw /bin/httpd /DIR in /etc/net.conf)\n", 1)
     as_none: uint32 = 1
     dir: Ptr[uint8] = cast[Ptr[uint8]](0)
     i: int32 = 1
