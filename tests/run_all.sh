@@ -1020,7 +1020,11 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     say 'exit\r'
     wait_for "starting another" || bad "init did not start another shell after exit"
     wait_for "hamsh\$ " 2 || bad "no prompt from the second shell"
-    sleep 0.5
+    # (its first read, not half a second after its prompt: the shell throws
+    # away what was typed before that, as above; on a busy PC the half
+    # second ended first and the recalled line and the command after it were
+    # lost: 2026-12-15, make test-m4 with three gates and a build beside it)
+    wait_for "ed-readline-first" 2 || bad "the second shell never read its input"
     say '\x1b[A\x1b[A\x1b[A\r'; sh 'echo after-reload'
     sh 'echo rl-boot ; runlevel ; svc status lv4'
     sh 'rm /etc/runlevel /etc/rc.d/rc.4 ; init 3'
