@@ -29,7 +29,8 @@
 # mu_playing / mu_title for the status bar and the notifications' card,
 # mu_note (mu_note_new notifications to post, 48 bytes each).
 
-from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_text, op_textn, op_textc, op_big, op_icon, put_u, put_s, slen
+from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_text, op_textn, op_textc, op_big, op_icon, op_clip, put_u, put_s, slen, sb_ell, sb_sc, sb_pressed, sb_btn
+from lib.flick.scroll import Scroll, sl_range, sl_show, sl_bar
 from lib.flick.media import md_claim, md_probe, md_play, md_readctl, md_drained, md_dev, md_vol, md_sfound, md_srate, md_splayed, MD_MUSIC
 
 extern def sys_open(path: Ptr[char]) -> int32
@@ -42,9 +43,9 @@ extern def sys_waitpid_nb_raw(pid: int32, flags: int64) -> int64
 
 MU_MAX: uint32 = 16                  # files listed
 MU_PATH: uint32 = 64                 # bytes of a path, NUL included
-MU_ROWS: uint32 = 5                  # rows of the list on the screen
 MU_LIST_Y: int32 = 300               # the list's top in the window
-MU_ROW_H: int32 = 32
+MU_LIST_H: int32 = 160               # ... to the window's end: four rows
+MU_ROW_H: int32 = 40                 # (32 until 2026-12-15: a finger wants 40)
 MC_PRI: uint32 = 0x4a9eff
 MC_SURF: uint32 = 0x1a1a24
 MC_TXT: uint32 = 0xffffff
@@ -54,7 +55,8 @@ MC_TILE: uint32 = 0x8b5cf6           # the Music tile's violet
 mu_paths: Array[1024, uint8]         # MU_MAX x MU_PATH
 mu_n: uint32 = 0
 mu_sel: int32 = 0                    # the chosen row
-mu_top: int32 = 0                    # the first row shown
+mu_sc: Scroll                        # the list's place (lib/flick/scroll.ad: drag, fling)
+mu_shown: int32 = -1                 # the chosen row the list was last scrolled to
 mu_cur: int32 = -1                   # the file playing (or paused), -1 none
 mu_pid: int32 = -1                   # its play process, until reaped
 mu_state: uint32 = 0                 # 0 stopped, 1 playing, 2 paused
@@ -166,6 +168,7 @@ def mu_scan():
     _scan("/music")
     if mu_sel >= cast[int32](mu_n):
         mu_sel = 0
+    mu_shown = -1                       # a new list: scrolled to the chosen row
 
 
 def _ctl(s: Ptr[uint8]):
@@ -448,7 +451,8 @@ def mu_draw(x0: int32, y0: int32, focus: uint32):
     op_rfill(x0 + 24, y0 + 26, 64, 64, 14, MC_TILE)
     op_icon(x0 + 40, y0 + 42, "music", MC_TXT)
     if mu_cur >= 0:
-        mu_name(cast[uint32](mu_cur), &t[0], 17)
+        mu_name(cast[uint32](mu_cur), &t[0], 48)
+        sb_ell(&t[0], 16)               # twice the font: 16 characters to the card's edge
         op_big(x0 + 100, y0 + 30, 2, &t[0], MC_TXT)
     else:
         op_big(x0 + 100, y0 + 30, 2, "Music", MC_TXT)
@@ -483,46 +487,64 @@ def mu_draw(x0: int32, y0: int32, focus: uint32):
     # play/pause and next
     b: Array[3, int32]
     _btn(0, &b[0])
-    op_rfill(x0 + b[0], y0 + b[1], b[2], b[2], b[2] / 2, MC_PRI)
+    op_rfill(x0 + b[0], y0 + b[1], b[2], b[2], b[2] / 2, sb_btn(x0 + b[0], y0 + b[1], b[2], b[2], MC_PRI))
     if mu_state == 1:
         op_icon(x0 + b[0] + 16, y0 + b[1] + 16, "pause", MC_TXT)
     else:
         op_icon(x0 + b[0] + 18, y0 + b[1] + 16, "play", MC_TXT)
     _btn(1, &b[0])
-    op_rfill(x0 + b[0], y0 + b[1], b[2], b[2], b[2] / 2, MC_SURF)
+    op_rfill(x0 + b[0], y0 + b[1], b[2], b[2], b[2] / 2, sb_btn(x0 + b[0], y0 + b[1], b[2], b[2], MC_SURF))
     op_icon(x0 + b[0] + 10, y0 + b[1] + 10, "skip-forward", MC_TXT)
     # volume
     _btn(2, &b[0])
-    op_rfill(x0 + b[0], y0 + b[1], b[2], b[2], 10, MC_SURF)
+    op_rfill(x0 + b[0], y0 + b[1], b[2], b[2], 10, sb_btn(x0 + b[0] - 6, y0 + b[1] - 6, b[2] + 12, b[2] + 12, MC_SURF))
     op_icon(x0 + b[0] + 2, y0 + b[1] + 2, "minus", MC_TXT)
     _btn(3, &b[0])
-    op_rfill(x0 + b[0], y0 + b[1], b[2], b[2], 10, MC_SURF)
+    op_rfill(x0 + b[0], y0 + b[1], b[2], b[2], 10, sb_btn(x0 + b[0] - 6, y0 + b[1] - 6, b[2] + 12, b[2] + 12, MC_SURF))
     op_icon(x0 + b[0] + 2, y0 + b[1] + 2, "plus", MC_TXT)
     op_icon(x0 + 72, y0 + 262, "volume-216", MC_DIM)
     op_rfill(x0 + 96, y0 + 267, 152, 6, 3, 0x333344)
     vw: int32 = cast[int32](mu_vol) * 152 / 100
     if vw > 0:
         op_rfill(x0 + 96, y0 + 267, vw, 6, 3, MC_PRI)
-    # the list
+    # the list: rows of MU_ROW_H at their place less the scroll, clipped to
+    # its box (in a card's preview: the whole rows that fit, no clip)
     op_fill(x0 + 12, y0 + MU_LIST_Y - 8, 296, 1, MC_SURF)
-    if mu_sel < mu_top:
-        mu_top = mu_sel
-    if mu_sel >= mu_top + cast[int32](MU_ROWS):
-        mu_top = mu_sel - cast[int32](MU_ROWS) + 1
-    r: uint32 = 0
-    while r < MU_ROWS:
-        i: int32 = mu_top + cast[int32](r)
-        y: int32 = y0 + MU_LIST_Y + cast[int32](r) * MU_ROW_H
-        if i < cast[int32](mu_n):
-            if i == mu_sel and focus != 0:
-                op_rfill(x0 + 12, y, 296, MU_ROW_H - 4, 8, MC_SURF)
-            mu_name(cast[uint32](i), &t[0], 40)
+    sl_range(&mu_sc, cast[int32](mu_n) * MU_ROW_H, MU_LIST_H)
+    if mu_sel != mu_shown:
+        mu_shown = mu_sel               # chosen by a key, or the next file began: brought into view
+        sl_show(&mu_sc, mu_sel * MU_ROW_H, MU_ROW_H, MU_LIST_H)
+    clipped: uint32 = cast[uint32](sb_sc == 0)
+    if clipped != 0:
+        op_clip(x0, y0 + MU_LIST_Y, 320, MU_LIST_H)
+    i: int32 = mu_sc.pos / MU_ROW_H
+    while i < cast[int32](mu_n):
+        ry: int32 = MU_LIST_Y + i * MU_ROW_H - mu_sc.pos
+        if ry >= MU_LIST_Y + MU_LIST_H:
+            break
+        if clipped != 0 or (ry >= MU_LIST_Y and ry + MU_ROW_H <= MU_LIST_Y + MU_LIST_H):
+            y: int32 = y0 + ry
+            if (i == mu_sel and focus != 0) or sb_pressed(x0 + 12, y, 296, MU_ROW_H) != 0:
+                op_rfill(x0 + 12, y + 2, 296, MU_ROW_H - 4, 8, MC_SURF)
+            mu_name(cast[uint32](i), &t[0], 48)
+            sb_ell(&t[0], 42)
             c: uint32 = MC_TXT
             if i == mu_cur:
                 c = MC_PRI
-                op_icon(x0 + 20, y + 6, "music16", MC_PRI)
-            op_text(x0 + 44, y + 8, &t[0], c)
-        r = r + 1
+                op_icon(x0 + 20, y + 12, "music16", MC_PRI)
+            op_text(x0 + 44, y + 14, &t[0], c)
+        i = i + 1
+    if clipped != 0:
+        op_clip(0, 0, 320, 480)
+    sl_bar(&mu_sc, x0 + 314, y0 + MU_LIST_Y, MU_LIST_H)
+
+
+# The list's scroller when window row y is in the list (flick gives it the
+# finger), else nothing.
+def mu_list(y: int32) -> Ptr[Scroll]:
+    if y >= MU_LIST_Y and y < MU_LIST_Y + MU_LIST_H:
+        return &mu_sc
+    return cast[Ptr[Scroll]](0)
 
 
 # A tap at (x, y) in the window: 1 when it did something.
@@ -542,10 +564,11 @@ def mu_tap(x: int32, y: int32) -> uint32:
                 mu_vol_step(10)
             return 1
         k = k + 1
-    if y >= MU_LIST_Y and y < MU_LIST_Y + cast[int32](MU_ROWS) * MU_ROW_H:
-        i: int32 = mu_top + (y - MU_LIST_Y) / MU_ROW_H
+    if y >= MU_LIST_Y and y < MU_LIST_Y + MU_LIST_H:
+        i: int32 = (y - MU_LIST_Y + mu_sc.pos) / MU_ROW_H
         if i < cast[int32](mu_n):
             mu_sel = i
+            mu_shown = i                # where the finger is: the list stays as it is
             mu_play(i)
             return 1
     return 0

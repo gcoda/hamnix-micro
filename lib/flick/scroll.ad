@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- flick's list scrolling, one feel for every list that is
+# longer than its place (Music's files, the Audiobooks' library and chapter
+# list, the notifications; Files and the editor do the same in their own
+# touch handling, from which the numbers are): the list follows the finger
+# by the pixel once it has moved more than a tap's distance up or down; let
+# go while moving (over 300 pixels a second across the last 40 ms or more)
+# and it goes on, losing its speed over about a quarter of a second, to the
+# list's end at most; let go at rest and it stays.  A touch that never
+# became a scroll is the owner's tap.
+#
+# A Scroll is one list's place: pos pixels scrolled, of max (the owner sets
+# max when it draws: sl_range).  The owner draws its rows at their place
+# less pos, clipped to the list's box, and calls sl_bar for the mark at the
+# right edge.  user/progs/flick.ad gives it the finger (sl_down, sl_move,
+# sl_up) and calls sl_tick while sl_busy.
+
+from lib.flick.sb import op_rfilla, sb_sc
+
+SL_TAP: int32 = 14                  # less than this far: still a tap
+SL_FLING: int32 = 300               # pixels a second at the lift: it goes on
+SL_STOP: int32 = 120                # ... until it is slower than this
+
+
+class Scroll:
+    pos: int32
+    max: int32
+    pos0: int32                     # pos when the finger went down
+    y0: int32                       # where it went down
+    y: int32                        # where it is
+    vy: int32                       # a place of the finger 40 ms or more ago, and its time
+    vt: uint64
+    vel: int32                      # the fling, pixels a second (0: none)
+    tt: uint64                      # the fling's last step
+    down: uint32
+    drag: uint32                    # this touch scrolls (it is no tap any more)
+    stop: uint32                    # this touch stopped a list that ran on (no tap either)
+
+
+def sl_clamp(s: Ptr[Scroll]):
+    if s[0].pos > s[0].max:
+        s[0].pos = s[0].max
+    if s[0].pos < 0:
+        s[0].pos = 0
+
+
+# The list is `content` pixels long in a box of `view`.
+def sl_range(s: Ptr[Scroll], content: int32, view: int32):
+    m: int32 = content - view
+    if m < 0:
+        m = 0
+    s[0].max = m
+    sl_clamp(s)
+
+
+# Scrolled so that the `h` pixels from `top` (of the content) are in the
+# box of `view` (a row chosen with the keys, the file that began to play).
+def sl_show(s: Ptr[Scroll], top: int32, h: int32, view: int32):
+    if top < s[0].pos:
+        s[0].pos = top
+    if top + h > s[0].pos + view:
+        s[0].pos = top + h - view
+    s[0].vel = 0
+
+
+def sl_down(s: Ptr[Scroll], y: int32, now: uint64):
+    s[0].down = 1
+    s[0].drag = 0
+    s[0].y0 = y
+    s[0].y = y
+    s[0].pos0 = s[0].pos
+    s[0].vy = y
+    s[0].vt = now
+    s[0].stop = cast[uint32](s[0].vel != 0)
+    s[0].vel = 0                    # a finger on a list that runs on stops it
+
+
+# The finger moved: 1 when the list did.
+def sl_move(s: Ptr[Scroll], y: int32, now: uint64) -> uint32:
+    if s[0].down == 0:
+        return 0
+    dy: int32 = y - s[0].y0
+    if s[0].drag == 0 and s[0].max > 0 and (dy > SL_TAP or dy < 0 - SL_TAP):
+        s[0].drag = 1
+    if s[0].drag == 0:
+        s[0].y = y
+        return 0
+    if now - s[0].vt >= 40:
+        s[0].vy = s[0].y
+        s[0].vt = now
+    s[0].y = y
+    old: int32 = s[0].pos
+    s[0].pos = s[0].pos0 - dy
+    sl_clamp(s)
+    return cast[uint32](old != s[0].pos)
+
+
+# Lifted at y: 1 when this touch scrolled (it is not a tap).
+def sl_up(s: Ptr[Scroll], y: int32, now: uint64) -> uint32:
+    if s[0].down == 0:
+        return 0
+    s[0].down = 0
+    if s[0].drag == 0:
+        r: uint32 = s[0].stop
+        s[0].stop = 0
+        return r
+    s[0].drag = 0
+    s[0].stop = 0
+    dt: uint64 = now - s[0].vt
+    if dt < 10:
+        dt = 10
+    v: int32 = (s[0].vy - y) * 1000 / cast[int32](dt)
+    if (v > SL_FLING or v < 0 - SL_FLING) and dt < 200:
+        s[0].vel = v
+        s[0].tt = now
+    return 1
+
+
+# The finger was taken away (an edge swipe, another screen).
+def sl_cancel(s: Ptr[Scroll]):
+    s[0].down = 0
+    s[0].drag = 0
+    s[0].stop = 0
+    s[0].vel = 0
+
+
+# 1 while the list goes on by itself.
+def sl_busy(s: Ptr[Scroll]) -> uint32:
+    return cast[uint32](s[0].vel != 0 and s[0].down == 0)
+
+
+# A step of the fling: 1 when the list moved.
+def sl_tick(s: Ptr[Scroll], now: uint64) -> uint32:
+    if s[0].vel == 0 or s[0].down != 0:
+        return 0
+    if now <= s[0].tt:
+        return 0
+    dt: uint64 = now - s[0].tt
+    if dt > 200:
+        dt = 200
+    s[0].tt = now
+    old: int32 = s[0].pos
+    s[0].pos = s[0].pos + s[0].vel * cast[int32](dt) / 1000
+    sl_clamp(s)
+    s[0].vel = s[0].vel - s[0].vel * cast[int32](dt) / 250
+    if (s[0].vel < SL_STOP and s[0].vel > 0 - SL_STOP) or s[0].pos == old:
+        s[0].vel = 0
+    return cast[uint32](old != s[0].pos)
+
+
+# The mark at the right edge of a list's box (x, y, `view` tall) while the
+# list is longer than the box: where the box is in the list.  Always one op
+# (an empty one when the list fits, and in a card's preview).
+def sl_bar(s: Ptr[Scroll], x: int32, y: int32, view: int32):
+    if s[0].max <= 0 or sb_sc != 0:
+        op_rfilla(0, 0, 0, 0, 0, 0, 0)
+        return
+    th: int32 = view * view / (view + s[0].max)
+    if th < 20:
+        th = 20
+    op_rfilla(x, y + (view - th) * s[0].pos / s[0].max, 4, th, 2, 0xffffff, 90)

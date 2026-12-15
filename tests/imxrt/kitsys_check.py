@@ -620,8 +620,9 @@ def main(fdir, font, shell):
     f = need('music')
     if f:
         check(title(f, 'Music'), 'music: tap on the Music tile: its name in the bar')
-        rows = [read_cells(f, 44, 328, 30, SURF)] + [read_cells(f, 44, 328 + r * 32, 30, BG) for r in range(1, 5)]
-        check(rows == ['A long tone', 'Ab tone', 'adpcm', 'bad-24bit', 'high-96k'], f'music: the .wav files of /sd/music (long names, lower case), sorted, without ".wav" (rows: {rows})')
+        # (rows of 40 pixels, four in the list's box, since 2026-12-15: tests/imxrt/kitpolish.sh scrolls it)
+        rows = [read_cells(f, 44, 334, 30, SURF)] + [read_cells(f, 44, 334 + r * 40, 30, BG) for r in range(1, 4)]
+        check(rows == ['A long tone', 'Ab tone', 'adpcm', 'bad-24bit'], f'music: the .wav files of /sd/music (long names, lower case), sorted, without ".wav" (rows: {rows})')
         check(text_at(f, 100, 82, 'Stopped', DIM) and text_at(f, 24, 158, '8 files', DIM), 'music: "Stopped", "8 files" (the seven WAVs and an MP3)')
         check(f.at(30, 60) == VIOLET and f.at(160, 228) == PRI, 'music: the violet tile, the play button')
     f = need('apps-music')
@@ -657,7 +658,7 @@ def main(fdir, font, shell):
         t = read_cells(f, 100, 100, 12, SURF)
         check(re.fullmatch(r'0:0[1-3] / 0:08', t) is not None, f'music: the time "{t}" (of 0:08)')
         check(sum(f.at(x, 140) == PRI for x in range(24, 296)) > 10, 'music: the progress bar has moved')
-        check(sum(f.at(20 + i, 326 + j) == PRI for i in range(16) for j in range(16)) > 8 and text_at(f, 44, 328, 'A long tone', PRI), 'music: the file playing marked in the list')
+        check(sum(f.at(20 + i, 332 + j) == PRI for i in range(16) for j in range(16)) > 8 and text_at(f, 44, 334, 'A long tone', PRI), 'music: the file playing marked in the list')
     check(c.get('state') == 'playing' and c.get('title') == 'A long tone' and c.get('rate') == '22050', f'music: /dev/audioctl: playing "A long tone" at 22050 Hz ({c.get("state")}, {c.get("title")}, {c.get("rate")})')
     f = need('music-home')
     c = ctl('music-2')

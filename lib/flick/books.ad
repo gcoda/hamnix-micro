@@ -40,7 +40,8 @@
 # At a speed other than 1.0 the place moves by the frames played times the
 # speed (WSOLA takes its input at that pace, give or take 8 ms).
 
-from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textn, op_textc, op_big, op_icon, put_u, put_s, slen
+from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textn, op_textc, op_big, op_icon, op_clip, put_u, put_s, slen, sb_ell, sb_sc, sb_pressed, sb_btn
+from lib.flick.scroll import Scroll, sl_range, sl_show, sl_bar
 from lib.flick.media import md_claim, md_ctl, md_readctl, md_drained, md_reap, md_kill, md_play, md_probe, md_time, md_pr, md_dev, md_vol, md_sfound, md_srate, md_splayed, md_src, MD_BOOKS
 from lib.mp3.probe import MP3_CHTXT
 
@@ -59,10 +60,10 @@ FL_NM: uint32 = 48                   # bytes of a chapter file's name
 CH_TT: uint32 = 32                   # bytes of a chapter's title
 LIB_Y: int32 = 100                   # the library's first row
 LIB_ROW: int32 = 58
-LIB_ROWS: int32 = 6
+LIB_H: int32 = 360                   # the library's box, to the window's end: six rows and a bit
 CL_Y: int32 = 60                     # the chapter list's first row
 CL_ROW: int32 = 40
-CL_ROWS: int32 = 9
+CL_H: int32 = 400                    # the chapter list's box: ten rows
 BC_PRI: uint32 = 0x4a9eff
 BC_SURF: uint32 = 0x1a1a24
 BC_TXT: uint32 = 0xffffff
@@ -79,7 +80,8 @@ bk_sms: Array[12, uint32]            # ... and ms into it
 bk_snch: Array[12, uint32]           # ... the number of chapters, the book's length (as last seen)
 bk_slen: Array[12, uint32]
 bk_sel: int32 = 0
-bk_top: int32 = 0
+bk_sc: Scroll                        # the library's place (lib/flick/scroll.ad: drag, fling)
+bk_shown: int32 = -1                 # the chosen book the library was last scrolled to
 bk_view: uint32 = 0                  # 0 library, 1 player, 2 chapters
 bk_cur: int32 = -1                   # the book open (and playing), -1 none
 
@@ -94,7 +96,8 @@ ch_len: Array[48, uint32]
 ch_title: Array[1536, uint8]         # CH_MAX x CH_TT
 bk_total: uint32 = 0                 # the book's length, ms
 ch_sel: int32 = 0
-ch_top: int32 = 0
+ch_sc: Scroll                        # the chapter list's place
+ch_shown: int32 = -1
 
 # playing
 bk_state: uint32 = 0                 # 0 stopped, 1 playing, 2 paused
@@ -1041,14 +1044,14 @@ def _btn(k: uint32, b: Ptr[int32]):
 def _round_btn(x0: int32, y0: int32, k: uint32, icon: Ptr[uint8], isz: int32, bg: uint32):
     b: Array[4, int32]
     _btn(k, &b[0])
-    op_rfill(x0 + b[0], y0 + b[1], b[2], b[3], b[2] / 2, bg)
+    op_rfill(x0 + b[0], y0 + b[1], b[2], b[3], b[2] / 2, sb_btn(x0 + b[0] - 4, y0 + b[1] - 4, b[2] + 8, b[3] + 8, bg))
     op_icon(x0 + b[0] + (b[2] - isz) / 2, y0 + b[1] + (b[3] - isz) / 2, icon, BC_TXT)
 
 
 def _pill(x0: int32, y0: int32, k: uint32, icon: Ptr[uint8], label: Ptr[uint8], fg: uint32):
     b: Array[4, int32]
     _btn(k, &b[0])
-    op_rfill(x0 + b[0], y0 + b[1], b[2], b[3], 10, BC_SURF)
+    op_rfill(x0 + b[0], y0 + b[1], b[2], b[3], 10, sb_btn(x0 + b[0] - 4, y0 + b[1] - 4, b[2] + 8, b[3] + 8, BC_SURF))
     n: int32 = cast[int32](slen(label)) * 6
     w: int32 = n
     if icon != cast[Ptr[uint8]](0):
@@ -1074,17 +1077,25 @@ def _draw_library(x0: int32, y0: int32, focus: uint32):
         put_u(&t[0], &o[0], cast[uint64](bk_n), 1)
         put_s(&t[0], &o[0], " books")
     op_text(x0 + 96, y0 + 56, &t[0], BC_DIM)
-    if bk_sel < bk_top:
-        bk_top = bk_sel
-    if bk_sel >= bk_top + LIB_ROWS:
-        bk_top = bk_sel - LIB_ROWS + 1
-    r: int32 = 0
-    while r < LIB_ROWS:
-        i: int32 = bk_top + r
-        if i >= cast[int32](bk_n):
+    # the books: rows of LIB_ROW at their place less the scroll, clipped to
+    # the box (in a card's preview: the whole rows that fit, no clip)
+    sl_range(&bk_sc, cast[int32](bk_n) * LIB_ROW, LIB_H)
+    if bk_sel != bk_shown:
+        bk_shown = bk_sel
+        sl_show(&bk_sc, bk_sel * LIB_ROW, LIB_ROW, LIB_H)
+    clipped: uint32 = cast[uint32](sb_sc == 0)
+    if clipped != 0:
+        op_clip(x0, y0 + LIB_Y, 320, LIB_H)
+    i: int32 = bk_sc.pos / LIB_ROW - 1
+    while i + 1 < cast[int32](bk_n):
+        i = i + 1
+        ry: int32 = LIB_Y + i * LIB_ROW - bk_sc.pos
+        if ry >= LIB_Y + LIB_H:
             break
-        y: int32 = y0 + LIB_Y + r * LIB_ROW
-        bg: uint32 = BC_SURF
+        if clipped == 0 and (ry < LIB_Y or ry + LIB_ROW > LIB_Y + LIB_H):
+            continue
+        y: int32 = y0 + ry
+        bg: uint32 = sb_btn(x0 + 12, y, 296, LIB_ROW - 8, BC_SURF)
         op_rfill(x0 + 12, y, 296, LIB_ROW - 8, 10, bg)
         if i == bk_sel and focus != 0:
             op_stroke(x0 + 12, y, 296, LIB_ROW - 8, 2, BC_PRI)
@@ -1092,7 +1103,8 @@ def _draw_library(x0: int32, y0: int32, focus: uint32):
         c: uint32 = BC_TXT
         if i == bk_cur and bk_state != 0:
             c = BC_PRI
-        bk_show(u, &t[0], 46)
+        bk_show(u, &t[0], 60)
+        sb_ell(&t[0], 45)
         op_text(x0 + 24, y + 8, &t[0], c)
         o[0] = 0
         if bk_snch[u] == 0:
@@ -1112,14 +1124,17 @@ def _draw_library(x0: int32, y0: int32, focus: uint32):
                 md_time(&t[0], &o[0], cast[uint64](bk_slen[u]))
                 put_s(&t[0], &o[0], " in all")
         op_text(x0 + 24, y + 28, &t[0], BC_DIM)
-        r = r + 1
+    if clipped != 0:
+        op_clip(0, 0, 320, 480)
+    sl_bar(&bk_sc, x0 + 314, y0 + LIB_Y, LIB_H)
 
 
 def _draw_player(x0: int32, y0: int32):
     t: Array[64, uint8]
     o: Array[1, uint32]
     _round_btn(x0, y0, BT_BACK, "chevron-left16", 16, BC_SURF)
-    bk_show(cast[uint32](bk_cur), &t[0], 42)
+    bk_show(cast[uint32](bk_cur), &t[0], 60)
+    sb_ell(&t[0], 41)
     op_text(x0 + 58, y0 + 12, &t[0], BC_TXT)
     o[0] = 0
     if ch_n > 1:
@@ -1134,7 +1149,8 @@ def _draw_player(x0: int32, y0: int32):
     op_text(x0 + 58, y0 + 30, &t[0], BC_DIM)
     op_rfill(x0 + 110, y0 + 58, 100, 100, 22, BC_TILE)
     op_icon(x0 + 144, y0 + 92, "book-headphones", BC_TXT)
-    _copy(&t[0], _ctitle(bk_ch), slen(_ctitle(bk_ch)), 50)
+    _copy(&t[0], _ctitle(bk_ch), slen(_ctitle(bk_ch)), 60)
+    sb_ell(&t[0], 50)
     op_textc(x0, 320, y0 + 170, &t[0], BC_TXT)
     # the chapter's time
     cs: uint32 = ch_start[bk_ch]
@@ -1221,18 +1237,24 @@ def _draw_chapters(x0: int32, y0: int32, focus: uint32):
     o: Array[1, uint32]
     _round_btn(x0, y0, BT_BACK, "chevron-left16", 16, BC_SURF)
     op_big(x0 + 58, y0 + 14, 2, "Chapters", BC_TXT)
-    if ch_sel < ch_top:
-        ch_top = ch_sel
-    if ch_sel >= ch_top + CL_ROWS:
-        ch_top = ch_sel - CL_ROWS + 1
-    r: int32 = 0
-    while r < CL_ROWS:
-        i: int32 = ch_top + r
-        if i >= cast[int32](ch_n):
+    sl_range(&ch_sc, cast[int32](ch_n) * CL_ROW, CL_H)
+    if ch_sel != ch_shown:
+        ch_shown = ch_sel
+        sl_show(&ch_sc, ch_sel * CL_ROW, CL_ROW, CL_H)
+    clipped: uint32 = cast[uint32](sb_sc == 0)
+    if clipped != 0:
+        op_clip(x0, y0 + CL_Y, 320, CL_H)
+    i: int32 = ch_sc.pos / CL_ROW - 1
+    while i + 1 < cast[int32](ch_n):
+        i = i + 1
+        ry: int32 = CL_Y + i * CL_ROW - ch_sc.pos
+        if ry >= CL_Y + CL_H:
             break
-        y: int32 = y0 + CL_Y + r * CL_ROW
+        if clipped == 0 and (ry < CL_Y or ry + CL_ROW > CL_Y + CL_H):
+            continue
+        y: int32 = y0 + ry
         u: uint32 = cast[uint32](i)
-        if (i == ch_sel and focus != 0) or u == bk_ch:
+        if (i == ch_sel and focus != 0) or u == bk_ch or sb_pressed(x0 + 12, y, 296, CL_ROW) != 0:
             op_rfill(x0 + 12, y, 296, CL_ROW - 4, 8, BC_SURF)
         c: uint32 = BC_TXT
         if u == bk_ch:
@@ -1242,16 +1264,30 @@ def _draw_chapters(x0: int32, y0: int32, focus: uint32):
         put_s(&t[0], &o[0], "  ")
         k: uint32 = 0
         tt: Ptr[uint8] = _ctitle(u)
-        while tt[k] != 0 and o[0] < 34:
+        while tt[k] != 0 and o[0] < 60:
             t[o[0]] = tt[k]
             o[0] = o[0] + 1
             k = k + 1
         t[o[0]] = 0
+        sb_ell(&t[0], 38)               # the chapter's length is at the right
         op_text(x0 + 24, y + 12, &t[0], c)
         o[0] = 0
         md_time(&t[0], &o[0], cast[uint64](ch_len[u]))
         op_text(x0 + 296 - cast[int32](o[0]) * 6, y + 12, &t[0], BC_DIM)
-        r = r + 1
+    if clipped != 0:
+        op_clip(0, 0, 320, 480)
+    sl_bar(&ch_sc, x0 + 314, y0 + CL_Y, CL_H)
+
+
+# The scroller of the list at window row y (the library, the chapter list),
+# or nothing: flick gives it the finger.
+def bk_list(y: int32) -> Ptr[Scroll]:
+    if bk_view == 0 or bk_cur < 0:
+        if y >= LIB_Y:
+            return &bk_sc
+    elif bk_view == 2 and y >= CL_Y:
+        return &ch_sc
+    return cast[Ptr[Scroll]](0)
 
 
 def bk_draw(x0: int32, y0: int32, focus: uint32):
@@ -1272,10 +1308,11 @@ def _in(k: uint32, x: int32, y: int32) -> uint32:
 # A tap at (x, y) in the window: 1 when it did something.
 def bk_tap(x: int32, y: int32) -> uint32:
     if bk_view == 0 or bk_cur < 0:
-        if y >= LIB_Y and y < LIB_Y + LIB_ROWS * LIB_ROW:
-            i: int32 = bk_top + (y - LIB_Y) / LIB_ROW
+        if y >= LIB_Y and y < LIB_Y + LIB_H:
+            i: int32 = (y - LIB_Y + bk_sc.pos) / LIB_ROW
             if i < cast[int32](bk_n):
                 bk_sel = i
+                bk_shown = i            # under the finger: the list stays as it is
                 if bk_cur == i:
                     bk_view = 1         # back to the book that is open
                 else:
@@ -1286,10 +1323,11 @@ def bk_tap(x: int32, y: int32) -> uint32:
         if _in(BT_BACK, x, y) != 0:
             bk_view = 1
             return 1
-        if y >= CL_Y and y < CL_Y + CL_ROWS * CL_ROW:
-            c: int32 = ch_top + (y - CL_Y) / CL_ROW
+        if y >= CL_Y and y < CL_Y + CL_H:
+            c: int32 = (y - CL_Y + ch_sc.pos) / CL_ROW
             if c < cast[int32](ch_n):
                 ch_sel = c
+                ch_shown = c
                 bk_chapter(cast[uint32](c))
                 if bk_state == 0:
                     bk_play()
@@ -1319,6 +1357,7 @@ def bk_tap(x: int32, y: int32) -> uint32:
                 bk_sleep_next()
             elif k == BT_CHAPS:
                 ch_sel = cast[int32](bk_ch)
+                ch_shown = -1           # the list opens at the chapter playing
                 bk_view = 2
             elif k == BT_SPEED:
                 bk_speed_next()
@@ -1382,6 +1421,7 @@ def bk_key(c: uint32) -> uint32:
         bk_sleep_next()
     elif c == 99:
         ch_sel = cast[int32](bk_ch)
+        ch_shown = -1
         bk_view = 2
     elif c == 120:
         bk_speed_next()

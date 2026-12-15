@@ -36,8 +36,36 @@ The panel is used in **portrait**, 320 x 480. An edge swipe starts within
 | tap a card | open apps | switch to that app (its ✕: close it) | Enter |
 | drag a card up | open apps | the card follows the finger, smaller and darker the further it goes; past 80 px its frame turns red and "let go to close" shows below it. Let go there: it flies off the top (two frames), the app closes and the cards beside it move into the gap (two frames); let go short of 80 px: it springs back (David, 2026-12-12: "there should be some amount of animation so you can tell that it's going to be closed"). Its ✕ and Del close it with the same flight | Del |
 | tap a notification | notifications | dismiss it; "Clear all" dismisses all | Del, Enter |
+| drag up or down, or fling | a list longer than its place: Music's files, the Audiobooks' library and chapters, the notifications, Files' entries, the editor's text | the list follows the finger by the pixel and, let go while moving, runs on and slows down (section 1a) | up, down |
 | tap the keyboard key in the status bar | the terminal | show or hide the on-screen keyboard (section 6) | (typing on the CardKB hides it) |
 | (none) | anywhere | F10 gives the screen back to the console and ends flick | F10 |
+
+### 1a. Home, close, back and lists: the same in every app
+
+One page for what must not differ from app to app (checked app by app,
+2026-12-15; the two tables are the whole of it).
+
+| To | Touch | Key | In every app? |
+|--|--|--|--|
+| go **home** (the app runs on) | a full swipe up from the bottom edge (200 px; the pill turns green) | F1 | yes, and in the two areas; with the on-screen keyboard up as well (a short swipe there brings or keeps the keyboard) |
+| **close** the app | a swipe down from the top edge; or its card's ✕, or its card flicked up, in the open apps | F4; Del on its card | yes. The editor with unsaved changes asks Save / Discard / Cancel first, whichever way it is closed. Music and Audiobooks stop their sound; a call is not ended by closing Phone |
+| see the **notifications** / the **open apps** | a swipe from the left / right edge | F2 / F3 | yes, and from home |
+| leave an area again | the opposite swipe | Esc | notifications and open apps |
+| go **back** inside an app (a folder up, the book's page to the library, the chapter list to the book, a conversation to the list) | the round button with the chevron at the top left of the window | Esc (Audiobooks, Messages), Backspace or left (Files) | where there is a "back": Files, Audiobooks, Messages. There is no back gesture: the left edge is the notifications' everywhere |
+| scroll a list | drag; let go while moving and it runs on | up / down choose a row, the list follows | Music, Audiobooks (library, chapters), notifications, Files, the editor (by rows of text) |
+| the keyboard | its key in the status bar; a short swipe up from the bottom edge brings it, a swipe down on it hides it | typing on the CardKB hides it | the apps that take text: the terminal, the editor, Files and Messages while something is typed |
+
+| What is touched | Shows it | Does it |
+|--|--|--|
+| a tile, a button, a key, a row, a notification | lit while the finger is on it (a fifth of the way to white, or the row's surface colour); the look goes when the finger moves more than 14 px away | at the lift, if the finger has not moved more than 14 px |
+| a list | follows the finger once it has moved more than 14 px up or down; a mark at the right edge shows where the box is in the list, while the list is longer than its box | let go at rest: stays; let go over 300 px a second: runs on, losing its speed over about a quarter of a second, to the list's end at most; a finger put on a list that runs on stops it and taps nothing |
+| an edge | the pill follows the finger; blue when lifting will do it, green for the far action | at the lift |
+
+The lists share one piece of code (`lib/flick/scroll.ad`; Files and the
+editor have the same numbers in their own touch handling, which also does
+their long press), the pressed look another (`sb_pressed`, `sb_btn` in
+`lib/flick/sb.ad`). Phone and Messages do not use the pressed look yet.
+Tested in `kitpolish` (section 6f).
 
 **Swiping through the cards.** The first 14 pixels of a touch in the open
 apps decide what it is (the tap distance): sideways, the cards follow the
@@ -95,7 +123,11 @@ Pictures from the emulator (the panel model's memory, `tests/imxrt/kitsys.sh`):
 An app gets 320 x 460 below the status bar (whose title is then the app's
 name). The terminal is 53 x 35 cells of 6 x 13 (53 x 20 while the on-screen
 keyboard is up). Notifications are a list
-of cards 300 x 54, 8 pixels apart (six visible).
+of cards 300 x 54, 8 pixels apart (six visible; five under the now-playing
+card, and the list then scrolls: until 2026-12-15 the sixth lay under
+"Clear all"). A note keeps 71 characters: 40 fit a line of its card, a
+longer text goes on on the second line, broken at a word, with its age at
+the right.
 
 **Open apps** is Flick's switcher (`AppSwitcherPanel` in Flick's
 `shell.slint`), small: a row of cards **in the shape of an app's screen**
@@ -447,6 +479,12 @@ the card; the next file.)
 - **flick ending** (F10) stops Music (before, its play process went on
   with nobody to stop it).
 
+- **The list** (2026-12-15): rows of 40 pixels (32 before), four in the
+  box; it scrolls under the finger and runs on when flung (section 1a);
+  the row under the finger is lit. Until then it showed five files and
+  only the keys reached the others. A name longer than its place ends in
+  "..." (in the head at 16 characters, in the list at 42).
+
 Not done: a previous button, seeking, shuffle, folders below `/sd/music`,
 more than 16 files.
 
@@ -558,8 +596,8 @@ off (flick -o 2) chapter 1 runs out and chapter 2 starts by itself.
 
 Not done: bookmarks, more than one place per book, sorting the library by
 last played, a book's cover art (ID3 APIC), M4B/AAC files, chapters of
-files in subfolders, a scroll gesture for long lists (keys and taps on
-the visible rows only).
+files in subfolders. (The library and the chapter list scroll under the
+finger since 2026-12-15: section 1a.)
 
 ## 6d. Files and the editor
 

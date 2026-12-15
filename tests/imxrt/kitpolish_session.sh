@@ -44,6 +44,97 @@ frame po-clock
 # ---- the Clock closed
 key f4
 
+# ---- the Calculator: a key pressed shows it; 17 digits fit the display;
+# a product that does not fit 64 bits is an error
+touch_ tap 54 166
+touch_ down 46 234                      # 7 held
+frame po-calc-press
+touch_ up
+frame po-calc-7
+typ 'c12345678901234567'
+frame po-calc-long
+typ '*999999999='
+frame po-calc-over
+key f4
+
+# ---- Music: eight files in a box of four rows.  A row pressed; dragged 100
+# pixels and held; let go at rest: it stays, nothing plays; flung: it runs
+# on to the end; the last file tapped; the play button pressed
+touch_ tap 160 166
+sh 'sleep 1'
+frame po-music
+touch_ down 160 420                     # the third row held
+frame po-music-rowpress
+touch_ move 160 400
+touch_ move 160 360
+touch_ move 160 320
+frame po-music-drag
+sh 'echo wait 300 > /dev/model/touch; echo up > /dev/model/touch; sleep 1'
+frame po-music-rest
+touch_ swipe 160 440 160 360 4 20       # 80 pixels in 80 ms: 1000 pixels a second
+sh 'sleep 1'
+frame po-music-flung
+touch_ tap 160 460                      # "Tone mp3", the last
+sh 'sleep 0.5'
+frame po-music-last
+sh 'sleep 2'                            # (1 s long: it has ended)
+touch_ swipe 160 330 160 470 7 40       # dragged back down 140 pixels: the first row at the top again (20 scrolled)
+# "A long tone" (8 s) tapped, and half a second later the play/pause button
+# held, photographed, lifted: paused, so the now-playing card stays.  One
+# line: the file must not run out between the steps on a slow host
+sh "echo tap 160 330 > /dev/model/touch; sleep 0.5; echo down 160 228 > /dev/model/touch; sleep 0.3; echo frame po-music-btnpress > /dev/model/panel; echo up > /dev/model/touch; sleep 0.5"
+frame po-music-paused
+key f1
+
+# ---- the notifications under the now-playing card: six notes, the first
+# longer than a line; the sixth is not under "Clear all"; dragged: the
+# oldest comes into the box; a note pressed, then dismissed
+# (a second apart: the plumber's port holds one message, and with Music
+# paused flick is at times in its chime for more than 0.3 s; a note sent
+# meanwhile is refused, "the port's last message was not taken yet")
+sh 'for i in range(5): { echo notify Note number $i > /mnt/plumb/send ; sleep 1 }'
+sh 'echo notify This is a rather long notification text that should go on > /mnt/plumb/send; sleep 0.5'
+key f2
+frame po-notes
+touch_ swipe 160 350 160 250 5 60       # dragged up 100 pixels, slowly
+sh 'sleep 1'
+frame po-notes-scrolled
+touch_ down 160 180                     # a note held
+frame po-notes-press
+touch_ up
+frame po-notes-dismissed
+# two seconds of the five ages: what /dev/draw's eight damage rectangles send
+twosec po-notes-sec
+touch_ tap 160 427                      # Clear all
+frame po-notes-cleared
+key f1
+
+# ---- Audiobooks: nine books in a box of six rows; dragged; the folder of
+# twelve chapters opened; its chapter list flung to its end; the last
+# chapter tapped; a button pressed
+touch_ tap 266 166
+sh 'sleep 1'
+frame po-books
+touch_ swipe 160 400 160 200 8 40       # dragged up 200 pixels: to the end (162)
+sh 'sleep 1'
+frame po-books-scrolled
+touch_ tap 160 440                      # "Twelve", the last
+sh 'sleep 1'
+frame po-books-twelve
+touch_ tap 86 401                       # Chapters
+sh 'sleep 1'
+frame po-chapters
+touch_ swipe 160 400 160 300 4 20       # flung: to the end (80)
+sh 'sleep 1'
+frame po-chapters-flung
+touch_ tap 160 460                      # "12 Part", the last
+sh 'sleep 1'
+frame po-chapter-12
+touch_ down 160 288                     # play/pause held
+frame po-books-btnpress
+touch_ up
+key f4
+
 # ---- Files: a long name ends in "..."; the date is the zone's
 touch_ tap 54 268
 sh 'sleep 1'

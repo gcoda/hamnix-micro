@@ -286,13 +286,44 @@ def calc_reset():
     ca_err = 0
 
 
+CA_MAX: int64 = 0x7FFFFFFFFFFFFFFF
+
+
+# a + b leaves the 64 bits (kept symmetric: -CA_MAX .. CA_MAX).
+def _add_over(a: int64, b: int64) -> uint32:
+    if b > 0:
+        return cast[uint32](a > CA_MAX - b)
+    return cast[uint32](a < 0 - CA_MAX - b)
+
+
+def _mul_over(a: int64, b: int64) -> uint32:
+    if a == 0 or b == 0:
+        return 0
+    if a < 0:
+        a = 0 - a
+    if b < 0:
+        b = 0 - b
+    return cast[uint32](a > CA_MAX / b)
+
+
+# The pending operation done.  A result that does not fit 64 bits is an
+# error (until 2026-12-15 it wrapped round and a wrong number was shown).
 def _apply():
     if ca_op == 43:
-        ca_acc = ca_acc + ca_cur
+        if _add_over(ca_acc, ca_cur) != 0:
+            ca_err = 1
+        else:
+            ca_acc = ca_acc + ca_cur
     elif ca_op == 45:
-        ca_acc = ca_acc - ca_cur
+        if _add_over(ca_acc, 0 - ca_cur) != 0:
+            ca_err = 1
+        else:
+            ca_acc = ca_acc - ca_cur
     elif ca_op == 42:
-        ca_acc = ca_acc * ca_cur
+        if _mul_over(ca_acc, ca_cur) != 0:
+            ca_err = 1
+        else:
+            ca_acc = ca_acc * ca_cur
     elif ca_op == 47 or ca_op == 37:
         if ca_cur == 0:
             ca_err = 1
@@ -372,8 +403,15 @@ def calc_draw(x0: int32, y0: int32):
         o[1] = 0
         op_text(x0 + 24, y0 + 22, &o[0], AP_ACC)
     _disp()
+    # three times the font while it fits the display (15 characters of 18
+    # pixels in the 272 between its margins), twice for a longer number (a
+    # 64-bit one has 20 characters with its sign: 240 pixels); until
+    # 2026-12-15 a long one ran out of the display and off the screen
     n: int32 = cast[int32](slen(&ca_disp[0]))
-    op_big(x0 + 296 - n * 18, y0 + 44, 3, &ca_disp[0], AP_TXT)
+    if n <= 15:
+        op_big(x0 + 296 - n * 18, y0 + 44, 3, &ca_disp[0], AP_TXT)
+    else:
+        op_big(x0 + 296 - n * 12, y0 + 50, 2, &ca_disp[0], AP_TXT)
     bx: Array[4, int32]
     k: uint32 = 0
     while k < 20:
@@ -395,7 +433,8 @@ def calc_draw(x0: int32, y0: int32):
         elif c == 67 or c == 60:
             col = 0x3a1a24
             tc = AP_ACC
-        op_rfill(x0 + bx[0], y0 + bx[1], w, bx[3], 10, col)
+        # (pressed where a tap would hit it: the gap after it is its own)
+        op_rfill(x0 + bx[0], y0 + bx[1], w, bx[3], 10, sb_btn(x0 + bx[0], y0 + bx[1], w + 8, bx[3] + 8, col))
         lab: Array[2, uint8]
         lab[0] = cast[uint8](c)
         lab[1] = 0

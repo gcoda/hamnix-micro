@@ -63,6 +63,116 @@ def main(fdir, font, shell):
     if f:
         check(K.title(f, 'Clock') and cen(f, 0, 320, 270, 'CST', DIM), 'Clock: under the zone\'s time of day the zone\'s name, "CST" (it said "UTC")')
 
+    # ---- the Calculator
+    f = need('po-calc-press')
+    g = need('po-calc-7')
+    if f and g:
+        check(f.at(16, 210) == lit(0x1a1a24) and g.at(16, 210) == SURF, 'Calculator: the key under the finger is lit, and as before when it is lifted')
+        check(K.text_at(g, 278, 64, '7', TXT, 3), 'Calculator: lifted: 7 in the display')
+    f = need('po-calc-long')
+    if f:
+        check(K.text_at(f, 92, 70, '12345678901234567', TXT, 2) and all(f.at(x, y) != TXT for x in range(0, 90) for y in range(40, 120)),
+              'Calculator: 17 digits fit the display at twice the font (at three times they ran out of it to the left)')
+    f = need('po-calc-over')
+    if f:
+        check(K.text_at(f, 206, 64, 'error', TXT, 3), 'Calculator: 12345678901234567 x 999999999 does not fit 64 bits: "error" (it wrapped round)')
+
+    # ---- Music's list
+    names = ['A long tone', 'Ab tone', 'adpcm', 'bad-24bit', 'high-96k', 'low-8bit', 'sine-marker', 'Tone mp3']
+
+    def rows(f, first, n, y0=334):
+        return all(K.text_at(f, 44, y0 + 40 * i, names[first + i], TXT) for i in range(n))
+
+    f = need('po-music')
+    if f:
+        check(rows(f, 0, 4) and f.at(315, 330) != BG and f.at(315, 470) == BG,
+              'Music: four rows of 40 pixels, and the mark at the right edge: the box is the first half of the list')
+        check(f.at(20, 420) == BG, 'Music: the third row, not pressed')
+    f = need('po-music-rowpress')
+    if f:
+        check(f.at(20, 420) == SURF, 'Music: a finger on the third row: it is lit')
+    f = need('po-music-drag')
+    g = need('po-music-rest')
+    if f and g:
+        check(rows(f, 3, 3, 354) and all_bg(f, 12, 308, 313, 320) and f.at(20, 380) == BG,
+              'Music: dragged 100 pixels up: the list followed by the pixel ("bad-24bit" at y 354), cut at its box\'s top, no row lit any more')
+        check(rows(g, 3, 3, 354) and K.text_at(g, 100, 82, 'Stopped', DIM), 'Music: let go at rest: the list stays where it is, nothing plays (a drag is no tap)')
+    f = need('po-music-flung')
+    if f:
+        check(rows(f, 4, 4) and f.at(315, 470) != BG and f.at(315, 330) == BG, 'Music: flung (80 pixels in 80 ms): it ran on to the list\'s end, the last four files in the box')
+    f = need('po-music-last')
+    if f:
+        check(K.text_at(f, 100, 50, 'Tone mp3', TXT, 2), 'Music: the last file tapped where it is now: "Tone mp3" plays')
+    f = need('po-music-btnpress')
+    g = need('po-music-paused')
+    if f and g:
+        check(f.at(136, 228) == lit(0x4a9eff) and g.at(136, 228) == PRI, 'Music: the play button under the finger is lit, and as before when it is lifted')
+        check(K.text_at(f, 100, 50, 'A long tone', TXT, 2) and K.text_at(g, 100, 82, 'Paused', DIM), 'Music: dragged back, "A long tone" tapped and paused')
+
+    # ---- the notifications
+    f = need('po-notes')
+    if f:
+        l1 = K.read_cells(f, 62, 106, 40, SURF)
+        l2 = K.read_cells(f, 62, 124, 28, SURF)
+        age = K.read_cells(f, 236, 124, 11, SURF).strip()
+        check(l1 == 'This is a rather long notification text' and l2 == 'that should go on' and re.fullmatch(r'\d+ s ago', age) is not None,
+              f'notifications: a text longer than its line goes on on the second, broken at a word, its age at the right ("{l1}" / "{l2}" / "{age}"); it ran off the screen')
+        got = [K.read_cells(f, 62, 94 + 62 * i + 12, 20, SURF) for i in range(1, 5)]
+        check(got == ['Note number 4', 'Note number 3', 'Note number 2', 'Note number 1'], f'notifications: under the now-playing card five of the six notes ({got})')
+        check(all_bg(f, 0, 320, 404, 412) and cen(f, 100, 120, 421, 'Clear all', ACC) and f.at(315, 100) != BG,
+              'notifications: the sixth is not drawn under "Clear all" (it was): the notes end at y 404, and the mark at the right edge says there is more')
+    f = need('po-notes-scrolled')
+    if f:
+        got = K.read_cells(f, 62, 356, 20, SURF)
+        check(got == 'Note number 0' and K.text_at(f, 62, 62, 'Paused', DIM) and all_bg(f, 0, 320, 86, 88) and all_bg(f, 0, 320, 404, 412),
+              f'notifications: dragged up: the oldest note is in the box ("{got}"), the now-playing card and "Clear all" stay where they are')
+    f = need('po-notes-press')
+    g = need('po-notes-dismissed')
+    if f and g:
+        check(f.at(14, 185) == lit(0x1a1a24), 'notifications: the note under the finger is lit')
+        got = [K.read_cells(g, 62, 94 + 62 * i + 12, 20, SURF) for i in range(1, 5)]
+        check(got == ['Note number 4', 'Note number 2', 'Note number 1', 'Note number 0'], f'notifications: lifted: that note ("Note number 3") is dismissed, five fit the box ({got})')
+    f = need('po-notes-cleared')
+    if f:
+        check(all_bg(f, 0, 320, 90, 450) and K.text_at(f, 62, 62, 'Paused', DIM), 'notifications: "Clear all": none left, no button, the now-playing card stays')
+
+    # ---- a second of the notifications' ages: eight damage rectangles
+    a, b = ctl('po-notes-sec'), ctl('po-notes-sec-2')
+    if a and b:
+        px = b[1] - a[1]
+        print(f'    one second of five notes\' ages: {px // 2} pixels a commit')
+        check(b[0] - a[0] == 2 and px <= 2 * 4500, f'notifications: two seconds of five ages: {px} pixels in {b[0] - a[0]} commits (the ages alone: /dev/draw keeps eight damage rectangles; with four the rows between them were sent too)')
+    else:
+        check(False, 'notifications: the counters of po-notes-sec are missing')
+
+    # ---- Audiobooks
+    f = need('po-books')
+    if f:
+        got = [K.read_cells(f, 24, 128 + 58 * i, 20, SURF) for i in range(6)]
+        check(got == [f'Book number {i}' for i in range(1, 7)] and f.at(315, 130) != BG, f'Audiobooks: nine books, six in the box, the mark at the right edge ({got})')
+    f = need('po-books-scrolled')
+    if f:
+        check(K.read_cells(f, 24, 430, 20, SURF) == 'Twelve' and K.read_cells(f, 24, 140, 20, SURF) == 'Book number 4' and all_bg(f, 0, 320, 105, 120)
+              and K.text_at(f, 96, 46, 'Audiobooks', TXT, 2),
+              'Audiobooks: the library dragged to its end: "Twelve" is the last row, the rows cut at the box\'s top, the head as it was')
+    f = need('po-books-twelve')
+    if f:
+        check(K.text_at(f, 58, 32, 'Twelve', TXT) and K.text_at(f, 58, 50, 'Chapter 1 of 12', DIM), 'Audiobooks: "Twelve" tapped where it is now: the book opens, 12 chapters')
+    f = need('po-chapters')
+    if f:
+        got = [K.read_cells(f, 24, 92 + 40 * i, 12, BG if i else SURF) for i in range(10)]
+        check(got == [f'{i}  {i} Part' for i in range(1, 11)] and f.at(315, 90) != BG, f'Audiobooks: the chapter list: ten of twelve rows ({got})')
+    f = need('po-chapters-flung')
+    if f:
+        got = [K.read_cells(f, 24, 92 + 40 * i, 12, BG) for i in range(8, 10)]
+        check(got == ['11  11 Part', '12  12 Part'], f'Audiobooks: the chapter list flung: it ran to its end ({got})')
+    f = need('po-chapter-12')
+    if f:
+        check(K.text_at(f, 58, 50, 'Chapter 12 of 12', DIM), 'Audiobooks: the last chapter tapped where it is now: chapter 12 of 12')
+    f = need('po-books-btnpress')
+    if f:
+        check(f.at(130, 288) == lit(0x4a9eff), 'Audiobooks: the play button under the finger is lit')
+
     # ---- Files and the editor
     f = need('po-files-long')
     if f:
