@@ -36,6 +36,45 @@ sh 'flick -d 0 -o 0 &'
 sh 'sleep 2'
 frame po-home
 
+# ---- the Clock: the zone's name under the zone's time
+touch_ tap 266 64
+sh 'sleep 1'
+frame po-clock
+
+# ---- the Clock closed
+key f4
+
+# ---- Files: a long name ends in "..."; the date is the zone's
+touch_ tap 54 268
+sh 'sleep 1'
+touch_ tap 160 444                      # /tmp (the tenth row)
+touch_ tap 160 124                      # books, t, c.py (folders first): t
+sh 'sleep 1'
+frame po-files-long
+touch_ tap 160 84                       # the long-named file: the editor
+sh 'sleep 1'
+frame po-editor-title
+touch_ tap 20 341                       # q typed: unsaved
+touch_ tap "$(etb 1)" 34                # Sel: its message whole
+frame po-editor-sel
+touch_ tap 20 303                       # esc
+# another file sent to the editor while this one is unsaved: a message
+# longer than the toolbar's place, shown in a strip of its own
+sh "plumb -p edit /tmp/c.py; sleep 1"
+frame po-editor-strip
+touch_ swipe 160 2 160 200              # close: asks
+touch_ tap 160 177                      # Discard
+touch_ tap 160 268                      # Editor's tile: a new buffer
+sh 'sleep 1'
+touch_ tap 20 341                       # q
+touch_ tap "$(etb 4)" 34                # Save: "Save as", two buttons
+sh 'sleep 1'
+frame po-editor-saveas
+touch_ tap 248 177                      # Cancel
+touch_ swipe 160 2 160 200
+touch_ tap 160 177                      # Discard
+key f1
+
 # ---- a terminal full of colours: 34 rows of 26 runs are 884 ops, /dev/draw
 # takes 256.  Every row is there; and with the keyboard up (the terminal
 # then has 20 rows) every row and the keyboard

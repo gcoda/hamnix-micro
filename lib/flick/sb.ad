@@ -336,6 +336,72 @@ def op_text(x: int32, y: int32, s: Ptr[uint8], rgb: uint32):
     op_textn(x, y, s, slen(s), rgb)
 
 
+# Where a finger is pressed, in screen pixels (-1: nowhere, or it has moved
+# off and is no tap any more): flick sets it (user/progs/flick.ad, touch),
+# and what can be tapped draws itself pressed while sb_pressed says so, as
+# the home screen's tiles, Files' rows and the keyboard's keys do.  Never
+# in a card's preview.
+sb_px: int32 = -1
+sb_py: int32 = -1
+
+
+def sb_pressed(x: int32, y: int32, w: int32, h: int32) -> uint32:
+    if sb_px < 0 or sb_sc != 0:
+        return 0
+    return cast[uint32](sb_px >= x and sb_px < x + w and sb_py >= y and sb_py < y + h)
+
+
+# A button's colour while it is pressed: a fifth of the way to white.
+def sb_lit(rgb: uint32) -> uint32:
+    r: uint32 = (rgb >> 16) & 255
+    g: uint32 = (rgb >> 8) & 255
+    b: uint32 = rgb & 255
+    r = r + (255 - r) / 5
+    g = g + (255 - g) / 5
+    b = b + (255 - b) / 5
+    return (r << 16) | (g << 8) | b
+
+
+# The colour of the button in the box (x, y, w, h): rgb, lit while pressed.
+def sb_btn(x: int32, y: int32, w: int32, h: int32, rgb: uint32) -> uint32:
+    if sb_pressed(x, y, w, h) != 0:
+        return sb_lit(rgb)
+    return rgb
+
+
+# s cut to at most m characters (m >= 4, the buffer m + 1 or more): what
+# does not fit ends in "..." (a name, a title, a message: the eye must see
+# that there is more).
+def sb_ell(s: Ptr[uint8], m: uint32):
+    if slen(s) <= m:
+        return
+    s[m - 3] = 46
+    s[m - 2] = 46
+    s[m - 1] = 46
+    s[m] = 0
+
+
+# s in at most m characters (60 at the most), cut as sb_ell cuts: one op
+# whatever its length.
+def op_textm(x: int32, y: int32, s: Ptr[uint8], m: uint32, rgb: uint32):
+    n: uint32 = slen(s)
+    if n <= m:
+        op_textn(x, y, s, n, rgb)
+        return
+    t: Array[64, uint8]
+    if m > 60:
+        m = 60
+    i: uint32 = 0
+    while i < m:
+        t[i] = s[i]
+        i = i + 1
+    if m >= 4:
+        t[m - 3] = 46
+        t[m - 2] = 46
+        t[m - 1] = 46
+    op_textn(x, y, &t[0], m, rgb)
+
+
 # Centred in the w pixels from x.
 # The characters of s (UTF-8: a character is a cell on the screen, whatever its bytes).
 def schars(s: Ptr[uint8]) -> uint32:

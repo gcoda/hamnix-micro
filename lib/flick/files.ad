@@ -36,7 +36,9 @@
 # The tables (names, sizes, dates, types) are in flick's heap
 # (lib/flick/fheap.ad), there only while the app is open.
 
-from lib.flick.sb import op_fill, op_filla, op_rfill, op_rfilla, op_text, op_textn, op_textc, op_icon, op_clip, put_u, put_s, slen, sb_sc
+from lib.tz import TzInfo, tz_offset
+from lib.tzsys import tz_system
+from lib.flick.sb import op_fill, op_filla, op_rfill, op_rfilla, op_text, op_textn, op_textc, op_textm, op_icon, op_clip, put_u, put_s, slen, sb_sc
 from lib.plumb import pl_route, pl_send, PL_FILE, PL_EXEC
 from lib.flick.fheap import fh_files_want, fh_ptr, FH_CLIP, clip_set, clip_text, clip_n, clip_kind, clip_clear, CLIP_COPY, CLIP_CUT
 
@@ -254,14 +256,6 @@ def _fail(what: Ptr[uint8]):
     _msg(&t[0], &e[0], 1)
 
 
-# s, at most m characters of it.
-def _textm(x: int32, y: int32, s: Ptr[uint8], m: uint32, rgb: uint32):
-    n: uint32 = slen(s)
-    if n > m:
-        n = m
-    op_textn(x, y, s, n, rgb)
-
-
 def _cmp(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
     i: uint32 = 0
     while a[i] != 0 and _lower(a[i]) == _lower(b[i]):
@@ -348,6 +342,7 @@ def _add(name: Ptr[uint8], n: uint32):
 # The folder fx_path read again.  `keep` the name to show (the folder come
 # back from), or 0.
 def _list(keep: Ptr[uint8]):
+    tz_system(&fx_zone)
     fx_n = 0
     fx_pool = 0
     fx_more = 0
@@ -809,9 +804,15 @@ def _size(out: Ptr[uint8], o: Ptr[uint32], v: uint32):
         put_s(out, o, " MB")
 
 
-# Seconds since 1970 as YYYY-MM-DD HH:MM (days to a date: H. Hinnant's
-# civil_from_days).
+# Seconds since 1970 as YYYY-MM-DD HH:MM in the system's zone, as the bar's
+# clock and `ls -l` show the time (UTC until 2026-12-15: 20:30 beside the
+# bar's 14:30); days to a date: H. Hinnant's civil_from_days.
+fx_zone: TzInfo                     # /dev/timezone as it was when the folder was read (_list)
+
+
 def fx_date(out: Ptr[uint8], o: Ptr[uint32], t: uint32):
+    off: int32 = tz_offset(&fx_zone, cast[int64](t), cast[Ptr[uint32]](0))
+    t = cast[uint32](cast[int64](t) + cast[int64](off))
     days: uint32 = t / 86400
     s: uint32 = t % 86400
     z: uint32 = days + 719468
@@ -868,11 +869,13 @@ def fx_draw(x0: int32, y0: int32, focus: uint32):
     bc: uint32 = FC_SURF
     if fx_down != 0 and fx_dlg == 0 and fx_y0 < FX_HDR and fx_x0 < 44:
         bc = 0x2a2a3c
-    op_rfill(x0 + 6, y0 + 6, 32, 32, 8, bc)
+    # back: a round button with a chevron at the top left, as in Audiobooks
+    # and Messages (a square with an arrow until 2026-12-15)
+    op_rfill(x0 + 6, y0 + 6, 32, 32, 16, bc)
     ac: uint32 = FC_TXT
     if fx_path[1] == 0:
         ac = 0x333344                   # at / there is no back
-    op_icon(x0 + 14, y0 + 14, "arrow-left16", ac)
+    op_icon(x0 + 14, y0 + 14, "chevron-left16", ac)
     n: uint32 = slen(&fx_path[0])
     if n <= 38:
         op_text(x0 + 46, y0 + 8, &fx_path[0], FC_TXT)
@@ -885,7 +888,7 @@ def fx_draw(x0: int32, y0: int32, focus: uint32):
         mc: uint32 = FC_DIM
         if fx_msg_err != 0:
             mc = FC_ACC
-        _textm(x0 + 46, y0 + 25, &fx_msg[0], 38, mc)
+        op_textm(x0 + 46, y0 + 25, &fx_msg[0], 38, mc)
     else:
         o[0] = 0
         put_u(&t[0], &o[0], cast[uint64](fx_n), 1)
@@ -900,7 +903,10 @@ def fx_draw(x0: int32, y0: int32, focus: uint32):
         if fx_dir_ro != 0:
             put_s(&t[0], &o[0], ", read-only")
         op_text(x0 + 46, y0 + 25, &t[0], FC_DIM)
-    op_rfill(x0 + 282, y0 + 6, 32, 32, 8, FC_SURF)
+    mb: uint32 = FC_SURF
+    if fx_down != 0 and fx_dlg == 0 and fx_y0 < FX_HDR and fx_x0 >= 270:
+        mb = 0x2a2a3c                   # pressed, as the back button
+    op_rfill(x0 + 282, y0 + 6, 32, 32, 16, mb)
     op_icon(x0 + 290, y0 + 14, "ellipsis-vertical16", FC_TXT)
     op_fill(x0, y0 + FX_HDR - 1, 320, 1, FC_SURF)
     # the entries
@@ -923,7 +929,7 @@ def fx_draw(x0: int32, y0: int32, focus: uint32):
                 op_rfill(x0 + 4, y + 2, 312, FX_ROW - 4, 8, FC_SURF)
             op_rfill(x0 + 10, y + 6, 28, 28, 7, _tile_of(ty))
             op_icon(x0 + 16, y + 12, _icon_of(ty), _ink_of(ty))
-            _textm(x0 + 48, y + 6, fx_name(u), 44, FC_TXT)
+            op_textm(x0 + 48, y + 6, fx_name(u), 44, FC_TXT)
             _meta(u, &t[0])
             op_text(x0 + 48, y + 22, &t[0], FC_DIM)
         k = k + 1
@@ -996,9 +1002,9 @@ def _draw_dlg(x0: int32, y0: int32):
         h: int32 = 40 + cast[int32](fx_ni) * 36
         op_rfill(x0 + 40, y0 + my, 240, h, 12, FC_BOX)
         if fx_ent >= 0:
-            _textm(x0 + 56, y0 + my + 14, fx_name(cast[uint32](fx_ent)), 34, FC_DIM)
+            op_textm(x0 + 56, y0 + my + 14, fx_name(cast[uint32](fx_ent)), 34, FC_DIM)
         else:
-            _textm(x0 + 56, y0 + my + 14, &fx_path[0], 34, FC_DIM)
+            op_textm(x0 + 56, y0 + my + 14, &fx_path[0], 34, FC_DIM)
         i: uint32 = 0
         while i < fx_ni:
             iy: int32 = y0 + my + 40 + cast[int32](i) * 36
@@ -1016,7 +1022,7 @@ def _draw_dlg(x0: int32, y0: int32):
     if fx_dlg == FD_CONFIRM:
         op_text(x0 + 36, y0 + 66, "Delete", FC_TXT)
         if fx_ent >= 0:
-            _textm(x0 + 36, y0 + 86, fx_name(cast[uint32](fx_ent)), 40, FC_TXT)
+            op_textm(x0 + 36, y0 + 86, fx_name(cast[uint32](fx_ent)), 40, FC_TXT)
         op_text(x0 + 36, y0 + 106, "It cannot be brought back.", FC_DIM)
     else:
         t: Ptr[uint8] = "New folder"

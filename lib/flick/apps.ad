@@ -10,7 +10,7 @@
 #   Clock        the time (the real time once it is set, else the time up)
 #   Calculator   integer arithmetic on 64 bits: + - * / %, tap or type
 
-from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textc, op_textn, op_big, op_bigc, op_bigc_each, op_icon, put_u, put_s, put_hms, slen
+from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textc, op_textn, op_big, op_bigc, op_bigc_each, op_icon, put_u, put_s, put_hms, slen, sb_btn
 from lib.tz import TzInfo
 from lib.tzsys import tz_system_hms
 
@@ -77,6 +77,7 @@ def uptime_s() -> uint64:
 # "HH:MM:SS" of the time of day in the system's zone (/dev/timezone), or ""
 # while the clock is not set; secs[0] the seconds since 1970 (0: not set).
 rt_zone: TzInfo
+rt_abbr: Array[8, uint8]            # the zone's name at that time ("UTC", "CST", "CDT"), as realtime last found it
 
 
 def realtime(out: Ptr[uint8], secs: Ptr[uint64]):
@@ -91,7 +92,12 @@ def realtime(out: Ptr[uint8], secs: Ptr[uint64]):
         i = i + 1
     if v == 0:
         return
-    tz_system_hms(&rt_zone, cast[int64](v), out)
+    ab: Ptr[uint8] = tz_system_hms(&rt_zone, cast[int64](v), out)
+    k: uint32 = 0
+    while k < 7 and ab[k] != 0:
+        rt_abbr[k] = ab[k]
+        k = k + 1
+    rt_abbr[k] = 0
     secs[0] = v
 
 
@@ -214,12 +220,17 @@ def sys_sub(out: Ptr[uint8]):
 # ---- Clock --------------------------------------------------------------------
 ck_txt: Array[16, uint8]
 ck_real: uint32 = 0
+ck_zone: Array[8, uint8]
 
 
 def clk_refresh():
     s: Array[1, uint64]
     realtime(&ck_txt[0], &s[0])
     ck_real = cast[uint32](s[0] != 0)
+    k: uint32 = 0
+    while k < 8:
+        ck_zone[k] = rt_abbr[k]         # (the bar's clock calls realtime too)
+        k = k + 1
     if ck_real == 0:
         o: Array[1, uint32]
         o[0] = 0
@@ -236,7 +247,9 @@ def clk_draw(x0: int32, y0: int32):
     # a digit an op: a second repaints the digits that changed (36 x 78 each)
     op_bigc_each(x0, 320, y0 + 150, 6, &ck_txt[0], AP_TXT)
     if ck_real != 0:
-        op_textc(x0, 320, y0 + 250, "UTC", AP_DIM)
+        # the zone the time is in (until 2026-12-15 this said "UTC" under
+        # the zone's time of day)
+        op_textc(x0, 320, y0 + 250, &ck_zone[0], AP_DIM)
     else:
         op_textc(x0, 320, y0 + 250, "time since start (the clock is not set)", AP_DIM)
         op_textc(x0, 320, y0 + 268, "setdate sets it", AP_DIM)

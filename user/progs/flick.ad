@@ -34,7 +34,7 @@
 #                                  the first N screens spoilt so that
 #                                  /dev/draw refuses them; both for tests)
 
-from lib.flick.sb import sb_reset, sb_buf, sb_n, sb_full, sb_xform, sb_sc, op_clip, op_fill, op_filla, op_rfill, op_rfilla, op_stroke, op_line, op_text, op_textn, op_textc, op_big, op_bigc, op_icon, put_u, put_s, put_hms, slen
+from lib.flick.sb import sb_reset, sb_buf, sb_n, sb_full, sb_xform, sb_sc, sb_px, sb_py, sb_btn, op_clip, op_fill, op_filla, op_rfill, op_rfilla, op_stroke, op_line, op_text, op_textn, op_textc, op_textm, sb_ell, op_big, op_bigc, op_icon, put_u, put_s, put_hms, slen
 from lib.flick.term import term_rows, term_start, term_poll, term_key, term_draw, term_stop, term_reap, term_running, term_lastline, term_feeds, term_type, tm_ofd, tm_status, tm_dirty, tm_pid, tm_req, tm_req_new, term_init, term_use, term_free, term_running_at, TM_MAX, tm_budget
 from lib.flick.osk import osk_init, osk_reset, osk_hit, osk_press, osk_draw, osk_set_down, osk_down, KB_Y
 from lib.flick.music import mu_scan, mu_refresh, mu_draw, mu_tap, mu_key, mu_sub, mu_stop, mu_toggle, mu_next, mu_active, mu_playing, mu_title, mu_note, mu_note_new, mu_yield, mu_open
@@ -305,11 +305,23 @@ def note_del(i: uint32):
 
 
 def notify2(a: Ptr[uint8], b: Ptr[uint8]):
-    o: Array[1, uint32]
-    o[0] = 0
-    put_s(&line[0], &o[0], a)
-    put_s(&line[0], &o[0], b)
-    notify(&line[0])
+    # (bounded: a and b together were written into the 64 bytes of `line`
+    # whatever their length until 2026-12-15, and the editor's message alone
+    # may be 63)
+    t: Array[72, uint8]
+    n: uint32 = 0
+    k: uint32 = 0
+    while a[k] != 0 and n < 71:
+        t[n] = a[k]
+        n = n + 1
+        k = k + 1
+    k = 0
+    while b[k] != 0 and n < 71:
+        t[n] = b[k]
+        n = n + 1
+        k = k + 1
+    t[n] = 0
+    notify(&t[0])
 
 
 # ---- apps -------------------------------------------------------------------------
@@ -718,14 +730,17 @@ def draw_media():
     if bk != 0:
         op_rfill(20, 43, 32, 32, 8, 0x0d9488)
         op_icon(28, 51, "book-headphones16", C_TXT)
-        bk_title(&line[0], 21)
+        bk_title(&line[0], 48)
+        sb_ell(&line[0], 21)            # the buttons begin at x 194 (a book's) and 232
     else:
         op_rfill(20, 43, 32, 32, 8, 0x8b5cf6)
         op_icon(28, 51, "music16", C_TXT)
-        mu_title(&line[0], 26)
+        mu_title(&line[0], 48)
+        sb_ell(&line[0], 27)
     op_text(62, 44, &line[0], C_TXT)
     if bk != 0:
-        bk_chtitle(&line[0], 21)
+        bk_chtitle(&line[0], 48)
+        sb_ell(&line[0], 21)
         op_text(62, 62, &line[0], C_DIM)
     elif mu_playing() != 0:
         op_text(62, 62, "Now playing", C_DIM)

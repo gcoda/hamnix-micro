@@ -634,6 +634,11 @@ without `-a` (since 2026-12-12); there is no switch to show them:
 - **Keys**: up/down choose, Enter or right opens, backspace or left goes
   up, `m` the menu.
 - The listing holds 64 entries (and says how many more there are).
+- Since 2026-12-15: a name longer than the row ends in "..." (44
+  characters); the date is the system zone's time, as the bar's clock and
+  `ls -l` show it (it was UTC: 20:30 beside the bar's 14:30); back is a
+  round button with a chevron, as in Audiobooks and Messages (section 1a),
+  and the menu button shows that it is pressed.
 
 **The editor** edits one file at a time. Its toolbar holds the file's name
 (yellow, with a `*`, while there are unsaved changes; a message for a few
@@ -664,6 +669,13 @@ is selected Copy, Cut, Paste, All, Done.
   Next selects the next match (ignoring case, wrapping round); Repl opens a
   second field: Repl replaces the match and finds the next, All replaces
   every one.
+- **The toolbar's text** (2026-12-15): the name has 23 characters left of
+  the buttons and ends in "..." when it is longer (" (ro)" still shows; the
+  name used to be copied whole into a buffer of 64 bytes, which a longer
+  one overran). A message of up to 23 characters takes the name's place; a
+  longer one ("unsaved changes: save or close first", an error with the
+  kernel's string) is shown whole in a strip over the window's last row
+  for as long as it shows.
 - **Saving**: Save (or Ctrl+S) writes the whole text (create and truncate;
   a device's `ctl` file is written without being created, so editing
   `/dev/power/ctl` and saving sends it a command). A buffer with no name

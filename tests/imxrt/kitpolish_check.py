@@ -58,6 +58,35 @@ def main(fdir, font, shell):
     def cen(f, x, w, y, s, fg):
         return K.text_at(f, K.textc_x(x, w, s), y, s, fg)
 
+    # ---- the Clock
+    f = need('po-clock')
+    if f:
+        check(K.title(f, 'Clock') and cen(f, 0, 320, 270, 'CST', DIM), 'Clock: under the zone\'s time of day the zone\'s name, "CST" (it said "UTC")')
+
+    # ---- Files and the editor
+    f = need('po-files-long')
+    if f:
+        nm = K.read_cells(f, 48, 70, 46, BG)
+        meta = K.read_cells(f, 48, 86, 40, BG)
+        check(nm == 'a-very-long-file-name-that-does-not-fit-o...' and all_bg(f, 312, 320, 64, 100), f'Files: a name longer than the row ends in "..." ("{nm}")')
+        check(meta == '6 B  2026-12-12 14:30', f'Files: the date is the zone\'s time, as the bar\'s clock ("{meta}"; it was UTC, 20:30)')
+    f = need('po-editor-title')
+    if f:
+        t = K.read_cells(f, 6, 28, 24, BAR)
+        check(t == 'a-very-long-file-nam...', f'the editor: a long name in the toolbar ends in "..." a character short of the first button ("{t}")')
+    f = need('po-editor-sel')
+    if f:
+        t = K.read_cells(f, 6, 28, 24, BAR)
+        check(t == 'tap or arrows select', f'the editor: Sel\'s message is whole ("{t}"; it was "selecting: tap or use th")')
+    f = need('po-editor-strip')
+    if f:
+        t = K.read_cells(f, 10, 263, 50, K.c565(0x3a1a24))
+        check(t == 'unsaved changes: save or close first' and K.kb_shown(f), f'the editor: a message longer than the toolbar\'s place is shown whole in a strip above the keyboard ("{t}")')
+    f = need('po-editor-saveas')
+    if f:
+        check(f.at(40, 165) == PRI and f.at(160, 177) == K.c565(0x24243a) and cen(f, 208, 80, 171, 'Cancel', TXT),
+              'the editor: "Save as" has Save and Cancel, nothing between them (an empty button was there)')
+
     # ---- the terminal full of colours
     def scene(tag):
         m = re.search(r'^' + tag + r'\n\s*(\d+)\s+\d+\s+(\d+)', txt, re.M)

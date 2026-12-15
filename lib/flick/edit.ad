@@ -40,7 +40,7 @@
 # only the rows it changed and the cursor (docs/flick-micro.md, section 6d,
 # has the numbers).
 
-from lib.flick.sb import op_fill, op_filla, op_rfill, op_text, op_textn, op_textc, put_u, put_s, slen, sb_sc
+from lib.flick.sb import op_fill, op_filla, op_rfill, op_text, op_textn, op_textc, op_textm, sb_ell, put_u, put_s, slen, sb_sc
 from lib.flick.fheap import fh_ed_want, fh_ptr, FH_ED, clip_set, clip_text, clip_n, CLIP_TEXT
 
 extern def sys_open(path: Ptr[char]) -> int32
@@ -68,6 +68,7 @@ EC_BOX: uint32 = 0x24243a
 ED_MAX: uint32 = 16384              # the most text the editor holds (flick's block: 72 KB at most, GROW_flick)
 ED_TB: int32 = 28                   # the toolbar; the find bar is as tall
 ED_LH: int32 = 13                   # a row of text
+ED_TITLE: uint32 = 23               # characters of the title or a message left of the toolbar's buttons (x 6..144; the first button at 152)
 ED_ROWS: uint32 = 40                # rows the tables below have room for
 ED_TAP: int32 = 14
 ED_LONG: uint64 = 500
@@ -175,14 +176,6 @@ def _fail(what: Ptr[uint8]):
     put_s(&t[0], &o[0], what)
     put_s(&t[0], &o[0], ": ")
     _msg(&t[0], &e[0], 1)
-
-
-# s, at most m characters of it.
-def _textm(x: int32, y: int32, s: Ptr[uint8], m: uint32, rgb: uint32):
-    n: uint32 = slen(s)
-    if n > m:
-        n = m
-    op_textn(x, y, s, n, rgb)
 
 
 def _lower(c: uint32) -> uint32:
@@ -906,7 +899,7 @@ def _btn_tap(i: int32):
         _paste()
     elif i == 1:
         ed_anc = cast[int32](ed_cur)    # a selection begins at the cursor: arrows and taps extend it
-        _msg("selecting: tap or use the arrows", "", 0)
+        _msg("tap or arrows select", "", 0)
     elif i == 2:
         if ed_find == 0:
             ed_find = 1
@@ -922,16 +915,33 @@ def _btn_tap(i: int32):
         ed_save()
 
 
-def _title(out: Ptr[uint8]):
+# The title in at most m characters (out: m + 1 bytes or more, m >= 16): a
+# "*" while there are unsaved changes, the file's name, cut with "..." so
+# that what follows it still shows, " (ro)" for a file that cannot be
+# written.  (Until 2026-12-15 the whole name went into a buffer of 64 or 48
+# bytes: a name longer than that wrote past it.)
+def _title(out: Ptr[uint8], m: uint32):
     o: Array[1, uint32]
     o[0] = 0
     out[0] = 0
     if ed_mod != 0:
         put_s(out, &o[0], "*")
-    if ed_path[0] == 0:
-        put_s(out, &o[0], "untitled")
-    else:
-        put_s(out, &o[0], _base(&ed_path[0]))
+    room: uint32 = m - o[0]
+    if ed_ro != 0:
+        room = room - 5
+    b: Ptr[uint8] = "untitled"
+    if ed_path[0] != 0:
+        b = _base(&ed_path[0])
+    k: uint32 = 0
+    while b[k] != 0 and k < room:
+        out[o[0] + k] = b[k]
+        k = k + 1
+    out[o[0] + k] = 0
+    if b[k] != 0:
+        out[o[0] + k - 3] = 46
+        out[o[0] + k - 2] = 46
+        out[o[0] + k - 1] = 46
+    o[0] = o[0] + k
     if ed_ro != 0:
         put_s(out, &o[0], " (ro)")
 
@@ -985,8 +995,8 @@ def _draw_ask(x0: int32, y0: int32):
     if ed_ask == 1:
         op_text(x0 + 36, y0 + 66, "Save the changes to", EC_WHITE)
         t: Array[48, uint8]
-        _title(&t[0])
-        _textm(x0 + 36, y0 + 86, &t[0], 40, EC_WHITE)
+        _title(&t[0], 40)
+        op_textm(x0 + 36, y0 + 86, &t[0], 40, EC_WHITE)
         op_text(x0 + 36, y0 + 106, "before closing?", EC_DIM)
     else:
         op_text(x0 + 36, y0 + 66, "Save as", EC_WHITE)
@@ -1001,15 +1011,19 @@ def _draw_ask(x0: int32, y0: int32):
             c = EC_ACC
         if ed_btn == 100 + i:
             c = 0x6ab0ff
-        op_rfill(x0 + bx, y0 + 140, 80, 34, 8, c)
         l: Ptr[uint8] = "Save"
         if i == 1:
             l = "Discard"
-            if ed_ask == 2:
-                l = ""
         elif i == 2:
             l = "Cancel"
-        op_textc(x0 + bx, 80, y0 + 151, l, EC_WHITE)
+        if i == 1 and ed_ask == 2:
+            # "Save as" has no Discard: nothing where it would be (two empty
+            # ops: the list keeps its length)
+            op_fill(0, 0, 0, 0, EC_BG)
+            op_fill(0, 0, 0, 0, EC_BG)
+        else:
+            op_rfill(x0 + bx, y0 + 140, 80, 34, 8, c)
+            op_textc(x0 + bx, 80, y0 + 151, l, EC_WHITE)
         i = i + 1
 
 
@@ -1019,17 +1033,17 @@ def ed_draw(x0: int32, y0: int32, focus: uint32, h: int32):
     t: Array[64, uint8]
     # the toolbar: always 1 + 1 + 5 x 2 ops
     op_fill(x0, y0, 320, ED_TB, EC_BAR)
-    if ed_msg[0] != 0:
+    if ed_msg[0] != 0 and slen(&ed_msg[0]) <= ED_TITLE:
         mc: uint32 = EC_DIM
         if ed_msg_err != 0:
             mc = EC_ACC
-        _textm(x0 + 6, y0 + 8, &ed_msg[0], 24, mc)
+        op_textm(x0 + 6, y0 + 8, &ed_msg[0], ED_TITLE, mc)
     else:
-        _title(&t[0])
+        _title(&t[0], ED_TITLE)
         tc: uint32 = EC_WHITE
         if ed_mod != 0:
             tc = 0xfacc15
-        _textm(x0 + 6, y0 + 8, &t[0], 24, tc)
+        op_textm(x0 + 6, y0 + 8, &t[0], ED_TITLE, tc)
     i: int32 = 0
     while i < 5:
         c: uint32 = EC_SURF
@@ -1141,6 +1155,17 @@ def ed_draw(x0: int32, y0: int32, focus: uint32, h: int32):
         else:
             op_fill(0, 0, 0, 0, EC_BG)
         r = r + 1
+    # a message too long for the toolbar: a strip over the window's last
+    # row for as long as it shows (always two ops)
+    if ed_msg[0] != 0 and slen(&ed_msg[0]) > ED_TITLE and sb_sc == 0:
+        sc: uint32 = EC_BOX
+        if ed_msg_err != 0:
+            sc = 0x3a1a24
+        op_rfill(x0 + 4, y0 + h - 24, 312, 22, 6, sc)
+        op_textm(x0 + 10, y0 + h - 19, &ed_msg[0], 50, EC_WHITE)
+    else:
+        op_fill(0, 0, 0, 0, EC_BG)
+        op_fill(0, 0, 0, 0, EC_BG)
     if ed_ask != 0:
         _draw_ask(x0, y0)
     if sb_sc != 0:
@@ -1149,7 +1174,7 @@ def ed_draw(x0: int32, y0: int32, focus: uint32, h: int32):
 
 # The card's line in the switcher.
 def ed_sub(out: Ptr[uint8]):
-    _title(out)
+    _title(out, 40)
 
 
 # ---- touch ---------------------------------------------------------------------
