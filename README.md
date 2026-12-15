@@ -148,6 +148,7 @@ the untested parts.
 | [`docs/boards/teensy41.md`](docs/boards/teensy41.md) | the Teensy 4.1: flashing, first power-up, bring-up checklist, memory |
 | [`docs/display-input.md`](docs/display-input.md) | frame buffer, e-paper driver model, text screen, keyboard scanner, key map (emulated hardware only) |
 | [`docs/audio.md`](docs/audio.md) | a design note for an audio path (no implementation) |
+| [`docs/phone.md`](docs/phone.md) | the phone: `phoned` and its files (`/phone`), calls and text messages, `phone` and `sms`, flick's Phone and Messages; built against an emulated modem (no modem yet) |
 | [`docs/history.md`](docs/history.md) | what each milestone added, as written at the time |
 
 How Adder code, assembly and C call each other on this target is

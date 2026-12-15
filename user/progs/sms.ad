@@ -1,0 +1,232 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- sms: text messages from the shell (docs/phone.md).
+#
+#   sms                   the messages: "ID  <  +15551234567  text" (< came in,
+#                         * and not read yet; > sent, ... waits, ! failed)
+#   sms NUMBER TEXT...    send; waits until the network took it ("sent") or
+#                         refused it, a minute at most; status 1 if not sent
+#   sms NUMBER            the same, the text from the standard input (a text
+#                         longer than a command's arguments may be: cat letter | sms N)
+#   sms -q NUMBER TEXT... send and do not wait
+#   sms -r ID             mark as read        sms -d ID    delete
+#
+# The text is the arguments joined with blanks; \n in it is a new line.
+from lib.phone.client import ph_mount, ph_write, ph_err
+
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_get_jiffies() -> uint64
+
+b: Array[1024, uint8]
+ob: Array[1100, uint8]
+m: Array[900, uint8]
+
+
+@noinline
+def slen(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+@noinline
+def say(fd: int32, s: Ptr[uint8]):
+    sys_write(fd, s, cast[uint64](slen(s)))
+
+
+@noinline
+def die(s: Ptr[uint8]) -> int32:
+    say(2, "sms: ")
+    say(2, s)
+    say(2, "\n")
+    return 1
+
+
+# One line of the log (in m, n bytes) as "ID * < NUMBER  TEXT"; a deleted one
+# is left out.
+def show(n: uint32):
+    if n < 21 or m[7] == 100:
+        return
+    o: uint32 = 0
+    i: uint32 = 0
+    while i < 6 and m[i] == 48:
+        i = i + 1                       # the ID without its leading zeros
+    while i < 6:
+        ob[o] = m[i]
+        o = o + 1
+        i = i + 1
+    f: uint8 = m[7]
+    ob[o] = 32
+    ob[o + 1] = 32
+    if f == 117:
+        ob[o + 1] = 42                  # * not read yet
+    k: uint8 = 60                       # < came in
+    if f == 115:
+        k = 62                          # > sent
+    elif f == 113:
+        k = 46                          # . waits to be sent
+    elif f == 102:
+        k = 33                          # ! was not sent
+    ob[o + 2] = k
+    ob[o + 3] = 32
+    o = o + 4
+    i = 20                              # past the time
+    while i < n and o < 1090:
+        ob[o] = m[i]
+        o = o + 1
+        i = i + 1
+    ob[o] = 10
+    sys_write(1, &ob[0], cast[uint64](o + 1))
+
+
+# The log, a line a message.
+def list() -> int32:
+    fd: int32 = sys_open_mode("/phone/sms/log", 0)
+    if fd < 0:
+        return die("cannot read /phone/sms/log")
+    n: uint32 = 0
+    while True:
+        r: int64 = sys_read(fd, &b[0], 1024)
+        if r <= 0:
+            break
+        i: uint32 = 0
+        while i < cast[uint32](r):
+            c: uint8 = b[i]
+            i = i + 1
+            if c == 10:
+                show(n)
+                n = 0
+            elif n < 899:
+                m[n] = c
+                n = n + 1
+    sys_close(fd)
+    return 0
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    if ph_mount() < 0:
+        return die(&ph_err[0])
+    if argc < 2:
+        return list()
+    a: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+    first: int32 = 1
+    quiet: uint32 = 0
+    if a[0] == 45:
+        if (a[1] == 114 or a[1] == 100) and a[2] == 0 and argc == 3:
+            o: uint32 = 0
+            w: Ptr[uint8] = "read "
+            if a[1] == 100:
+                w = "delete "
+            while w[o] != 0:
+                m[o] = w[o]
+                o = o + 1
+            s: Ptr[uint8] = cast[Ptr[uint8]](argv[2])
+            k: uint32 = 0
+            while s[k] != 0 and o < 60:
+                m[o] = s[k]
+                o = o + 1
+                k = k + 1
+            if ph_write("/phone/sms/ctl", &m[0], o) < 0:
+                return die(&ph_err[0])
+            return 0
+        if a[1] == 113 and a[2] == 0:
+            quiet = 1
+            first = 2
+        else:
+            say(2, "usage: sms [[-q] NUMBER [TEXT...] | -r ID | -d ID]\n")
+            return 2
+    if first >= argc:
+        say(2, "usage: sms [[-q] NUMBER [TEXT...] | -r ID | -d ID]\n")
+        return 2
+    # "to NUMBER\nTEXT"
+    n: uint32 = 0
+    m[0] = 116
+    m[1] = 111
+    m[2] = 32
+    n = 3
+    s2: Ptr[uint8] = cast[Ptr[uint8]](argv[first])
+    k2: uint32 = 0
+    while s2[k2] != 0 and n < 40:
+        m[n] = s2[k2]
+        n = n + 1
+        k2 = k2 + 1
+    m[n] = 10
+    n = n + 1
+    i: int32 = first + 1
+    while i < argc:
+        s3: Ptr[uint8] = cast[Ptr[uint8]](argv[i])
+        if i > first + 1 and n < 890:
+            m[n] = 32
+            n = n + 1
+        k3: uint32 = 0
+        while s3[k3] != 0 and n < 890:
+            if s3[k3] == 92 and s3[k3 + 1] == 110:
+                m[n] = 10
+                k3 = k3 + 1
+            else:
+                m[n] = s3[k3]
+            n = n + 1
+            k3 = k3 + 1
+        i = i + 1
+    if first + 1 >= argc:
+        # no text among the arguments: the standard input, as it is
+        while n < 890:
+            rr: int64 = sys_read(0, &m[n], cast[uint64](890 - n))
+            if rr <= 0:
+                break
+            n = n + cast[uint32](rr)
+    # the event file is opened before the message is written: its outcome
+    # is one of the events that follow
+    ev: int32 = sys_open_mode("/phone/event", 0)
+    if ph_write("/phone/sms/send", &m[0], n) < 0:
+        return die(&ph_err[0])
+    if quiet != 0 or ev < 0:
+        return 0
+    id: Array[12, uint8]
+    id[0] = 0
+    t0: uint64 = sys_get_jiffies()
+    while sys_get_jiffies() - t0 < 9000:
+        r: int64 = sys_read(ev, &b[0], 200)
+        if r <= 0:
+            break
+        b[r] = 0
+        # "sms queued ID NUMBER" names our message; then "sms sent ID" or "sms failed ID WHY"
+        if b[0] != 115 or b[1] != 109 or b[2] != 115 or b[3] != 32:
+            continue
+        p: uint32 = 4
+        while b[p] != 0 and b[p] != 32:
+            p = p + 1
+        q: uint32 = p + 1
+        j: uint32 = 0
+        w2: Array[12, uint8]
+        while b[q] >= 48 and b[q] <= 57 and j < 11:
+            w2[j] = b[q]
+            j = j + 1
+            q = q + 1
+        w2[j] = 0
+        if b[4] == 113 and id[0] == 0:
+            j = 0
+            while w2[j] != 0:
+                id[j] = w2[j]
+                j = j + 1
+            id[j] = 0
+            continue
+        j = 0
+        while id[j] != 0 and id[j] == w2[j]:
+            j = j + 1
+        if id[0] == 0 or id[j] != w2[j]:
+            continue
+        if b[4] == 115:
+            say(1, "sent\n")
+            return 0
+        if b[4] == 102:
+            say(2, "sms: not sent: ")
+            if b[q] == 32:
+                q = q + 1
+            say(2, &b[q])
+            return 1
+    return die("no word of the message yet (sms shows what became of it)")

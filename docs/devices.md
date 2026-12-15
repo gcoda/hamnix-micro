@@ -20,7 +20,7 @@ Hamnix Micro's.
 
 ```
 hamsh$ ls /dev
-console  null  zero  consctl  power  i2c  mux  wctl  plumb  model  sht4x  gpio  eia1  screen  keys
+console  null  zero  consctl  power  i2c  mux  wctl  plumb  model  sht4x  gpio  eia1  eia2  screen  keys
 hamsh$ cat /dev/sht4x/temperature
 24.998
 hamsh$ echo 1 > /dev/gpio/2
@@ -41,6 +41,7 @@ exist depends on the board, below.)
 | `/mnt/plumb/rules`, `send`, `edit`, `music`, `run`, `files` (`#c/plumb`, bound there at boot) | the plumber's rules; a port's waiting message | the rules; `PORT TEXT` to `send` ([`handbook.md`](handbook.md) 12b) |
 | `/dev/mux/export`, `/dev/mux/pc` | bytes of 9P | bytes of 9P. Milestone 8: the two 9P channels of a console line shared with `tools/hmterm.py` on a PC ([`9p.md`](9p.md), "The console line shared"): `exportfs /dev/mux/export &` serves the device's tree to the PC; `/dev/mux/pc` leads to the PC's server and is posted as `/srv/pc` while a directory is shared. Both fail with an I/O error while no tool is attached |
 | `/dev/eia1` | bytes that arrived on the second serial port (waits; 0 after 5 s of silence) | bytes to send. For 9P to another machine: `srv /dev/eia1 pc` ([`9p.md`](9p.md)) |
+| `/dev/eia2` | the same, a third serial port (the QEMU boards' UART3; since 2026-12-14) | bytes to send. The modem's line: `phoned` opens it ([`phone.md`](phone.md)); in the tests an emulated modem is at its other end |
 | `/dev/power/ctl` | the idle and wake-up counters, the CPU clock and its governor, the board's readbacks and current estimate (the text of `/proc/power`; [`power.md`](power.md)) | `tickless 0\|1`, `cpu auto`, `cpu MHZ`, `cpu floor MHZ`; Teensy `wait 0\|1`; Feather `dcdc 0\|1`, `hfxo auto\|on\|off` |
 | `/dev/i2c/0/ctl` | `addr 44 count 6`, then the result of the last transfer: `ok`, `nack`, or the bytes read in hexadecimal | `w ADDR BYTE...` write bytes; `r ADDR COUNT` read 1..32 bytes; `addr ADDR` and `count COUNT` set what `data` uses. Addresses and bytes are hexadecimal, counts decimal |
 | `/dev/i2c/0/data` | one I2C read of `count` bytes from the current address (binary) | one I2C write of the bytes to it |
@@ -108,7 +109,7 @@ there and behave as in milestone 4 (Hamnix's `date` reads
 | `sht4x/*` | | Sensirion's C driver against the emulated sensor | | |
 | `consctl` | yes | | | |
 | `gpio/*` | | eight emulated pins, `0`-`1` and `2`-`3` wired together | **the real pins**: `red`, `blue`, `button`, and 21 pins by nRF number (below) | |
-| `eia1` | | UART2 of the machine | | |
+| `eia1`, `eia2` | | UART2 and UART3 of the machine | | |
 | `screen/*`, `keys` | | the fake e-paper panel and the key matrix model | | |
 | `flash`, `flashctl` | | a chip model in 1 MB of RAM | the 2 MB chip on QSPI (run on the chip: [`flash.md`](flash.md)) | |
 | `gpioev/*` | | the eight emulated pins | the 21 header pins and `button` (GPIOTE port event) | |

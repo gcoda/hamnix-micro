@@ -140,11 +140,13 @@ SRC_AD := $(wildcard drivers/display/*.c kernel/*.ad kernel/*/*.ad mm/*.ad fs/*.
 #   user/hamnix/NAME.ad   came from Hamnix (docs/PROVENANCE.md)
 # Per program: STACK_NAME (bytes of stack, default 8192) and HEAP_NAME
 # (bytes of heap for sys_mmap, default 0).
-PROGS_OWN    := hello help ptest crel halt regprobe sleep setdate suspend idlestat keypress exportfs srv notetest mkflashfs mkhmfs fsck uptime uname cmp thrtest p9test cpu trace plumb rmdir chmod usertest adderc
+PROGS_OWN    := hello help ptest crel halt regprobe sleep setdate suspend idlestat keypress exportfs srv notetest mkflashfs mkhmfs fsck uptime uname cmp thrtest p9test cpu trace plumb rmdir chmod usertest adderc phoned phone sms
 HEAP_ptest   := 8192
 HEAP_thrtest := 8192
 HEAP_p9test  := 8192
 HEAP_adct_files := 8192
+# phoned (docs/phone.md): its deepest path uses 1.1 KB of stack
+STACK_phoned := 4096
 PROGS_HAMNIX := echo cat ls cp rm mkdir wc head grep hamsh mv touch tail sort uniq tr date df free ps kill od tee cut seq vi p9srv_demo
 STACK_hamsh  ?= 65536
 # adderc, the compiler on the device (docs/onboard-compiler.md): 1 MB of .bss;

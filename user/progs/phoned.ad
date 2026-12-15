@@ -1,0 +1,1413 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- phoned [-d DEVICE] [-s DIRECTORY] [-p POLL_MS] [-a]: the phone, a
+# file server in user space as netd is the network's (docs/phone.md).
+#
+# phoned owns the modem's serial line (DEVICE, /dev/eia2 if not given), runs
+# the AT state machine on it (lib/phone/at.ad), and serves, posted as
+# /srv/phone and mounted at /phone:
+#
+#   /phone/ctl        write: dial N, answer, hangup, power on|off, mute on|off,
+#                     speaker on|off, dtmf KEYS, ussd CODE, pin CODE; a write
+#                     that cannot be done fails with the reason.  read: that list
+#   /phone/status     the modem, the SIM, registration, operator, signal,
+#                     VoLTE, battery: a "key value" line each
+#   /phone/call       the call now: state, number, dir, secs, mute, speaker
+#   /phone/event      a read waits until something happens and gives its line:
+#                     "call ringing +1555...", "sms in 12 +1555...", "status" ...
+#   /phone/log        the calls made, taken and missed: "TIME KIND NUMBER SECONDS"
+#   /phone/sms/log    every message: "ID FLAG TIME NUMBER TEXT" a line
+#   /phone/sms/send   write "to NUMBER\nTEXT": the message is queued and sent
+#   /phone/sms/ctl    write: read ID, seen NUMBER, delete ID, forget NUMBER
+#
+# The messages and the call log are files, sms.log and calls.log, in
+# DIRECTORY: /n/card/phone when the card's file system is mounted there, else
+# /home/phone (the card's /sd/home where there is a card): they are there
+# after a restart.  A message that waits to be sent is a line of sms.log
+# with the flag q: it is sent after a restart too.
+#
+# The main loop waits on nothing.  The serial line's read does wait, so a
+# second thread (rd_thread) reads it and hands the bytes over with a
+# semaphore, as netd's does its frames; the 9P connection is polled, and an
+# idle round ends in yield, which the kernel turns into a wait for the next
+# 9P request or semaphore release (250 ms at most: the timers' grain).
+
+from lib.thread import thr_start, semacquire, semrelease
+from lib.phone.at import at_init, at_rx, at_step, at_tx, at_txn, at_err, at_dial, at_answer, at_hangup, at_power, at_mute, at_speaker, at_dtmf, at_ussd, at_pin, at_sms_send, at_sms_busy, at_sms_done, at_status, at_call, at_call_state, at_call_number, at_poll_ms, at_concat_ms, at_vendor_audio, at_sms_first, at_sms_incomplete, at_send_err, at_ussd_text, at_unknown, at_resyncs, at_timeouts, ce_kind, ce_number, ce_secs, ce_began, AT_EV_STATUS, AT_EV_CALL, AT_EV_CALLEND, AT_EV_SMS_PART, AT_EV_SMS_END, AT_EV_SENT, AT_EV_SENDFAIL, AT_EV_USSD
+from lib.phone.pdu import pd_number, pd_text, pd_textn, pd_time, pdu_plan
+
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_create(path: Ptr[uint8], flags: uint32, mode: uint32) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_mkdir(path: Ptr[uint8]) -> int32
+extern def sys_stat_p9(path: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64) -> int64
+extern def sys_yield() -> int32
+extern def sys_sleep_ms(ms: uint64) -> int32
+extern def sys_get_jiffies() -> uint64
+extern def sys_socketpair(domain: int32, type: int32, protocol: int32, sv: Ptr[int32]) -> int32
+extern def sys_srv_post(name: Ptr[uint8], srvfd: int32) -> int32
+extern def sys_remove(path: Ptr[uint8]) -> int32
+extern def sys_exit(code: uint64)
+extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
+
+# the files
+Q_ROOT: uint32 = 1
+Q_CTL: uint32 = 2
+Q_STATUS: uint32 = 3
+Q_CALL: uint32 = 4
+Q_EVENT: uint32 = 5
+Q_LOG: uint32 = 6
+Q_SMS: uint32 = 7
+Q_SCTL: uint32 = 8
+Q_SLOG: uint32 = 9
+Q_SEND: uint32 = 10
+
+SMS_MAX: uint32 = 700               # a message written to send: its text, bytes of UTF-8
+OUTQ: uint32 = 8                    # messages that wait to be sent
+NFID: uint32 = 24
+NPEND: uint32 = 4                   # reads of event that wait
+EV_N: uint32 = 8                    # events kept for a reader that is behind
+EV_LEN: uint32 = 96
+
+dev: Array[64, uint8]
+dir: Array[64, uint8]
+sms_path: Array[80, uint8]
+call_path: Array[80, uint8]
+mfd: int32 = -1
+
+# the reader thread
+rd_buf: Array[256, uint8]
+rd_len: uint32 = 0
+rd_full: int32 = 0
+rd_free: int32 = 1
+rd_gone: uint32 = 0
+rd_stack: Array[1280, uint8]
+
+# 9P
+p9fd: int32 = -1
+p9in: Array[1060, uint8]
+p9have: uint32 = 0
+p9out: Array[1060, uint8]
+msize: uint32 = 1048
+fid_n: Array[24, uint32]
+fid_q: Array[24, uint32]
+fid_use: Array[24, uint8]
+fid_seq: Array[24, uint32]          # event: the next event this fid gets
+pend_use: Array[4, uint8]
+pend_tag: Array[4, uint32]
+pend_fi: Array[4, uint32]
+pend_cnt: Array[4, uint32]
+tb: Array[1024, uint8]              # a text or a directory being read
+tbn: uint32 = 0
+snap: Array[640, uint8]             # ... as it was at this fid's read at offset 0
+snapn: uint32 = 0
+snapfid: int32 = -1
+fb: Array[600, uint8]               # a piece of a file
+
+ev_txt: Array[768, uint8]           # EV_N lines of EV_LEN
+ev_seq: uint32 = 0                  # events posted so far
+
+# the stores
+sms_size: uint64 = 0
+call_size: uint64 = 0
+next_id: uint32 = 1
+unread: uint32 = 0
+outq_id: Array[8, uint32]
+outq_off: Array[8, uint64]
+outq_n: uint32 = 0
+po_id: uint32 = 0                  # the message at the modem now
+po_off: uint64 = 0
+po_num: Array[40, uint8]
+po_text: Array[704, uint8]
+in_open: uint32 = 0                 # a message is being written to sms.log
+in_id: uint32 = 0
+in_num: Array[40, uint8]
+in_head: Array[48, uint8]           # its first characters, for the notification
+in_off: uint64 = 0                  # ... where its line begins
+in_bad: uint32 = 0                  # ... and a piece of it could not be written
+store_bad: uint32 = 0               # the stores cannot be written: said once
+need_nl: uint32 = 0                 # sms.log ends in a piece of a line (a write failed): a newline first
+rf_fd: int32 = -1                   # a store open for reading (the one read last)
+rf_path: uint64 = 0
+now: uint64 = 0
+
+
+@noinline
+def slen(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+@noinline
+def cpy(d: Ptr[uint8], s: Ptr[uint8], n: uint32):
+    i: uint32 = 0
+    while i < n:
+        d[i] = s[i]
+        i = i + 1
+
+
+@noinline
+def say(s: Ptr[uint8]):
+    sys_write(2, s, cast[uint64](slen(s)))
+
+
+@noinline
+def put(b: Ptr[uint8], o: Ptr[uint32], cap: uint32, s: Ptr[uint8]):
+    i: uint32 = 0
+    while s[i] != 0 and o[0] + 1 < cap:
+        b[o[0]] = s[i]
+        o[0] = o[0] + 1
+        i = i + 1
+    b[o[0]] = 0
+
+
+# v in decimal, at least w digits.
+@noinline
+def putu(b: Ptr[uint8], o: Ptr[uint32], cap: uint32, v: uint64, w: uint32):
+    t: Array[24, uint8]
+    k: uint32 = 0
+    while v != 0 or k < w or k == 0:
+        t[k] = cast[uint8](48 + v % 10)
+        v = v / 10
+        k = k + 1
+    while k > 0 and o[0] + 1 < cap:
+        k = k - 1
+        b[o[0]] = t[k]
+        o[0] = o[0] + 1
+    b[o[0]] = 0
+
+
+def l16(p: Ptr[uint8]) -> uint32:
+    return cast[uint32](p[0]) | (cast[uint32](p[1]) << 8)
+
+
+def l32(p: Ptr[uint8]) -> uint32:
+    return cast[uint32](p[0]) | (cast[uint32](p[1]) << 8) | (cast[uint32](p[2]) << 16) | (cast[uint32](p[3]) << 24)
+
+
+def s16(p: Ptr[uint8], v: uint32):
+    p[0] = cast[uint8](v)
+    p[1] = cast[uint8](v >> 8)
+
+
+def s32(p: Ptr[uint8], v: uint32):
+    p[0] = cast[uint8](v)
+    p[1] = cast[uint8](v >> 8)
+    p[2] = cast[uint8](v >> 16)
+    p[3] = cast[uint8](v >> 24)
+
+
+# Does s begin with the word w (then a blank, a newline or the end)?
+@noinline
+def word(s: Ptr[uint8], w: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while w[i] != 0:
+        if s[i] != w[i]:
+            return 0
+        i = i + 1
+    return cast[uint32](s[i] == 0 or s[i] == 32 or s[i] == 10)
+
+
+def num(s: Ptr[uint8], i: Ptr[uint32]) -> uint64:
+    v: uint64 = 0
+    while s[i[0]] >= 48 and s[i[0]] <= 57:
+        v = v * 10 + cast[uint64](s[i[0]] - 48)
+        i[0] = i[0] + 1
+    return v
+
+
+# Seconds since 1970 by the system's clock; 0 while it is not set.
+def wall() -> uint64:
+    t: Array[32, uint8]
+    fd: int32 = sys_open("/dev/time")
+    if fd < 0:
+        return 0
+    n: int64 = sys_read(fd, &t[0], 31)
+    sys_close(fd)
+    if n <= 0:
+        return 0
+    t[n] = 0
+    i: Array[1, uint32]
+    i[0] = 0
+    return num(&t[0], &i[0])
+
+
+# ---- events ----------------------------------------------------------------------
+@noinline
+def event(a: Ptr[uint8], b: Ptr[uint8], c: Ptr[uint8]):
+    e: Ptr[uint8] = &ev_txt[(ev_seq % EV_N) * EV_LEN]
+    o: Array[1, uint32]
+    o[0] = 0
+    put(e, &o[0], EV_LEN - 1, a)
+    if b[0] != 0:
+        put(e, &o[0], EV_LEN - 1, " ")
+        put(e, &o[0], EV_LEN - 1, b)
+    if c[0] != 0:
+        put(e, &o[0], EV_LEN - 1, " ")
+        put(e, &o[0], EV_LEN - 1, c)
+    e[o[0]] = 10
+    e[o[0] + 1] = 0
+    ev_seq = ev_seq + 1
+
+
+# A notification for whoever shows them (flick, through the plumber's port).
+@noinline
+def notify(a: Ptr[uint8], b: Ptr[uint8], c: Ptr[uint8]):
+    m: Array[160, uint8]
+    o: Array[1, uint32]
+    o[0] = 0
+    put(&m[0], &o[0], 160, "notify ")
+    put(&m[0], &o[0], 160, a)
+    put(&m[0], &o[0], 160, b)
+    put(&m[0], &o[0], 160, c)
+    fd: int32 = sys_open_mode("/mnt/plumb/send", 1)
+    if fd < 0:
+        return
+    sys_write(fd, &m[0], cast[uint64](o[0]))
+    sys_close(fd)
+
+
+# ---- the stores -------------------------------------------------------------------
+def store_fail(what: Ptr[uint8]):
+    if store_bad == 0:
+        e: Array[64, uint8]
+        e[0] = 0
+        sys_errstr(&e[0], 64)
+        e[63] = 0
+        say("phoned: cannot write ")
+        say(what)
+        say(" (")
+        say(&e[0])
+        say("): messages and calls are not kept as they should be\n")
+    store_bad = 1
+
+
+# The store open for reading is closed: before every write (the card's FAT
+# opens a file one way at a time, and a file that grew is opened anew).
+def rf_drop():
+    if rf_fd >= 0:
+        sys_close(rf_fd)
+    rf_fd = -1
+
+
+# n bytes at the end of the file path (made if it is not there): 0, or -1.
+@noinline
+def f_append(path: Ptr[uint8], b: Ptr[uint8], n: uint32) -> int32:
+    rf_drop()
+    fd: int32 = sys_open_mode(path, 1 | 128)
+    if fd < 0:
+        fd = sys_create(path, 0, 0)
+        if fd < 0:
+            store_fail(path)
+            return -1
+    r: int64 = sys_write(fd, b, cast[uint64](n))
+    sys_close(fd)
+    if r != cast[int64](n):
+        store_fail(path)
+        return -1
+    return 0
+
+
+@noinline
+def f_read(path: Ptr[uint8], off: uint64, b: Ptr[uint8], n: uint32) -> uint32:
+    if rf_fd < 0 or rf_path != cast[uint64](path):
+        rf_drop()
+        rf_fd = sys_open_mode(path, 0)
+        rf_path = cast[uint64](path)
+        if rf_fd < 0:
+            return 0
+    sys_lseek(rf_fd, cast[int64](off), 0)
+    r: int64 = sys_read(rf_fd, b, cast[uint64](n))
+    if r < 0:
+        rf_drop()
+        return 0
+    return cast[uint32](r)
+
+
+# One byte of the file changed in place (a message's flag).
+@noinline
+def f_poke(path: Ptr[uint8], off: uint64, c: uint8) -> int32:
+    rf_drop()
+    fd: int32 = sys_open_mode(path, 1)   # (for writing alone: the card's FAT opens a file one way)
+    if fd < 0:
+        store_fail(path)
+        return -1
+    b: Array[1, uint8]
+    b[0] = c
+    sys_lseek(fd, cast[int64](off), 0)
+    r: int64 = sys_write(fd, &b[0], 1)
+    sys_close(fd)
+    if r != 1:
+        store_fail(path)
+        return -1
+    return 0
+
+
+# A new line of sms.log is about to be written: the piece of a line that a
+# failed write left gets its end first.
+def line_start():
+    if need_nl != 0:
+        nl: Array[1, uint8]
+        nl[0] = 10
+        if f_append(&sms_path[0], &nl[0], 1) == 0:
+            sms_size = sms_size + 1
+            need_nl = 0
+
+
+# Text into a line of sms.log: a newline as \n, a backslash as \\, other
+# control characters as blanks.  The length written.
+@noinline
+def esc(d: Ptr[uint8], cap: uint32, s: Ptr[uint8], n: uint32) -> uint32:
+    o: uint32 = 0
+    i: uint32 = 0
+    while i < n and o + 2 < cap:
+        c: uint8 = s[i]
+        if c == 10:
+            d[o] = 92
+            d[o + 1] = 110
+            o = o + 2
+        elif c == 92:
+            d[o] = 92
+            d[o + 1] = 92
+            o = o + 2
+        elif c == 13:
+            o = o
+        elif c < 32:
+            d[o] = 32
+            o = o + 1
+        else:
+            d[o] = c
+            o = o + 1
+        i = i + 1
+    return o
+
+
+# The line "ID FLAG TIME NUMBER " that begins a message.
+@noinline
+def head(b: Ptr[uint8], cap: uint32, id: uint32, flag: uint8, t: uint64, number: Ptr[uint8]) -> uint32:
+    o: Array[1, uint32]
+    o[0] = 0
+    putu(b, &o[0], cap, cast[uint64](id % 1000000), 6)
+    b[o[0]] = 32
+    b[o[0] + 1] = flag
+    b[o[0] + 2] = 32
+    o[0] = o[0] + 3
+    putu(b, &o[0], cap, t, 10)
+    put(b, &o[0], cap, " ")
+    put(b, &o[0], cap, number)
+    put(b, &o[0], cap, " ")
+    return o[0]
+
+
+# sms.log is read through at the start: the next ID, the messages that still
+# wait to be sent, and a last line that was cut (its flag becomes d, and it
+# gets its end: the modem still has that message and gives it again).
+def sms_scan():
+    off: uint64 = 0
+    ls: uint64 = 0                  # where the line being read began
+    col: uint32 = 0
+    id: uint32 = 0
+    flag: uint8 = 0
+    sms_size = 0
+    next_id = 1
+    unread = 0
+    outq_n = 0
+    while True:
+        n: uint32 = f_read(&sms_path[0], off, &fb[0], 512)
+        if n == 0:
+            break
+        i: uint32 = 0
+        while i < n:
+            c: uint8 = fb[i]
+            if c == 10:
+                if col >= 8:
+                    if id >= next_id:
+                        next_id = id + 1
+                    if flag == 113 and outq_n < OUTQ:
+                        outq_id[outq_n] = id
+                        outq_off[outq_n] = ls
+                        outq_n = outq_n + 1
+                    elif flag == 113:
+                        f_poke(&sms_path[0], ls + 7, 102)       # more than the queue holds: failed
+                    if flag == 117:
+                        unread = unread + 1
+                col = 0
+                id = 0
+                ls = off + cast[uint64](i) + 1
+            else:
+                if col < 6 and c >= 48 and c <= 57:
+                    id = id * 10 + cast[uint32](c - 48)
+                elif col == 7:
+                    flag = c
+                col = col + 1
+            i = i + 1
+        off = off + cast[uint64](n)
+    sms_size = off
+    if col != 0:
+        if col >= 8:
+            f_poke(&sms_path[0], ls + 7, 100)
+        nl: Array[1, uint8]
+        nl[0] = 10
+        if f_append(&sms_path[0], &nl[0], 1) == 0:
+            sms_size = sms_size + 1
+        if id >= next_id:
+            next_id = id + 1
+
+
+def file_size(path: Ptr[uint8]) -> uint64:
+    off: uint64 = 0
+    while True:
+        n: uint32 = f_read(path, off, &fb[0], 512)
+        if n == 0:
+            return off
+        off = off + cast[uint64](n)
+    return off
+
+
+# The line of sms.log that begins at off: its ID, flag and number (into nb),
+# the text's place (to[0]) and the line's end (the place after its newline);
+# 0 at the end of the file.
+@noinline
+def sms_line(off: uint64, id: Ptr[uint32], flag: Ptr[uint8], nb: Ptr[uint8], to: Ptr[uint64]) -> uint64:
+    n: uint32 = f_read(&sms_path[0], off, &fb[0], 80)
+    if n == 0:
+        return 0
+    fb[n] = 0
+    i: Array[1, uint32]
+    i[0] = 0
+    id[0] = cast[uint32](num(&fb[0], &i[0]))
+    flag[0] = fb[7]
+    k: uint32 = 9
+    while k < n and fb[k] != 32 and fb[k] != 10:
+        k = k + 1                           # the time
+    if k < n and fb[k] == 32:
+        k = k + 1
+    j: uint32 = 0
+    while k < n and fb[k] != 32 and fb[k] != 10 and j < 39:
+        nb[j] = fb[k]
+        j = j + 1
+        k = k + 1
+    nb[j] = 0
+    if k < n and fb[k] == 32:
+        k = k + 1
+    to[0] = off + cast[uint64](k)
+    # the end of the line
+    e: uint64 = off
+    while True:
+        m: uint32 = f_read(&sms_path[0], e, &fb[0], 512)
+        if m == 0:
+            return e
+        q: uint32 = 0
+        while q < m:
+            if fb[q] == 10:
+                return e + cast[uint64](q) + 1
+            q = q + 1
+        e = e + cast[uint64](m)
+    return e
+
+
+@noinline
+def same(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while a[i] != 0 and a[i] == b[i]:
+        i = i + 1
+    return cast[uint32](a[i] == b[i])
+
+
+# Every line of sms.log that the ID (number 0) or the number names gets the
+# flag `to` if its flag is `from` (0: whatever it is, but d): how many.
+def sms_mark(id: uint32, number: Ptr[uint8], from_: uint8, to: uint8) -> uint32:
+    off: uint64 = 0
+    done: uint32 = 0
+    lid: Array[1, uint32]
+    lf: Array[1, uint8]
+    nb: Array[40, uint8]
+    tx: Array[1, uint64]
+    while True:
+        e: uint64 = sms_line(off, &lid[0], &lf[0], &nb[0], &tx[0])
+        if e == 0 or e == off:
+            break
+        hit: uint32 = 0
+        if number[0] != 0:
+            hit = same(number, &nb[0])
+        else:
+            hit = cast[uint32](lid[0] == id)
+        if hit != 0 and lf[0] != 100 and (from_ == 0 or lf[0] == from_) and lf[0] != to:
+            if f_poke(&sms_path[0], off + 7, to) == 0:
+                done = done + 1
+                if lf[0] == 117 and unread > 0:
+                    unread = unread - 1
+                if lf[0] == 113:
+                    # a message that waited to be sent is taken back
+                    k: uint32 = 0
+                    while k < outq_n:
+                        if outq_off[k] == off:
+                            j: uint32 = k + 1
+                            while j < outq_n:
+                                outq_id[j - 1] = outq_id[j]
+                                outq_off[j - 1] = outq_off[j]
+                                j = j + 1
+                            outq_n = outq_n - 1
+                        else:
+                            k = k + 1
+        off = e
+    return done
+
+
+# The text of an incoming message, or its end.
+def sms_part():
+    b: Ptr[uint8] = &tb[0]
+    n: uint32 = 0
+    if at_sms_first != 0 or in_open == 0:
+        if in_open != 0:
+            fb[0] = 10
+            if f_append(&sms_path[0], &fb[0], 1) == 0:
+                sms_size = sms_size + 1
+        t: uint64 = pd_time
+        if t == 0:
+            t = wall()
+        line_start()
+        in_id = next_id
+        next_id = next_id + 1
+        in_open = 1
+        in_bad = 0
+        in_off = sms_size
+        cpy(&in_num[0], &pd_number[0], 40)
+        in_num[39] = 0
+        n = head(b, 100, in_id, 117, t, &in_num[0])
+        k: uint32 = esc(&in_head[0], 40, &pd_text[0], pd_textn)
+        in_head[k] = 0
+    n = n + esc(&b[n], 1024 - n, &pd_text[0], pd_textn)
+    if in_bad == 0 and f_append(&sms_path[0], b, n) == 0:
+        sms_size = sms_size + cast[uint64](n)
+    else:
+        in_bad = 1
+
+
+def sms_end():
+    if in_open == 0:
+        at_sms_done(1)
+        return
+    in_open = 0
+    o: Array[1, uint32]
+    o[0] = 0
+    if at_sms_incomplete != 0:
+        put(&tb[0], &o[0], 64, " [a part of this message never came]")
+    put(&tb[0], &o[0], 64, "\n")
+    if f_append(&sms_path[0], &tb[0], o[0]) == 0:
+        sms_size = sms_size + cast[uint64](o[0])
+    else:
+        in_bad = 1
+        need_nl = cast[uint32](sms_size > in_off)
+    if in_bad != 0:
+        # it is not in the store (the card is full, or gone): it stays in
+        # the modem, which gives it again; what was written of it is no message
+        if sms_size > in_off + 8:
+            f_poke(&sms_path[0], in_off + 7, 100)
+        at_sms_done(0)
+        return
+    at_sms_done(1)
+    store_bad = 0
+    unread = unread + 1
+    d: Array[12, uint8]
+    o[0] = 0
+    putu(&d[0], &o[0], 12, cast[uint64](in_id), 1)
+    event("sms in", &d[0], &in_num[0])
+    notify(&in_num[0], ": ", &in_head[0])
+
+
+# The message at the head of the queue goes to the modem.
+def out_next():
+    while outq_n != 0 and at_sms_busy() == 0:
+        po_id = outq_id[0]
+        po_off = outq_off[0]
+        k: uint32 = 1
+        while k < outq_n:
+            outq_id[k - 1] = outq_id[k]
+            outq_off[k - 1] = outq_off[k]
+            k = k + 1
+        outq_n = outq_n - 1
+        lid: Array[1, uint32]
+        lf: Array[1, uint8]
+        tx: Array[1, uint64]
+        e: uint64 = sms_line(po_off, &lid[0], &lf[0], &po_num[0], &tx[0])
+        if e == 0 or lf[0] != 113 or lid[0] != po_id:
+            continue                        # taken back meanwhile
+        n: uint32 = 0
+        if e - 1 > tx[0]:
+            n = f_read(&sms_path[0], tx[0], &tb[0], 1023)
+            if cast[uint64](n) > e - 1 - tx[0]:
+                n = cast[uint32](e - 1 - tx[0])
+        # the line's text back into the message's
+        o: uint32 = 0
+        i: uint32 = 0
+        while i < n and o + 1 < 704:
+            c: uint8 = tb[i]
+            if c == 92 and i + 1 < n:
+                i = i + 1
+                c = tb[i]
+                if c == 110:
+                    c = 10
+            po_text[o] = c
+            o = o + 1
+            i = i + 1
+        po_text[o] = 0
+        if at_sms_send(&po_num[0], &po_text[0], o) < 0:
+            f_poke(&sms_path[0], po_off + 7, 102)
+            d: Array[12, uint8]
+            oo: Array[1, uint32]
+            oo[0] = 0
+            putu(&d[0], &oo[0], 12, cast[uint64](po_id), 1)
+            event("sms failed", &d[0], &at_err[0])
+
+
+def out_done(ok: uint32):
+    d: Array[12, uint8]
+    o: Array[1, uint32]
+    o[0] = 0
+    putu(&d[0], &o[0], 12, cast[uint64](po_id), 1)
+    if ok != 0:
+        f_poke(&sms_path[0], po_off + 7, 115)
+        event("sms sent", &d[0], "")
+    else:
+        f_poke(&sms_path[0], po_off + 7, 102)
+        event("sms failed", &d[0], &at_send_err[0])
+        notify("Message to ", &po_num[0], " was not sent")
+
+
+# A call ended: its line in calls.log.
+def call_log():
+    b: Ptr[uint8] = &tb[0]
+    o: Array[1, uint32]
+    o[0] = 0
+    t: uint64 = wall()
+    if t != 0:
+        ago: uint64 = (now - ce_began) / 1000
+        if ago < t:
+            t = t - ago
+    putu(b, &o[0], 128, t, 10)
+    if ce_kind == 0:
+        put(b, &o[0], 128, " out ")
+    elif ce_kind == 1:
+        put(b, &o[0], 128, " in ")
+    elif ce_kind == 2:
+        put(b, &o[0], 128, " missed ")
+    else:
+        put(b, &o[0], 128, " declined ")
+    if ce_number[0] != 0:
+        put(b, &o[0], 128, &ce_number[0])
+    else:
+        put(b, &o[0], 128, "-")
+    put(b, &o[0], 128, " ")
+    putu(b, &o[0], 128, cast[uint64](ce_secs), 1)
+    put(b, &o[0], 128, "\n")
+    if f_append(&call_path[0], b, o[0]) == 0:
+        call_size = call_size + cast[uint64](o[0])
+    if ce_kind == 2:
+        if ce_number[0] != 0:
+            notify("Missed call: ", &ce_number[0], "")
+        else:
+            notify("Missed call", "", "")
+
+
+# ---- the modem ---------------------------------------------------------------------
+def rd_thread(arg: uint64) -> int64:
+    e: int32 = sys_open_mode(&dev[0], 0)
+    if e < 0:
+        rd_gone = 1
+        semrelease(&rd_full, 1)
+        return 1
+    while True:
+        semacquire(&rd_free, 1)
+        r: int64 = sys_read(e, &rd_buf[0], 256)
+        while r <= 0:
+            if r < 0:
+                sys_sleep_ms(200)
+            r = sys_read(e, &rd_buf[0], 256)
+        rd_len = cast[uint32](r)
+        semrelease(&rd_full, 1)             # wakes the main loop where it yields
+    return 0
+
+
+# What the engine has to say, until it has nothing more to do.
+def engine():
+    while True:
+        e: uint32 = at_step(now)
+        if at_txn != 0:
+            sys_write(mfd, &at_tx[0], cast[uint64](at_txn))
+            at_txn = 0
+        if e == 0:
+            return
+        if e == AT_EV_STATUS:
+            event("status", "", "")
+        elif e == AT_EV_CALL:
+            event("call", at_call_state(), at_call_number())
+        elif e == AT_EV_CALLEND:
+            call_log()
+        elif e == AT_EV_SMS_PART:
+            sms_part()
+        elif e == AT_EV_SMS_END:
+            sms_end()
+        elif e == AT_EV_SENT:
+            out_done(1)
+        elif e == AT_EV_SENDFAIL:
+            out_done(0)
+        elif e == AT_EV_USSD:
+            event("ussd", &at_ussd_text[0], "")
+            notify("Network: ", &at_ussd_text[0], "")
+
+
+def modem_poll() -> uint32:
+    if semacquire(&rd_full, 0) != 1:
+        return 0
+    if rd_gone != 0:
+        say("phoned: cannot read the modem's line\n")
+        sys_exit(1)
+    off: uint32 = 0
+    while off < rd_len:
+        off = off + at_rx(&rd_buf[off], rd_len - off)
+        engine()
+    semrelease(&rd_free, 1)
+    return 1
+
+
+# ---- 9P ---------------------------------------------------------------------------
+def isdir(q: uint32) -> uint32:
+    return cast[uint32](q == Q_ROOT or q == Q_SMS)
+
+
+def fname(q: uint32) -> Ptr[uint8]:
+    if q == Q_CTL or q == Q_SCTL:
+        return "ctl"
+    if q == Q_STATUS:
+        return "status"
+    if q == Q_CALL:
+        return "call"
+    if q == Q_EVENT:
+        return "event"
+    if q == Q_LOG or q == Q_SLOG:
+        return "log"
+    if q == Q_SMS:
+        return "sms"
+    if q == Q_SEND:
+        return "send"
+    return "/"
+
+
+def fidx(f: uint32) -> int32:
+    i: uint32 = 0
+    while i < NFID:
+        if fid_use[i] != 0 and fid_n[i] == f:
+            return cast[int32](i)
+        i = i + 1
+    return -1
+
+
+def fnew(f: uint32, q: uint32) -> int32:
+    i: uint32 = 0
+    while i < NFID:
+        if fid_use[i] == 0:
+            fid_use[i] = 1
+            fid_n[i] = f
+            fid_q[i] = q
+            fid_seq[i] = ev_seq
+            return cast[int32](i)
+        i = i + 1
+    return -1
+
+
+def ffree(i: int32):
+    if snapfid == i:
+        snapfid = -1
+    fid_use[i] = 0
+    k: uint32 = 0
+    while k < NPEND:
+        if pend_use[k] != 0 and pend_fi[k] == cast[uint32](i):
+            pend_use[k] = 0
+        k = k + 1
+
+
+@noinline
+def r_send(ty: uint32, tag: uint32, n: uint32):
+    s32(&p9out[0], n + 7)
+    p9out[4] = cast[uint8](ty)
+    s16(&p9out[5], tag)
+    sys_write(p9fd, &p9out[0], cast[uint64](n + 7))
+
+
+@noinline
+def r_err(tag: uint32, m: Ptr[uint8]):
+    n: uint32 = slen(m)
+    s16(&p9out[7], n)
+    cpy(&p9out[9], m, n)
+    r_send(107, tag, n + 2)
+
+
+def putqid(p: Ptr[uint8], q: uint32):
+    p[0] = 0
+    if isdir(q) != 0:
+        p[0] = 0x80
+    s32(&p[1], 0)
+    s32(&p[5], q)
+    s32(&p[9], 0)
+
+
+@noinline
+def putstr(p: Ptr[uint8], s: Ptr[uint8]) -> uint32:
+    n: uint32 = slen(s)
+    s16(p, n)
+    cpy(&p[2], s, n)
+    return n + 2
+
+
+# A stat record of q at p: its length.
+@noinline
+def putstat(p: Ptr[uint8], q: uint32) -> uint32:
+    s16(&p[2], 0)
+    s32(&p[4], 0)
+    putqid(&p[8], q)
+    m: uint32 = 0x124                       # r--r--r--
+    ln: uint64 = 0
+    if isdir(q) != 0:
+        m = 0x8000016D                      # dr-xr-xr-x
+    elif q == Q_CTL:
+        m = 0x1B6                           # rw-rw-rw-
+    elif q == Q_SEND or q == Q_SCTL:
+        m = 0x92                            # -w--w--w-
+    elif q == Q_LOG:
+        ln = call_size
+    elif q == Q_SLOG:
+        ln = sms_size
+    s32(&p[21], m)
+    s32(&p[25], 0)
+    s32(&p[29], 0)
+    s32(&p[33], cast[uint32](ln))
+    s32(&p[37], 0)
+    o: uint32 = 41
+    o = o + putstr(&p[o], fname(q))
+    o = o + putstr(&p[o], "phone")
+    o = o + putstr(&p[o], "phone")
+    o = o + putstr(&p[o], "phone")
+    s16(p, o - 2)
+    return o
+
+
+def walk1(w: uint32, nm: Ptr[uint8]) -> uint32:
+    if nm[0] == 46 and nm[1] == 46 and nm[2] == 0:
+        return Q_ROOT
+    if w == Q_ROOT:
+        q: uint32 = Q_CTL
+        while q <= Q_SMS:
+            if same(nm, fname(q)) != 0:
+                return q
+            q = q + 1
+    elif w == Q_SMS:
+        q2: uint32 = Q_SCTL
+        while q2 <= Q_SEND:
+            if same(nm, fname(q2)) != 0:
+                return q2
+            q2 = q2 + 1
+    return 0
+
+
+# The text of a file that is made when it is read, into tb.
+def ftext(q: uint32):
+    tbn = 0
+    if q == Q_STATUS:
+        tbn = at_status(&tb[0], 600)
+        o: Array[1, uint32]
+        o[0] = tbn
+        put(&tb[0], &o[0], 640, "unread ")
+        putu(&tb[0], &o[0], 640, cast[uint64](unread), 1)
+        put(&tb[0], &o[0], 640, "\n")
+        tbn = o[0]
+    elif q == Q_CALL:
+        tbn = at_call(&tb[0], 600, now)
+    elif q == Q_CTL:
+        o2: Array[1, uint32]
+        o2[0] = 0
+        put(&tb[0], &o2[0], 600, "dial N | answer | hangup | power on|off | mute on|off | speaker on|off | dtmf KEYS | ussd CODE | pin CODE\n")
+        tbn = o2[0]
+
+
+# An event for fid fi, if one waits: answered (1), or nothing yet (0).
+def ev_read(fi: uint32, tag: uint32, cnt: uint32) -> uint32:
+    if fid_seq[fi] + EV_N < ev_seq:
+        fid_seq[fi] = ev_seq - EV_N         # too far behind: the oldest that is kept
+    if fid_seq[fi] >= ev_seq:
+        return 0
+    e: Ptr[uint8] = &ev_txt[(fid_seq[fi] % EV_N) * EV_LEN]
+    n: uint32 = slen(e)
+    if n > cnt:
+        n = cnt
+    cpy(&p9out[11], e, n)
+    s32(&p9out[7], n)
+    fid_seq[fi] = fid_seq[fi] + 1
+    r_send(117, tag, n + 4)
+    return 1
+
+
+def ctl_write(s: Ptr[uint8]) -> int32:
+    a: Ptr[uint8] = s
+    while a[0] != 0 and a[0] != 32:
+        a = &a[1]
+    while a[0] == 32:
+        a = &a[1]
+    on: uint32 = cast[uint32](word(a, "on"))
+    if word(a, "on") == 0 and word(a, "off") == 0 and (word(s, "power") != 0 or word(s, "mute") != 0 or word(s, "speaker") != 0):
+        cpy(&at_err[0], "on or off", 10)
+        return -1
+    if word(s, "dial") != 0:
+        return at_dial(a)
+    if word(s, "answer") != 0:
+        return at_answer()
+    if word(s, "hangup") != 0:
+        return at_hangup()
+    if word(s, "power") != 0:
+        return at_power(on)
+    if word(s, "mute") != 0:
+        return at_mute(on)
+    if word(s, "speaker") != 0:
+        return at_speaker(on)
+    if word(s, "dtmf") != 0:
+        if a[0] == 0:
+            cpy(&at_err[0], "no key", 7)
+            return -1
+        while a[0] != 0:
+            if at_dtmf(cast[uint32](a[0])) < 0:
+                return -1
+            a = &a[1]
+        return 0
+    if word(s, "ussd") != 0:
+        return at_ussd(a)
+    if word(s, "pin") != 0:
+        return at_pin(a)
+    cpy(&at_err[0], "phone: unknown command", 23)
+    return -1
+
+
+@noinline
+def fail(why: Ptr[uint8]) -> int32:
+    cpy(&at_err[0], why, slen(why) + 1)
+    return -1
+
+
+# "to NUMBER\nTEXT" written to sms/send: queued, as a line of sms.log.
+def send_write(s: Ptr[uint8], n: uint32) -> int32:
+    if word(s, "to") == 0 or s[2] != 32:
+        return fail("write: to NUMBER, a newline, the text")
+    i: uint32 = 3
+    k: uint32 = 0
+    nb: Array[32, uint8]
+    while i < n and s[i] != 10 and s[i] != 32 and k < 31:
+        nb[k] = s[i]
+        k = k + 1
+        i = i + 1
+    nb[k] = 0
+    if i >= n or s[i] != 10:
+        return fail("write: to NUMBER, a newline, the text")
+    i = i + 1
+    tn: uint32 = n - i
+    if tn > 0 and s[n - 1] == 10:
+        tn = tn - 1                         # (echo's newline is not the message's)
+    if tn == 0:
+        return fail("the message is empty")
+    if tn > SMS_MAX:
+        return fail("the text is too long")
+    k = 0
+    if nb[0] == 43:
+        k = 1
+    d: uint32 = 0
+    while nb[k] != 0:
+        if (nb[k] < 48 or nb[k] > 57) and nb[k] != 42 and nb[k] != 35:
+            return fail("not a number to send to")
+        k = k + 1
+        d = d + 1
+    if d < 1 or d > 20:
+        return fail("not a number to send to")
+    p: int32 = pdu_plan(&s[i], tn)
+    if p < 0:
+        return fail("the text is not UTF-8")
+    if p > 8:
+        return fail("the text is too long (8 parts at most)")
+    if outq_n >= OUTQ:
+        return fail("too many messages wait to be sent")
+    line_start()
+    id: uint32 = next_id
+    h: uint32 = head(&tb[0], 100, id, 113, wall(), &nb[0])
+    h = h + esc(&tb[h], 1020 - h, &s[i], tn)
+    tb[h] = 10
+    if f_append(&sms_path[0], &tb[0], h + 1) < 0:
+        return fail("the message cannot be stored")
+    next_id = next_id + 1
+    outq_id[outq_n] = id
+    outq_off[outq_n] = sms_size
+    outq_n = outq_n + 1
+    sms_size = sms_size + cast[uint64](h + 1)
+    dd: Array[12, uint8]
+    o: Array[1, uint32]
+    o[0] = 0
+    putu(&dd[0], &o[0], 12, cast[uint64](id), 1)
+    event("sms queued", &dd[0], &nb[0])
+    return 0
+
+
+def sctl_write(s: Ptr[uint8]) -> int32:
+    a: Ptr[uint8] = s
+    while a[0] != 0 and a[0] != 32:
+        a = &a[1]
+    while a[0] == 32:
+        a = &a[1]
+    if a[0] == 0:
+        return fail("read ID | seen NUMBER | delete ID | forget NUMBER")
+    i: Array[1, uint32]
+    i[0] = 0
+    id: uint32 = cast[uint32](num(a, &i[0]))
+    if word(s, "read") != 0:
+        if sms_mark(id, "", 117, 114) == 0:
+            return fail("no unread message has that number")
+        return 0
+    if word(s, "seen") != 0:
+        sms_mark(0, a, 117, 114)
+        return 0
+    if word(s, "delete") != 0:
+        if sms_mark(id, "", 0, 100) == 0:
+            return fail("no message has that number")
+        return 0
+    if word(s, "forget") != 0:
+        sms_mark(0, a, 0, 100)
+        return 0
+    return fail("read ID | seen NUMBER | delete ID | forget NUMBER")
+
+
+def p9_req(m: Ptr[uint8], sz: uint32):
+    ty: uint32 = cast[uint32](m[4])
+    tag: uint32 = l16(&m[5])
+    if ty == 100:                           # Tversion
+        ms: uint32 = l32(&m[7])
+        if ms < msize:
+            msize = ms
+        if msize < 256:
+            msize = 256
+        s32(&p9out[7], msize)
+        o: uint32 = 11 + putstr(&p9out[11], "9P2000")
+        i: uint32 = 0
+        while i < NFID:
+            if fid_use[i] != 0:
+                ffree(cast[int32](i))
+            i = i + 1
+        r_send(101, tag, o - 7)
+        return
+    if ty == 108:                           # Tflush
+        k: uint32 = 0
+        while k < NPEND:
+            if pend_use[k] != 0 and pend_tag[k] == l16(&m[7]):
+                pend_use[k] = 0             # never answered: flushed
+            k = k + 1
+        r_send(109, tag, 0)
+        return
+    fid: uint32 = l32(&m[7])
+    fi: int32 = fidx(fid)
+    if ty == 104:                           # Tattach
+        if fi >= 0:
+            r_err(tag, "fid in use")
+            return
+        if fnew(fid, Q_ROOT) < 0:
+            r_err(tag, "too many fids")
+            return
+        putqid(&p9out[7], Q_ROOT)
+        r_send(105, tag, 13)
+        return
+    if fi < 0:
+        r_err(tag, "unknown fid")
+        return
+    q: uint32 = fid_q[fi]
+    if ty == 110:                           # Twalk
+        nf: uint32 = l32(&m[11])
+        nw: uint32 = l16(&m[15])
+        o2: uint32 = 17
+        nq: uint32 = 0
+        w: uint32 = q
+        while nq < nw:
+            l: uint32 = l16(&m[o2])
+            nm: Array[24, uint8]
+            if l > 23:
+                l = 23
+            cpy(&nm[0], &m[o2 + 2], l)
+            nm[l] = 0
+            o2 = o2 + 2 + l16(&m[o2])
+            nx: uint32 = 0
+            if isdir(w) != 0:
+                nx = walk1(w, &nm[0])
+            if nx == 0:
+                break
+            w = nx
+            putqid(&p9out[9 + 13 * nq], w)
+            nq = nq + 1
+        if nq < nw:
+            if nq == 0:
+                r_err(tag, "file does not exist")
+                return
+            s16(&p9out[7], nq)
+            r_send(111, tag, 2 + 13 * nq)
+            return
+        if nf == fid:
+            fid_q[fi] = w
+        else:
+            if fidx(nf) >= 0:
+                r_err(tag, "fid in use")
+                return
+            if fnew(nf, w) < 0:
+                r_err(tag, "too many fids")
+                return
+        s16(&p9out[7], nq)
+        r_send(111, tag, 2 + 13 * nq)
+        return
+    if ty == 112:                           # Topen
+        mode: uint32 = cast[uint32](m[11]) & 3
+        if isdir(q) != 0 and mode != 0:
+            r_err(tag, "is a directory")
+            return
+        if mode != 0 and q != Q_CTL and q != Q_SEND and q != Q_SCTL:
+            r_err(tag, "permission denied")
+            return
+        if (mode == 0 or mode == 2) and (q == Q_SEND or q == Q_SCTL):
+            r_err(tag, "permission denied")
+            return
+        fid_seq[fi] = ev_seq
+        putqid(&p9out[7], q)
+        s32(&p9out[20], msize - 24)
+        r_send(113, tag, 17)
+        return
+    if ty == 116:                           # Tread
+        off: uint32 = l32(&m[11])
+        cnt: uint32 = l32(&m[19])
+        if cnt > msize - 24:
+            cnt = msize - 24
+        if q == Q_EVENT:
+            if ev_read(cast[uint32](fi), tag, cnt) == 0:
+                pj: uint32 = 0
+                while pj < NPEND and pend_use[pj] != 0:
+                    pj = pj + 1
+                if pj >= NPEND:
+                    r_err(tag, "too many reads of event wait")
+                    return
+                pend_use[pj] = 1
+                pend_tag[pj] = tag
+                pend_fi[pj] = cast[uint32](fi)
+                pend_cnt[pj] = cnt
+            return
+        if q == Q_LOG or q == Q_SLOG:
+            if cnt > 512:
+                cnt = 512
+            n2: uint32 = 0
+            if q == Q_LOG:
+                n2 = f_read(&call_path[0], cast[uint64](off), &p9out[11], cnt)
+            else:
+                n2 = f_read(&sms_path[0], cast[uint64](off), &p9out[11], cnt)
+            s32(&p9out[7], n2)
+            r_send(117, tag, n2 + 4)
+            return
+        if off != 0 and snapfid == fi:
+            cpy(&tb[0], &snap[0], snapn)    # the text of this fid's read at offset 0
+            tbn = snapn
+        else:
+            if isdir(q) != 0:
+                tbn = 0
+                if q == Q_ROOT:
+                    dq: uint32 = Q_CTL
+                    while dq <= Q_SMS:
+                        tbn = tbn + putstat(&tb[tbn], dq)
+                        dq = dq + 1
+                else:
+                    dq2: uint32 = Q_SCTL
+                    while dq2 <= Q_SEND:
+                        tbn = tbn + putstat(&tb[tbn], dq2)
+                        dq2 = dq2 + 1
+            else:
+                ftext(q)
+            if off == 0 and tbn <= 640:
+                cpy(&snap[0], &tb[0], tbn)
+                snapn = tbn
+                snapfid = fi
+        n: uint32 = 0
+        if off < tbn:
+            n = tbn - off
+            if n > cnt:
+                n = cnt
+            if isdir(q) != 0:
+                # whole records only
+                e: uint32 = off
+                while e < tbn and e + l16(&tb[e]) + 2 - off <= cnt:
+                    e = e + l16(&tb[e]) + 2
+                n = e - off
+            cpy(&p9out[11], &tb[off], n)
+        s32(&p9out[7], n)
+        r_send(117, tag, n + 4)
+        return
+    if ty == 118:                           # Twrite
+        cnt2: uint32 = l32(&m[19])
+        if cnt2 > sz - 23:
+            cnt2 = sz - 23
+        d: Ptr[uint8] = &m[23]
+        d[cnt2] = 0                         # (p9in has room for it)
+        r: int32 = -1
+        if q == Q_SEND:
+            r = send_write(d, cnt2)
+        else:
+            # a command: one line
+            e2: uint32 = cnt2
+            while e2 > 0 and (d[e2 - 1] == 10 or d[e2 - 1] == 13 or d[e2 - 1] == 32):
+                e2 = e2 - 1
+            d[e2] = 0
+            if q == Q_CTL:
+                r = ctl_write(d)
+            elif q == Q_SCTL:
+                r = sctl_write(d)
+            else:
+                fail("permission denied")
+        if r < 0:
+            r_err(tag, &at_err[0])
+        else:
+            s32(&p9out[7], cnt2)
+            r_send(119, tag, 4)
+        engine()                            # what was asked goes out at once
+        return
+    if ty == 120 or ty == 122:              # Tclunk, Tremove
+        ffree(fi)
+        if ty == 122:
+            r_err(tag, "permission denied")
+            return
+        r_send(121, tag, 0)
+        return
+    if ty == 124:                           # Tstat
+        sl: uint32 = putstat(&p9out[9], q)
+        s16(&p9out[7], sl)
+        r_send(125, tag, sl + 2)
+        return
+    if ty == 126:                           # Twstat: nothing to change
+        r_send(127, tag, 0)
+        return
+    r_err(tag, "not supported")
+
+
+def p9_poll() -> uint32:
+    got: uint32 = 0
+    k: uint32 = 0
+    while k < 4:
+        want: uint32 = 4
+        if p9have >= 4:
+            want = l32(&p9in[0])
+            if want < 7 or want > 1056:
+                say("phoned: bad 9P message\n")
+                sys_exit(1)
+        r: int64 = sys_read_nb(p9fd, &p9in[p9have], cast[uint64](want - p9have))
+        if r < 0:
+            say("phoned: /phone is gone (its 9P connection was closed)\n")
+            sys_exit(0)
+        if r == 0:
+            return got
+        got = 1
+        p9have = p9have + cast[uint32](r)
+        if p9have >= 4 and p9have == l32(&p9in[0]):
+            p9_req(&p9in[0], p9have)
+            p9have = 0
+            k = k + 1
+    return got
+
+
+@noinline
+def path2(d: Ptr[uint8], a: Ptr[uint8], b: Ptr[uint8]):
+    o: Array[1, uint32]
+    o[0] = 0
+    put(d, &o[0], 80, a)
+    put(d, &o[0], 80, b)
+
+
+def usage() -> int32:
+    say("usage: phoned [-d DEVICE] [-s DIRECTORY] [-p POLL_MS] [-w PART_WAIT_MS] [-a]\n")
+    return 2
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    st: Array[128, uint8]
+    cpy(&dev[0], "/dev/eia2", 10)
+    dir[0] = 0
+    ai: int32 = 1
+    while ai < argc:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[ai])
+        if a[0] == 45 and a[1] == 97 and a[2] == 0:     # -a
+            at_vendor_audio = 1
+            ai = ai + 1
+            continue
+        if a[0] != 45 or a[1] == 0 or a[2] != 0 or ai + 1 >= argc:
+            return usage()
+        v: Ptr[uint8] = cast[Ptr[uint8]](argv[ai + 1])
+        i: Array[1, uint32]
+        i[0] = 0
+        if a[1] == 100 and slen(v) < 63:                # -d
+            cpy(&dev[0], v, slen(v) + 1)
+        elif a[1] == 115 and slen(v) < 63:              # -s
+            cpy(&dir[0], v, slen(v) + 1)
+        elif a[1] == 112:                               # -p
+            at_poll_ms = cast[uint32](num(v, &i[0]))
+            if at_poll_ms < 200:
+                at_poll_ms = 200
+        elif a[1] == 119:                               # -w
+            at_concat_ms = cast[uint32](num(v, &i[0]))
+        else:
+            return usage()
+        ai = ai + 2
+    mfd = sys_open_mode(&dev[0], 1)
+    if mfd < 0:
+        say("phoned: no ")
+        say(&dev[0])
+        say(" (the modem's serial line)\n")
+        return 1
+    if dir[0] == 0:
+        if sys_stat_p9("/n/card", &st[0], 128) >= 41:
+            cpy(&dir[0], "/n/card/phone", 14)
+        else:
+            cpy(&dir[0], "/home/phone", 12)
+    sys_mkdir(&dir[0])
+    path2(&sms_path[0], &dir[0], "/sms.log")
+    path2(&call_path[0], &dir[0], "/calls.log")
+    sms_scan()
+    call_size = file_size(&call_path[0])
+    # the 9P server's connection, posted as /srv/phone
+    sv: Array[2, int32]
+    sys_remove("#s/phone")
+    if sys_socketpair(0, 0, 0, &sv[0]) < 0 or sys_srv_post("phone", sv[1]) < 0:
+        say("phoned: cannot post /srv/phone\n")
+        return 1
+    sys_close(sv[1])
+    p9fd = sv[0]
+    stk: uint64 = (cast[uint64](&rd_stack[0]) + 255) & 0xFFFFFFFFFFFFFF00
+    if thr_start(rd_thread, 0, stk, 1024) < 0:
+        say("phoned: cannot start its reader thread\n")
+        return 1
+    now = sys_get_jiffies() * 10
+    at_init(now)
+    while True:
+        now = sys_get_jiffies() * 10
+        busy: uint32 = modem_poll()
+        busy = busy | p9_poll()
+        engine()
+        out_next()
+        # readers of event that wait
+        k: uint32 = 0
+        while k < NPEND:
+            if pend_use[k] != 0 and ev_read(pend_fi[k], pend_tag[k], pend_cnt[k]) != 0:
+                pend_use[k] = 0
+                busy = 1
+            k = k + 1
+        if busy == 0:
+            sys_yield()
+    return 0

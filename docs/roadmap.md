@@ -60,6 +60,16 @@ months, it is fast.
 Wi-Fi through the ESP32-C6 as `/net/ether1` (the stack is already a file server), Bluetooth keyboards, the custom
 keyboard matrix driver, fuel gauge as `/dev/battery`, power keys, suspend to RAM.
 
+## The phone (David, 2026-12-14)
+
+The hack tablet is to become a working phone prototype: an LTE modem breakout with VoLTE on a serial line, a
+microphone, a speaker, a headphone jack, a battery; calls and text messages, sharing the speaker with Music,
+books and the chime.
+
+| Item | Why | Notes |
+|--|--|--|
+| **The phone's software, the part that does not depend on the modem** — **done 2026-12-14, emulator only: there is no modem** | calls and messages as files, so that the shell, flick and anything else use the phone the same way | `phoned`, a file server in user space as netd is: it owns the modem's serial line, runs the AT commands of 3GPP TS 27.007 and 27.005 that SIMCom's SIM7600 and Quectel's EG25-G share (the vendors' own in one table), and serves `/phone/ctl`, `status`, `call`, `event`, `log`, `sms/log`, `sms/send`, `sms/ctl`; messages in PDU mode (the GSM alphabet, UCS2, long messages in parts), kept with the call log in `/home/phone` (the card) and never only in memory; `phone` and `sms` at the shell; flick's **Phone** and **Messages**, and a call that comes in takes the screen and rings through the mixer. Built against an emulated modem (`tests/phone/modem.py`): the AT state machine and the SMS codec run on the PC too, through scenarios and 1000 fuzzed runs (20,000 once), which found four faults the scenarios did not. [`phone.md`](phone.md). Costs on the Teensy: 49 KB of flash for the three programs, 17 KB in flick; phoned running 20 KB of program memory and 15 KB of kernel heap. **Left**: everything the hardware brings: the modem's line on the Teensy (an LPUART as `/dev/eia2`), its power key and sleep, what a real module answers differently (phone.md section 8), **call audio** (designed, not built: [`audio.md`](audio.md) A.13), mobile data (the plan: phone.md section 10) |
+
 ## Rules for every item
 
 Each item is gated like everything else (the three test suites: `make test`, `test-m4`, `test-teensy`; the

@@ -1341,7 +1341,7 @@ expect "devices: ls /dev/sht4x" $S '^temperature$'
 expect "devices: text written to /dev/screen/text is on the screen (read back from /dev/screen/text)" $S '^Shown-On-Panel$'
 expect "devices: /dev/screen/data is the frame buffer, 48000 bytes" $S '^[0-9]+ [0-9]+ 48000$'
 expect "devices: text written to /dev/keys is typed on the emulated key matrix and runs as a command" $S '^Typed-Via-Dev-Keys$'
-expect "devices: ls /dev: console, null, zero, user, hostowner, ticks, time, timezone, consctl, kmesg, eia1, flash, flashctl, wctl and twelve driver directories and files (user and hostowner since 2026-12-12, users and permissions; time and timezone since 2026-12-12, plumb and wctl since 2026-12-08, mux since milestone 8, gpioev since the robot files, sd since the card's export for USB, net since the LAN9118, kmesg since 2026-12-04)" $S '^26 26 [0-9]+$'
+expect "devices: ls /dev: console, null, zero, user, hostowner, ticks, time, timezone, consctl, kmesg, eia1, eia2, flash, flashctl, wctl and twelve driver directories and files (user and hostowner since 2026-12-12, users and permissions; time and timezone since 2026-12-12, plumb and wctl since 2026-12-08, mux since milestone 8, gpioev since the robot files, sd since the card's export for USB, net since the LAN9118, kmesg since 2026-12-04, eia2, the modem's line, since 2026-12-14)" $S '^27 27 [0-9]+$'
 expect "help: /bin/help names the namespace commands" $S '^  namespace +bind \[-b\|-a\|-c\] SRC NAME +unmount NAME'
 expect "help: ... 9P and the device files" $S '^  9P +exportfs -s N DIR & +mount /srv/N NAME'
 # milestone 5: 9P
@@ -1856,6 +1856,13 @@ if [ "$MACHINE" = mps2-an500 ]; then
         bad "phone: the PC build of lib/phone failed ($B/phonehost.log)"; cat $B/phonehost.log
     fi
 fi
+# phoned in the system: the emulated modem on the board's fourth UART
+# (/dev/eia2), the files of /phone, `phone` and `sms`, the stores across a
+# restart of phoned and of the system.
+python3 -I tests/phone/phone_test.py $B $MACHINE > $B/phone-test.txt 2>&1; ptrc=$?
+cat $B/phone-test.txt
+npt="$(grep -c '^\[phone\] ok: ' $B/phone-test.txt)"
+[ $ptrc -eq 0 ] && [ "$npt" = 41 ] && ok "phone: phoned in the system: $npt checks" || bad "phone: phoned in the system: status $ptrc, $npt of 41 checks ok"
 fi
 echo
 if [ $fails -eq 0 ]; then echo "[test] ALL TESTS PASSED"; exit 0; fi

@@ -22,11 +22,28 @@ from kernel.sched.core import thread_sleep, thread_killed
 from fs.devtree import devtree_add
 
 EIA_SILENCE: uint32 = 5000          # ticks (ms) after which a read gives up and returns 0
+# A line on which a read has once ended in silence has a reader that waits
+# on it all day (phoned on the modem's line, docs/phone.md).  Such a line is
+# looked at every EIA_QUIET ticks once it has been silent for 50: the
+# processor is then woken 200 times a second, not 1000.  While bytes come,
+# and on a line no read has given up on yet, it is as it always was: a tick
+# a look.
+EIA_QUIET: uint32 = 5
+eia_base: Array[4, uint64]          # the lines (cmsdk_eia_add)
+eia_quiet: Array[4, uint8]          # ... 1: a read on it has ended in silence
+
+
+def _eia_slot(base: uint64) -> uint32:
+    i: uint32 = 0
+    while i < 3 and eia_base[i] != base:
+        i = i + 1
+    return i
 
 
 def _eia_rd(base: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     got: uint64 = 0
     idle: uint32 = 0
+    q: uint32 = _eia_slot(base)
     while got < n:
         if (mmio_read32(base + 4) & 2) != 0:
             buf[got] = cast[uint8](mmio_read32(base) & 255)
@@ -37,9 +54,14 @@ def _eia_rd(base: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
         # ticks to deliver the next one, then return what there is
         if got != 0 and idle >= 2:
             break
-        thread_sleep(1)
-        idle = idle + 1
+        if eia_quiet[q] != 0 and got == 0 and idle >= 50:
+            thread_sleep(cast[uint64](EIA_QUIET))
+            idle = idle + EIA_QUIET
+        else:
+            thread_sleep(1)
+            idle = idle + 1
         if idle >= EIA_SILENCE:
+            eia_quiet[q] = 1
             break                       # 0 bytes: the line is silent
         if thread_killed() != 0:
             if got != 0:
@@ -62,4 +84,8 @@ def _eia_wr(base: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
 def cmsdk_eia_add(path: Ptr[uint8], base: uint64) -> int32:
     mmio_write32(base + 0x10, 16)
     mmio_write32(base + 8, 3)           # TX_EN | RX_EN, no interrupts
+    s: uint32 = 0
+    while s < 3 and eia_base[s] != 0:
+        s = s + 1
+    eia_base[s] = base
     return devtree_add(path, cast[uint64](&_eia_rd), cast[uint64](&_eia_wr), base)

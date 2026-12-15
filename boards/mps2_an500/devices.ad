@@ -137,6 +137,7 @@ def board_devices_start() -> int32:
         sht4xfs_init()
     gpio_model_attach()
     cmsdk_eia_add("eia1", 0x40006000)   # UART2: a serial line of its own (docs/9p.md)
+    cmsdk_eia_add("eia2", 0x40007000)   # UART3: the modem's line (the tests' emulated modem; docs/phone.md)
     lan9118_init(0xA0000000)          # the Ethernet controller: /net/ether0 for netd (docs/net.md)
     # A NOR flash chip modelled in RAM (drivers/flash/flash_ram.ad): 1 MB in
     # 4 KB sectors at __flash_model_start (link.ld).  The tests load an image

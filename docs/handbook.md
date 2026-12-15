@@ -2814,6 +2814,7 @@ this board. Words instead of a letter say what the situation is.
 | `suspend` | E (time-keeping only) | E | not implemented | E; not run on the board |
 | Files in `/` (tmpfs) | E | E | E in QEMU with its sizes | E, **H** |
 | PSRAM as program memory and file data; `/proc/blocks`, `free` by pool (2026-12-03) | the arena's two ranges in the kernel tests | – | M (FlexSPI2 model: PJRC's sequence and values), E (QEMU with a stand-in below the arena: placement, flick and play running there); never on a chip | – |
+| The phone: `phoned` and `/phone`, `phone`, `sms`, flick's Phone and Messages (2026-12-14; [`phone.md`](phone.md)) | E (an emulated modem on UART3, `/dev/eia2`) | E | E in QEMU (the kit system with flick, the modem on a fourth UART); no modem and no line for one on the board | – |
 | A heap in pieces: `hmicro_piece`, the allocator's chain, `hmicro_heap` and the shell's arrays in a piece when the block cannot grow (2026-12-14) | E (five pieces a process) | E (one piece, grown in place) | E in QEMU with its memory, with and without the PSRAM stand-in; never on the board | – |
 | Data cache on, RAM write-back (2026-12-03) | – | – | M (a model of the M7's cache registers: the enable and clean sequences); never on the board | – (no cache) |
 | Programs from any file system: the board note, `/sd/bin` on `PATH`, refusal with a reason (2026-12-03) | E (the RAM-disk card) | E | E in QEMU with its memory (card, `/tmp`, installed with `cp`) | E (`/tmp`); see [`boards/feather-nrf52840.md`](boards/feather-nrf52840.md) for the board |
