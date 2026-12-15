@@ -58,10 +58,25 @@ def main(fdir, font, shell):
     def cen(f, x, w, y, s, fg):
         return K.text_at(f, K.textc_x(x, w, s), y, s, fg)
 
+    # ---- home: four rows of tiles and the hint, apart
+    f = need('po-home')
+    if f:
+        check(cen(f, 1, 106, 410, 'Messages', TXT) and cen(f, 0, 320, 436, 'swipe from an edge: notifications, open apps', DIM)
+              and all_bg(f, 0, 320, 424, 436),
+              'home: the fourth row\'s name ends at y 423, the hint is at 436, 12 clear rows between them (1 until 2026-12-15)')
+        check(K.read_cells(f, 6, 4, 7, BAR) == '14:30', 'home: the bar\'s clock is the zone\'s, 14:30')
+
     # ---- the Clock
     f = need('po-clock')
     if f:
         check(K.title(f, 'Clock') and cen(f, 0, 320, 270, 'CST', DIM), 'Clock: under the zone\'s time of day the zone\'s name, "CST" (it said "UTC")')
+
+    # ---- the seconds
+    for k in (1, 2, 3):
+        a, b, c = ctl(f'tick{k}-a'), ctl(f'tick{k}-b'), ctl(f'tick{k}-c')
+        check(a is not None and b is not None and c is not None and b[0] == a[0] and c[0] == b[0] + 1,
+              f'Clock, second {k}: no commit from 0.25 s to 0.85 s into a second, one from 0.85 s to 1.15 s: the second is drawn when it begins '
+              f'({None if not (a and b and c) else (b[0] - a[0], c[0] - b[0])}; until 2026-12-15 up to 0.25 s late, by where flick\'s wakes fell)')
 
     # ---- the Calculator
     f = need('po-calc-press')
@@ -108,6 +123,12 @@ def main(fdir, font, shell):
     if f and g:
         check(f.at(136, 228) == lit(0x4a9eff) and g.at(136, 228) == PRI, 'Music: the play button under the finger is lit, and as before when it is lifted')
         check(K.text_at(f, 100, 50, 'A long tone', TXT, 2) and K.text_at(g, 100, 82, 'Paused', DIM), 'Music: dragged back, "A long tone" tapped and paused')
+
+    # ---- the bar's icons
+    f = need('po-music-btnpress')
+    if f:
+        check(all(f.at(x, y) == BAR for x in range(259, 264) for y in range(2, 18)) and sum(f.at(x, y) == ACC for x in range(240, 259) for y in range(2, 18)) > 8,
+              'the bar: the bell ends 6 pixels left of the free-memory number (2 until 2026-12-15)')
 
     # ---- the notifications
     f = need('po-notes')

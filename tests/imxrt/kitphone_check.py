@@ -71,9 +71,9 @@ def main(fdir, font, shell, mlog, audio):
 
     f = frame('kp-home')
     if f:
-        check(cen(f, 213, 106, 318, 'Phone', TXT) and f.at(238, 250) == GREEN_TILE and cen(f, 1, 106, 422, 'Messages', TXT) and f.at(26, 354) == PINK_TILE,
+        check(cen(f, 213, 106, 308, 'Phone', TXT) and f.at(238, 250) == GREEN_TILE and cen(f, 1, 106, 410, 'Messages', TXT) and f.at(26, 354) == PINK_TILE,
               'home: the Phone and Messages tiles, the ninth and tenth')
-        check(cen(f, 0, 320, 436, 'swipe from an edge: notifications, open apps', DIM) and cen(f, 213, 106, 110, 'Clock', TXT), 'home: the other tiles where they were; the hint below the fourth row')
+        check(cen(f, 0, 320, 436, 'swipe from an edge: notifications, open apps', DIM) and cen(f, 213, 106, 104, 'Clock', TXT), 'home: the other tiles where they were; the hint below the fourth row')
     f = frame('kp-phone')
     if f:
         check(K.text_at(f, 16, 28, 'T-Mobile', DIM) and all(f.at(277 + 7 * b, 39) == OK for b in range(4)), 'Phone: the operator and four bars of signal (from /phone/status)')

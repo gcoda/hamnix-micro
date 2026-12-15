@@ -600,7 +600,7 @@ def pressed(x: int32, y: int32, w: int32, h: int32) -> uint32:
 
 def tile_xy(i: uint32, x: Ptr[int32], y: Ptr[int32]):
     x[0] = 1 + cast[int32](i % 3) * 106 + 21
-    y[0] = 36 + cast[int32](i / 3) * 104
+    y[0] = 30 + cast[int32](i / 3) * 102   # four rows since the phone's tiles: the last name ends at 423, the hint is at 436
 
 
 def draw_tile(x: int32, y: int32, a: uint32, sz: int32):
@@ -675,19 +675,29 @@ def draw_bar():
     n: int32 = cast[int32](slen(&st_mem[0]))
     op_text(W - 26 - n * 6, 4, &st_mem[0], C_DIM)
     op_icon(W - 20, 2, "battery-medium16", C_OK)
+    # the keyboard's key, then the state icons from the number leftwards: a
+    # bell (unread notes), a phone (a call is up), a note or a book
+    # (something plays, or is paused).  The title is centred, so between it
+    # and the number there is room for the key and two icons: while the key
+    # is shown a third (the sound's, the least urgent) is left out.  (Until
+    # 2026-12-15 the icons touched the number, and the third lay on the key.)
+    room: uint32 = 3
     if kb_app() != 0:
         kc: uint32 = C_DIM
         if osk_on != 0:
             kc = C_PRI
-        op_icon(KBD_X + 12, 2, "keyboard16", kc)
-    xi: int32 = W - 44 - n * 6
+        op_icon(KBD_X + 8, 2, "keyboard16", kc)
+        room = 2
+    xi: int32 = W - 48 - n * 6
     if note_unread != 0:
         op_icon(xi, 2, "bell16", C_ACC)
         xi = xi - 20
+        room = room - 1
     if fp_incall() != 0:
         op_icon(xi, 2, "phone16", C_OK)     # a call is up (and the Phone app in front: else the whole bar says so)
         xi = xi - 20
-    if np_on() != 0:
+        room = room - 1
+    if np_on() != 0 and room > 0:
         mc: uint32 = C_DIM
         if np_playing() != 0:
             mc = C_PRI
@@ -2494,7 +2504,13 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         elif terms_running() != 0:
             set_timeout(30)
         else:
-            set_timeout(250)
+            # four times a second, and at the second: what shows the time is
+            # drawn when it changes, not up to 250 ms later by where the
+            # wakes happened to fall (uneven seconds, until 2026-12-15)
+            tw: uint32 = 1000 - cast[uint32](sys_get_jiffies() % 100) * 10
+            if tw > 250:
+                tw = 250
+            set_timeout(tw)
         n: int64 = sys_read(fd_ev, &evbuf[0], 511)
         if n > 0:
             if screen_input(cast[uint32](n)) != 0:

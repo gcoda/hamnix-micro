@@ -24,7 +24,7 @@ The panel is used in **portrait**, 320 x 480. An edge swipe starts within
 
 | Gesture | Where | Does | Key (CardKB Fn + digit = F1..F4) |
 |--|--|--|--|
-| tap | home | open the app (or bring it to the front if it runs); the Terminal's tile starts **another terminal** while fewer than three are open ("Terminal 2", "Terminal 3", each its own hamsh: section 5; David, 2026-12-12); an open one is reached through the open apps | arrows move the selection, Enter opens |
+| tap | home | open the app (or bring it to the front if it runs); the Terminal's tile starts **another terminal** while fewer than six are open ("Terminal 2" ... "Terminal 6", each its own hamsh: section 5; David, 2026-12-12); an open one is reached through the open apps | arrows move the selection, Enter opens |
 | swipe right, from the left edge | home or an app | **notifications** slide in from the left | F2 |
 | swipe left, from the right edge | home or an app | **open apps** slide in from the right | F3 |
 | swipe down, from the top edge | an app | **close** the app (its process ends) | F4 |
@@ -101,7 +101,7 @@ onto F1..F4 in `keymap.ad`.
  y  20 ├──────────────────────────────┤  the clock is set), title, free memory,
        │  ┌────┐    ┌────┐    ┌────┐  │  battery placeholder
        │  │ >_ │    │ ⓘ  │    │ ◷  │  │
-       │  └────┘    └────┘    └────┘  │  home: 3 columns x 4 rows of 106 x 104
+       │  └────┘    └────┘    └────┘  │  home: 3 columns x 4 rows of 106 x 102
        │ Terminal   System    Clock   │  cells; a 64 x 64 rounded tile, a
        │  ┌────┐    ┌────┐            │  32 x 32 icon in it, the name below
        │  │ ▦  │    │ ⚙  │            │
@@ -128,6 +128,22 @@ card, and the list then scrolls: until 2026-12-15 the sixth lay under
 "Clear all"). A note keeps 71 characters: 40 fit a line of its card, a
 longer text goes on on the second line, broken at a word, with its age at
 the right.
+
+The home screen's rows are 102 pixels apart from y 30 (104 from 36 until
+2026-12-15: with the fourth row, which the phone's tiles brought, the hint
+line stood one pixel under "Messages"; now twelve).
+
+**The status bar**, left to right: the clock (the zone's time of day,
+HH:MM, 24 hours; the time since the start, H:MM:SS, until the clock is
+set); the title, centred; the keyboard's key (x 196..235) in an app that
+takes text; then, from the free-memory number leftwards, a bell (red:
+unread notifications), a phone (green: a call is up), a note or a book
+(blue: playing, grey: paused); the free memory in KB; the battery. The
+icons are 20 pixels apart and end 6 pixels left of the number. Between the
+centred title and the number there is room for the key and two icons:
+while the key is shown and all three are due, the sound's is left out. The
+battery is a placeholder (a fixed icon: the kit has no gauge); there is no
+signal mark in the bar (the Phone app shows the signal: section 6e).
 
 **Open apps** is Flick's switcher (`AppSwitcherPanel` in Flick's
 `shell.slint`), small: a row of cards **in the shape of an app's screen**
@@ -255,8 +271,11 @@ section 1.2) carries through:
   alone and in a window under flick, unchanged. `cat /dev/draw/scene` shows
   the composed screen either way.
 - **What shows the time is drawn again once a second** while the screen is
-  on (flick's main loop, at its first wake after the second began: 250 ms
-  later at most): the bar's clock and free memory; the Clock app; the System
+  on (flick's main loop wakes four times a second and at the second
+  itself, since 2026-12-15: the time it shows changes within a tick of the
+  clock's, 10 ms; before, at its first wake after the second began, up to
+  250 ms later, by where the wakes happened to fall, so seconds looked
+  uneven): the bar's clock and free memory; the Clock app; the System
   app, its numbers read again; in the open apps, the cards of those two
   when they are open; the notifications' "12 s ago". flick builds the whole
   list again and `/dev/draw` sends what differs, op by op, so the cost is
@@ -929,6 +948,69 @@ right, the log's flag.
 Not done: contacts, scrolling, a second call while one is up, a ring from
 a file, the ring silenced by a key, characters outside ASCII on the panel.
 
+
+## 6f. The polish pass of 2026-12-15
+
+David, 2026-12-15: "we should polish the hell out of the software as best
+we can now". Every app and gesture was gone through in the kit emulator and
+its frames looked at; what was wrong or awkward and cheap to put right was
+(emulator only: nothing of this was tried on the board):
+
+- **Lists scroll under the finger and can be flung** wherever they are
+  longer than their place, with one feel (section 1a): Music's files (the
+  list showed five and only the keys reached the rest), the Audiobooks'
+  library and chapter list, the notifications; Files and the editor did
+  already.
+- **What is touched shows it**: the calculator's keys, Music's and
+  Audiobooks' buttons and rows, the notifications and their buttons, Files'
+  menu button (home's tiles, Files' rows and the keyboard's keys did).
+- **Text that does not fit ends in "..."** instead of stopping or running
+  out of its box: a notification (now two lines), Music's title and file
+  names, the Audiobooks' titles, Files' names, the editor's title.
+- **The Clock** names the zone its time is in ("CST"; it said "UTC" under
+  the zone's time). **Files' dates** are the zone's too.
+- **The Calculator**: a number of more than 15 characters is drawn at twice
+  the font instead of three times and fits the display (it ran out of it to
+  the left); a result that does not fit 64 bits is "error" (it wrapped
+  round and showed a wrong number).
+- **Seconds are drawn at the second** (section 4).
+- **The notifications** under the now-playing card: five fit, the box
+  scrolls (the sixth lay under "Clear all"); "Clear all" is not shown when
+  there is no note.
+- **Home**: the hint clear of the fourth row. **The bar**: its icons clear
+  of the number and of the keyboard's key (section 2).
+- **The editor**: "Save as" has two buttons (an empty third stood between
+  them); Sel's message fits; long messages are shown whole.
+- **The terminal** with a screen of many colours (section 5).
+- **`/dev/draw` keeps eight damage rectangles** (four before): the ages of
+  six notifications cost 3,822 pixels a second instead of 9,996 (section
+  8); 64 bytes of the kernel's `.bss`, no code.
+
+Costs on the Teensy: flick's code 132,268 to 138,582 bytes (6.3 KB more,
+run in place from flash), its data and `.bss` 58,064 to 58,576 bytes (512
+more: the longer notes, the lists' places, the zone for Files' dates); its
+block is 80 KB at home as before (since the phone's apps), and a file of
+16 KB still opens in the editor; no kernel heap; the kernel 64 bytes of
+`.bss` for the damage rectangles.
+
+Tested in `kitpolish` (`tests/imxrt/kitpolish.sh`, a step of `make
+test-teensy`; its session `kitpolish_session.sh`, its checks
+`kitpolish_check.py`): the home screen's hint; the Clock's zone, and three
+seconds each drawn in the 0.3 s around its beginning and none in the 0.6 s
+before; a calculator key lit under the finger, 17 digits in the display,
+the overflow; Music's list pressed, dragged, at rest, flung to its end, its
+last file tapped where it then is, the play button lit; six notifications
+under the now-playing card, a long one on two lines, the box dragged, a
+note lit and dismissed, a second's cost, "Clear all"; nine books and
+twelve chapters scrolled and tapped at the end; Files' long name and date;
+the editor's title, messages and "Save as"; a terminal of 34 rows of 26
+colour runs with and without the keyboard.
+
+Looked at and left (proposals, with mock pictures, in the handoff of
+2026-12-15): the editor's toolbar buttons are 34 x 28 pixels, under what a
+finger wants; every terminal started posts a notification; the battery is
+a fixed icon and the bar has no signal mark. Not tried, for want of a way
+in the emulator: the card pulled out while Files or Music is open.
 
 ## 7. Testing in the emulator
 

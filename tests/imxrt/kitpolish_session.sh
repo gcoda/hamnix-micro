@@ -41,6 +41,15 @@ touch_ tap 266 64
 sh 'sleep 1'
 frame po-clock
 
+# ---- the seconds are drawn at the second (the Clock is in front): no commit
+# in the 0.6 s before one (from 0.25 s into a second to 0.85 s), one in the
+# 0.3 s around it, three times, each begun at another place in flick's own
+# quarter seconds
+for k in 1 2 3; do
+    sh "$(phase 250) ; echo measure tick$k-a; cat /dev/draw/ctl; sleep 0.6; echo measure tick$k-b; cat /dev/draw/ctl; sleep 0.3; echo measure tick$k-c; cat /dev/draw/ctl"
+    sh 'sleep 0.37'
+done
+
 # ---- the Clock closed
 key f4
 

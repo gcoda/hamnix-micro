@@ -211,7 +211,8 @@ def kb_row(f, r, s):
 
 
 def kb_icon(f, col):
-    return sum(f.at(x, y) == col for x in range(208, 224) for y in range(2, 18)) > 15
+    # (at x 204 since 2026-12-15, 208 before: clear of the state icons right of it)
+    return sum(f.at(x, y) == col for x in range(204, 220) for y in range(2, 18)) > 15
 
 
 def title(f, s):
@@ -219,7 +220,8 @@ def title(f, s):
 
 
 def tile_xy(i):
-    return 1 + (i % 3) * 106 + 21, 36 + (i // 3) * 104
+    # (rows 102 apart from y 30 since 2026-12-15; 104 from 36 before the fourth row's hint got its room)
+    return 1 + (i % 3) * 106 + 21, 30 + (i // 3) * 102
 
 
 def dots(f, which):
@@ -266,7 +268,7 @@ def main(fdir, font, shell):
         check(f.at(160, 469) == c565(0x555566), 'home: the home bar')
     f = need('pill')
     if f:
-        check(f.at(55, 236) == blend(PRI, BG, 200) and f.at(45, 236) == BG and f.at(55, 340) == BG,
+        check(f.at(55, 226) == blend(PRI, BG, 200) and f.at(45, 226) == BG and f.at(55, 328) == BG,
               'pill: half way through a swipe from the left edge, a 10 x 64 pill follows the finger (x 50..59)')
     f = need('notifications')
     if f:
