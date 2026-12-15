@@ -518,7 +518,7 @@ The image grows by 69 KB (2,224,116 -> 2,293,188 bytes of the 8 MB), and a
 board without a modem pays that and nothing else. The 15 KB of kernel heap
 are a tenth of what the Teensy has (160 KB): 6 KB of it is the reader
 thread, which a read of the serial line that does not wait would save. On
-the QEMU boards, which copy programs into RAM, phoned's block is 80 KB.
+the QEMU boards, which copy programs into RAM, phoned's block is 64 KB.
 The QEMU boards' serial driver is polled: an idle system with phoned
 waiting on the line wakes 230 times a second there (1000 before the
 driver learnt to look less often at a silent line); the Teensy's driver
