@@ -11,7 +11,8 @@ headphone jack. Part A is what was built and how it is tested; A.10 is
 MP3 (added 2026-12-02: minimp3 ported to Adder, bit for bit against the C
 in the emulator). A.11 is the mixer (added 2026-12-13: several players at
 once, each open of `/dev/audio` a stream; emulator only), A.12 the design
-of recording for v2's microphone (not built). Part B, sections 1 to 6, is
+of recording for v2's microphone (not built), A.13 the design of a
+call's sound for the phone (not built; [`phone.md`](phone.md)). Part B, sections 1 to 6, is
 the design note of 2026-11-27, kept as written (where the build went
 another way, A.9 says so). The nRF52840 has no audio.
 
@@ -493,6 +494,86 @@ to slot in without a new file:
 - **Left**: the microphone itself (v2 hardware), the SAI receiver and
   its DMA channel, echo (the speaker into the microphone) and a `rec`
   program (`rec -o x.wav -t SECONDS`).
+
+### A.13 Call audio: the design for the phone (not built)
+
+The tablet is to become a phone ([`phone.md`](phone.md)): calls connect
+today and nothing is heard. What the other side says has to come out of
+the same speaker or headphones as Music, a book and the chime, and the
+microphone has to reach the modem. Two ways; which one depends on the
+modem's board, which is not chosen.
+
+**A. The modem's PCM pins on a second SAI.** Both candidate modules give
+the call as 16-bit linear mono PCM at 8 kHz frames, the module the clock's
+master (the SIM7600 only so: 2048 kHz bit clock, short frame sync; the
+EG25-G master or slave; [`phone.md`](phone.md) section 7 for the table and
+where it is from). SAI1 and SAI2 are free (SAI3 is the MQS output).
+
+```
+ modem PCM_OUT --SAI1 RX (slave, the modem's clock)--eDMA--> a ring --> a stream of the mixer:
+                                                             resampled 8 kHz -> the output's rate
+                                                             in audio_fill, summed with the others --> SAI3/MQS
+ microphone --(A.12: SAI RX on PLL4, or PDM)--> capture ring --low-pass, down to 8 kHz--> ring --eDMA--> SAI1 TX --> modem PCM_IN
+```
+
+- **The call is a stream.** `audio_fill` already resamples a stream at
+  another rate to the output's by linear interpolation and sums it with
+  its own volume (A.11); the only new thing is a stream whose writer is a
+  DMA interrupt, not a program. Its volume is the call's volume
+  (`stream ID vol N`), and the chime and the ring mix over it as over
+  Music.
+- **The microphone** is A.12's capture side, which is not built either;
+  the call needs it first. From the capture ring to the modem the samples
+  stay in the driver (`call on|off` to `/dev/audioctl`, written by phoned
+  when a call connects and ends): 20 ms of sound through a program's read
+  and write would be late whenever the program does not run.
+- **Down-sampling** from the microphone's rate to 8 kHz needs a low-pass
+  below 4 kHz before it (speech above it folds back as noise): a short
+  FIR, 16 to 32 taps at 44.1 kHz in, a few hundred instructions a frame
+  of 8 kHz. Up-sampling the other way is the mixer's interpolation;
+  its images above 4 kHz are audible as a slight roughness and may want
+  the same filter.
+- **Two clocks.** The output and the microphone run on PLL4; the modem's
+  frames on the network's time. Over a call they drift by some parts in
+  10^5: the rings between the two fill or empty by a sample every few
+  seconds. The stream's resampling step is steered by its ring's fill (the
+  ring kept half full); the same on the way up. Not building this gives a
+  click every few seconds, which is how it will be noticed.
+- **The SAI as a slave**: `soc/imxrt/sai.ad` drives a transmitter as the
+  clock's master today. It needs the receiver, bit clock and frame sync
+  taken from the pins (`TCR2`/`RCR2` `BCD` = 0, `TCR4`/`RCR4` `FSD` = 0),
+  the transmitter synchronous to the receiver, one word a frame, early
+  frame sync of one bit (the modules' "short sync"), and a second and
+  third eDMA channel. To be tested against the SAI model
+  (`tests/imxrt/models/sai_model.ad`), which would get a clock source of
+  its own that runs a little fast or slow.
+- **Levels**: the modules' pins are 1.8 V.
+
+**B. Analogue, through a codec.** The modem's (or its codec's) speaker
+output goes into a line input of a codec on the Teensy's side, which mixes
+it in the analogue domain into the same headphone and speaker amplifiers
+that its DAC feeds; the microphone goes to the modem's microphone input.
+The processor sees none of the call: no second SAI, no resampling, no
+drift, and the call works with the audio driver stopped. It needs a codec
+with an analogue bypass (the MQS output has no inputs at all: this path
+means a codec and I2S output in place of MQS: Part B, 1.7), the
+driver's mixer registers as `/dev/audioctl` lines (`line vol N`, `call
+on|off` switching the bypass), and a layout that keeps the antenna's
+bursts out of the microphone line.
+
+**What it asks of this driver**, A or B: a capture side (A.12); for A a
+second SAI as a slave with its two DMA channels, a stream fed by an
+interrupt, the microphone-to-modem path with its filter and the
+drift control; for B a codec driver. **Not attempted in either**: echo
+cancellation (the speaker into the microphone: the other side hears
+itself when the loudspeaker is on), noise suppression, sidetone.
+
+**Headset detect.** The jack's switch contact on a GPIO, debounced, as a
+line of `/dev/audioctl` (`out speaker|headphones`) that the sink follows
+(the amplifier's enable pin; with a codec its output switch). `/phone/ctl`'s
+`speaker on|off` then becomes a request to this driver during a call, and
+plugging the headset in moves the call to it. A headset's own microphone
+needs the codec's second input and its bias voltage.
 
 ## Part B: the design note of 2026-11-27
 
