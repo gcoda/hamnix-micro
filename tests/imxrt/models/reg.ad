@@ -34,6 +34,7 @@ from tests.imxrt.models.usdhc_model import muh_rd, muh_wr
 from tests.imxrt.models.edma_model import mdm_rd, mdm_wr, mdm_rd16, mdm_wr16, mmx_rd, mmx_wr, mdm_request, mdm_wr_fn
 
 M_LPUART6: uint64 = 0x40198000
+M_LPUART5: uint64 = 0x40194000        # the same model as LPUART6 (one line at a time): the modem's line
 M_LPI2C1: uint64 = 0x403F0000
 M_LPSPI4: uint64 = 0x403A0000
 M_LPSPI3: uint64 = 0x4039C000         # the same model as LPSPI4 (one bus at a time)
@@ -135,6 +136,8 @@ def reg_rd(addr: uint64) -> uint32:
         return m_ext_rd(addr)
     if addr >= M_LPUART6 and addr < M_LPUART6 + 0x30:
         return mu_rd(addr - M_LPUART6)
+    if addr >= M_LPUART5 and addr < M_LPUART5 + 0x30:
+        return mu_rd(addr - M_LPUART5)
     if addr >= M_LPI2C1 and addr < M_LPI2C1 + 0x180:
         return mi_rd(addr - M_LPI2C1)
     if addr >= M_LPSPI4 and addr < M_LPSPI4 + 0x78:
@@ -190,6 +193,9 @@ def reg_wr(addr: uint64, v: uint32):
         return
     if addr >= M_LPUART6 and addr < M_LPUART6 + 0x30:
         mu_wr(addr - M_LPUART6, v)
+        return
+    if addr >= M_LPUART5 and addr < M_LPUART5 + 0x30:
+        mu_wr(addr - M_LPUART5, v)
         return
     if addr >= M_LPI2C1 and addr < M_LPI2C1 + 0x180:
         mi_wr(addr - M_LPI2C1, v)

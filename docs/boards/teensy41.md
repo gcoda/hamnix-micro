@@ -19,6 +19,7 @@ order in which the first power-up was to find out what works.
 | Checks | `make test-teensy ADDER=../adder` (optionally `PJRC_CORES=<checkout of PaulStoffregen/cores>`) |
 | Console | LPUART6 = the Teensy's `Serial1`: pin 1 TX, pin 0 RX, 115200 8N1, 3.3 V |
 | LED | pin 13 (the orange LED) |
+| Modem line | LPUART5 = `Serial8`: pin 35 TX, pin 34 RX, 115200 8N1, 3.3 V, as `/dev/eia2`; RTS 36, CTS 37, DTR 41, RI 31, reset 40, supply switch 30 (GPIOs, words of `/dev/eia2ctl`). No pin is touched until the line is used. Model-tested only: [`../phone.md`](../phone.md) 3a |
 | Storage | the built-in microSD socket at `/sd` (FAT32) |
 | USB | the micro-USB socket as a USB device (since 2026-12-04, model-tested only): the console's second line as `/dev/ttyACM0` on a PC, and the functions of `/dev/usb/ctl` (9p, drive, mtp, net with ssh, ecm); full speed; [`../usb.md`](../usb.md), section 8a |
 

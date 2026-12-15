@@ -211,9 +211,10 @@ hmicro_vectors:
         .word   pendsv_handler          /* 14 PendSV                      */
         .word   systick_handler         /* 15 SysTick                     */
         .word   dma0_irq_handler        /* IRQ 0: eDMA channel 0 = audio (MQS) */
-        .rept   24                      /* IRQ 1..24                      */
+        .rept   23                      /* IRQ 1..23                      */
         .word   irq_default_handler
         .endr
+        .word   eia2_irq_handler        /* IRQ 24: LPUART5 = the modem's line, /dev/eia2 (boards/teensy41/modem.ad) */
         .word   uart0_rx_handler        /* IRQ 25: LPUART6 = the console  */
         .rept   74                      /* IRQ 26..99                     */
         .word   irq_default_handler

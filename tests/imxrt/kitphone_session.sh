@@ -136,6 +136,13 @@ frame kp-msgs2
 touch_ tap 272 43                       # New
 sh 'sleep 1'
 frame kp-new
+# ---- the line: the Teensy's LPUART driver on the model (drivers/tty/lpuart_eia.ad)
+sh 'echo kp-line; cat /dev/eia2ctl; cat /dev/model/eia'
+sh 'echo reset > /dev/eia2ctl'          # the modem's reset line, pulsed: it restarts, phoned sets it up again
+mlog '^line reset$'
+sh 'sleep 8; echo kp-reset; cat /phone/status; cat /dev/model/eia; cat /dev/eia2ctl'
+sh 'echo flow on > /dev/eia2ctl; echo dtr off > /dev/eia2ctl; echo kp-flow; cat /dev/eia2ctl; phone; echo dtr on > /dev/eia2ctl; echo flow off > /dev/eia2ctl'
+mlog '^line dtr 1$'
 # ---- what it costs
 sh 'echo kp-blocks; cat /proc/blocks; echo kp-ps; ps; echo kp-mem; cat /proc/meminfo'
 sh 'echo kp-end'

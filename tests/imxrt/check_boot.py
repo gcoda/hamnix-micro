@@ -237,7 +237,9 @@ def main(argv):
     check(vec[16 + dma] == syms['dma0_irq_handler'] | 1 and syms['dma0_irq_handler'] != syms['irq_default_handler'], 'IRQ %d (DMA0_DMA16_IRQn) is the sound output\'s DMA handler (soc/imxrt1062/mqs.ad)' % dma)
     uirq = hdr.irqs['USB_OTG1_IRQn']
     check(vec[16 + uirq] == syms['board_usb1_handler'] | 1, 'IRQ %d (USB_OTG1_IRQn) is the USB device controller\'s handler (board_usb1_handler)' % uirq)
-    others = set(vec[16 + i] for i in range(nvec - 16) if i != irq and i != girq and i != dma and i != uirq)
+    mirq = hdr.irqs['LPUART5_IRQn']
+    check(vec[16 + mirq] == syms['eia2_irq_handler'] | 1 and syms['eia2_irq_handler'] != syms['irq_default_handler'], 'IRQ %d (LPUART5_IRQn) is the modem line\'s handler (eia2_irq_handler, boards/teensy41/modem.ad)' % mirq)
+    others = set(vec[16 + i] for i in range(nvec - 16) if i != irq and i != girq and i != dma and i != uirq and i != mirq)
     check(others == {syms['irq_default_handler'] | 1}, 'every other interrupt goes to irq_default_handler (reported as unexpected)')
 
     # ---- HEX file

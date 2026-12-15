@@ -71,6 +71,8 @@
         weak_handler dma0_irq_handler, 16
         weak_handler model_timer_handler, 16
         weak_handler model_uart1_handler, 16
+        weak_handler model_uart3_rx_handler, 16
+        weak_handler model_uart3_tx_handler, 16
         weak_handler usb_model_irq_handler, 16
         weak_handler lan9118_irq_handler, 16
 

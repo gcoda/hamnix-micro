@@ -40,7 +40,10 @@ from soc.imxrt1062.trng import trng_init, trng_rd, trng_k, trng_errors
 from tests.imxrt.models.trng_model import tm_reset, tm_mctl, tm_gens, tm_words, tm_rstdef, tm_bad, tm_ungated, tm_fail, tm_dead
 from soc.imxrt1062.soc import clk_compute, clk_pfd, clk_regs, clk_freq, clk_uart_root_osc, clk_usdhc1_root, clk_lpi2c_root_osc, clk_lpspi_root_pll2, ccm_gate_on, ccm_gate_off, CCM_GATE_LPUART6, CCM_GATE_USDHC1, CLK_CACRR, CLK_CBCDR, CLK_CBCMR, CLK_CSCMR1, CLK_CSCDR1, CLK_CSCDR2, CLK_PLL_ARM, CLK_PLL_SYS, CLK_PLL_SYS_NUM, CLK_PLL_SYS_DENOM, CLK_PLL_USB1, CLK_PFD_480, CLK_PFD_528, F_PLL1, F_PLL2, F_PLL3, F_CORE, F_IPG, F_PERCLK, F_UART, F_LPI2C, F_LPSPI, F_USDHC1, F_FLEXSPI
 
+from drivers.tty.lpuart_eia import lpuart_eia_add, lpuart_eia_mem, lpuart_eia_up, lpuart_eia_irq, lpuart_eia_take, lpuart_eia_put, lpuart_eia_flow, lpuart_eia_baud, le_overruns, le_dropped, le_errors, le_peak, le_throttled, le_rx_n, le_tx_n, le_rx_bytes, le_tx_bytes, le_irqs, LE_RXRING, LE_RTS, LE_CTS, LE_DTR, LE_RESET, LE_POWER
+
 LPUART6_T: uint64 = 0x40198000
+LPUART5_T: uint64 = 0x40194000
 LPI2C1_T: uint64 = 0x403F0000
 LPSPI4_T: uint64 = 0x403A0000
 GPIO2_T: uint64 = 0x401BC000
@@ -189,6 +192,143 @@ def test_lpuart():
     mu_stuck = 0
     lpuart_flush(LPUART6_T)
     test_lpuart_ring()
+
+
+# ---- the modem's line: drivers/tty/lpuart_eia.ad on the model at LPUART5 -------
+eia_mem: Array[2304, uint8]
+eia_big: Array[2048, uint8]
+eia_lines: uint32 = 0               # the output lines as the driver set them
+eia_cts: uint32 = 1
+eia_started: uint32 = 0
+
+
+def _eia_start(on: uint32) -> int32:
+    eia_started = eia_started + 1
+    return 0
+
+
+def _eia_set(line: uint32, on: uint32) -> int32:
+    if on != 0:
+        eia_lines = eia_lines | (cast[uint32](1) << line)
+    else:
+        eia_lines = eia_lines & (0xFFFFFFFF ^ (cast[uint32](1) << line))
+    return 0
+
+
+def _eia_get(line: uint32) -> uint32:
+    if line == LE_CTS:
+        return eia_cts
+    return 0
+
+
+# n bytes arrive, the interrupt taken after every `per` of them (and at the end)
+def _eia_feed(n: uint32, first: uint32, per: uint32):
+    i: uint32 = 0
+    while i < n:
+        mu_rx_inject((first + i) & 0xFF, 0)
+        i = i + 1
+        if (i % per) == 0 or i == n:
+            if mu_irq() != 0:
+                lpuart_eia_irq()
+
+
+# the model's clock until the transmitter has nothing left (the driver's
+# interrupt taken when the model asks); the interrupts taken
+def _eia_run() -> uint32:
+    irqs: uint32 = 0
+    n: uint32 = 0
+    while n < 200000 and (le_tx_n != 0 or (reg_rd(LPUART5_T + 0x14) & 0x400000) == 0):
+        delay_us(1)
+        if mu_irq() != 0:
+            lpuart_eia_irq()
+            irqs = irqs + 1
+        n = n + 1
+    return irqs
+
+
+def test_eia():
+    mu_reset_all()
+    lpuart_eia_add("eia2", "eia2ctl", LPUART5_T, 24000000, 0x3F, _eia_start, _eia_set, _eia_get)
+    check(cast[uint32](eia_started == 0 and mu_ctrl == 0), "eia: registering the line touches nothing")
+    lpuart_eia_mem(cast[uint64](&eia_mem[0]))
+    r: int64 = lpuart_eia_up()
+    check(cast[uint32](r == 0 and eia_started == 1 and (mu_ctrl & 0x82C0000) == 0x82C0000 and (mu_ctrl & 0x800000) == 0 and (mu_fifo & 0x88) == 0x88) & near(mu_baud_hz(), 115200, 10),
+          "eia: the first use starts it: 115200 baud, receiver and transmitter on, both FIFOs, the receive and overrun interrupts on, the transmit interrupt off")
+    check(cast[uint32](eia_lines == ((1 << LE_RTS) | (1 << LE_DTR) | (1 << LE_POWER))), "eia: RTS, DTR and the supply on, reset off")
+    check(cast[uint32](lpuart_eia_up() == 0 and eia_started == 1), "eia: started once")
+    # receiving
+    _eia_feed(3, 65, 3)
+    n: uint64 = lpuart_eia_take(&rbuf[0], 64)
+    check(cast[uint32](n == 3 and rbuf[0] == 65 and rbuf[1] == 66 and rbuf[2] == 67 and mu_irq() == 0 and lpuart_eia_take(&rbuf[0], 64) == 0), "eia: three bytes through the interrupt into the ring, in order; the request dropped; then nothing")
+    # the FIFO overrun: six bytes before the interrupt is taken
+    _eia_feed(6, 48, 6)
+    n = lpuart_eia_take(&rbuf[0], 64)
+    check(cast[uint32](n == 4 and rbuf[0] == 48 and rbuf[3] == 51 and le_overruns == 1 and (mu_flags & 0x80000) == 0), "eia: six bytes into the 4-byte FIFO with the interrupt held off: four kept, the overrun counted once and cleared")
+    _eia_feed(1, 120, 1)
+    check(cast[uint32](lpuart_eia_take(&rbuf[0], 64) == 1 and rbuf[0] == 120), "eia: ... and reception goes on")
+    mu_cfg = 0x20000000
+    mu_rx_inject(90, 1)
+    lpuart_eia_irq()
+    check(cast[uint32](le_errors == 1 and mu_cfg == 0x20000000 and (mu_flags & 0x20000) == 0 and lpuart_eia_take(&rbuf[0], 64) == 1), "eia: a framing error counted and cleared, STAT's configuration bits untouched, the byte kept")
+    mu_cfg = 0
+    # the ring full, no flow control: RTS stays on, bytes are dropped and counted
+    _eia_feed(LE_RXRING + 10, 0, 4)
+    ok: uint32 = cast[uint32](le_rx_n == LE_RXRING and le_dropped == 10 and le_peak == LE_RXRING and le_throttled == 0 and (eia_lines & 1) == 1)
+    n = lpuart_eia_take(&eia_big[0], 4096)
+    i: uint32 = 0
+    while i < LE_RXRING:
+        if cast[uint32](eia_big[i]) != (i & 0xFF):
+            ok = 0
+        i = i + 1
+    check(ok & cast[uint32](n == cast[uint64](LE_RXRING) and le_rx_n == 0), "eia: 2058 bytes with nobody reading and no flow control: 2048 kept, in order, 10 dropped and counted, RTS never taken away")
+    # RTS/CTS
+    check(cast[uint32](lpuart_eia_flow(1) == 0), "eia: flow on")
+    _eia_feed(1535, 0, 4)
+    a: uint32 = eia_lines & 1
+    _eia_feed(1, 0, 1)
+    b: uint32 = eia_lines & 1
+    lpuart_eia_take(&eia_big[0], 511)
+    c: uint32 = eia_lines & 1
+    lpuart_eia_take(&eia_big[0], 1)
+    d: uint32 = eia_lines & 1
+    check(cast[uint32](a == 1 and b == 0 and c == 0 and d == 1 and le_throttled == 1), "eia: RTS is taken away when the ring holds three quarters (1536 bytes) and given back at a half (1024)")
+    lpuart_eia_take(&eia_big[0], 4096)
+    # transmitting: the FIFO, the ring, the transmit interrupt
+    k: uint32 = 0
+    while k < 40:
+        buf[k] = cast[uint8](97 + (k % 26))
+        k = k + 1
+    w0: uint32 = mu_wire_n
+    t0: uint64 = model_time_us
+    n = lpuart_eia_put(&buf[0], 40)
+    tie: uint32 = cast[uint32]((mu_ctrl & 0x800000) != 0)
+    q: uint32 = le_tx_n
+    irqs: uint32 = _eia_run()
+    ok = cast[uint32](mu_wire_n == w0 + 40)
+    k = 0
+    while k < 40 and ok != 0:
+        if cast[uint32](mu_wire[w0 + k]) != cast[uint32](buf[k]):
+            ok = 0
+        k = k + 1
+    check(ok & cast[uint32](n == 40 and tie == 1 and q == 36 and (mu_ctrl & 0x800000) == 0 and mu_tx_lost == 0 and le_tx_n == 0), "eia: 40 bytes written: 4 into the FIFO, 36 into the ring with the transmit interrupt on; all 40 on the wire in order, the interrupt off afterwards")
+    info("eia: transmit interrupts for 36 queued bytes", cast[uint64](irqs))
+    info("eia: model microseconds for 40 characters", model_time_us - t0)
+    # CTS away: nothing moves; back: it goes
+    eia_cts = 0
+    w0 = mu_wire_n
+    n = lpuart_eia_put(&buf[0], 10)
+    held: uint32 = cast[uint32](le_tx_n == 10 and (mu_ctrl & 0x800000) == 0)
+    k = 0
+    while k < 2000:
+        delay_us(1)
+        k = k + 1
+    held = held & cast[uint32](mu_wire_n == w0 and mu_irq() == 0)
+    eia_cts = 1
+    lpuart_eia_put(&buf[0], 0)
+    _eia_run()
+    check(held & cast[uint32](n == 10 and mu_wire_n == w0 + 10 and le_tx_n == 0), "eia: with CTS away 10 bytes wait in the ring, the transmit interrupt off; with CTS back they go")
+    check(cast[uint32](lpuart_eia_flow(0) == 0 and lpuart_eia_baud(230400) == 0) & near(mu_baud_hz(), 230400, 20) & cast[uint32]((mu_ctrl & 0x82C0000) == 0x82C0000 and lpuart_eia_baud(100) == -22), "eia: baud 230400 taken (the interrupts on again), 100 refused")
+    lpuart_eia_baud(115200)
 
 
 # The console's transmit ring (lpuart_putq): the writer does not wait for the
@@ -724,6 +864,7 @@ def test_snvs():
 def main() -> int32:
     kputs("\nHamnix Micro i.MX RT driver test (register models, QEMU mps2-an500)\n")
     test_lpuart()
+    test_eia()
     test_gpio()
     test_clocks()
     test_lpi2c()

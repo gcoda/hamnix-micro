@@ -97,6 +97,8 @@ from soc.imxrt1062.mqs import mqs_init, mqs_start, mqs_stop, mqs_irqs, mqs_fifo_
 from drivers.audio.audio import audio_init, audio_fill, au_s, au_cap, au_on, au_ring0, au_hw_rate, au_gain, AS_USED, AS_RING, AS_BOARD, AU_NS
 from tests.imxrt.models.sai_model import msa_tick, msa_fs, msa_mqs_ok, msa_out_fn, msa_out_set, msa_tcsr, msa_frames, msa_empty, msa_unserved, msa_overflow, msa_badcfg
 from tests.imxrt.models.edma_model import mdm_irq_fn, mdm_irq_set, mdm_irqs
+from drivers.tty.lpuart_eia import lpuart_eia_add, lpuart_eia_irq, LE_RTS, LE_CTS, LE_DTR, LE_RI, LE_RESET, LE_POWER
+from tests.imxrt.models.lpuart_model import mu_rx_inject, mu_irq, mu_tx_take, mu_kick_fn, mu_kick_set, mu_rx_lost
 
 panel_up: uint32 = 0
 
@@ -818,6 +820,176 @@ def _audio_start():
     devtree_add("model/audio", cast[uint64](&_audio_rd), cast[uint64](&_audio_wr), 0)
 
 
+# ---- the modem's line ------------------------------------------------------------
+# /dev/eia2 and /dev/eia2ctl: the Teensy's driver (drivers/tty/lpuart_eia.ad)
+# on the LPUART model at LPUART5's address, whose wire is QEMU's UART3
+# (0x40007000; receive IRQ 18, transmit IRQ 19): the model's shift register
+# is that UART's transmit register, a byte moving when the last has gone
+# (its transmit interrupt); a byte that arrives is put into the model's
+# FIFO and the driver's interrupt handler is called when the model asks for
+# it.  With tests/imxrt/kitsys.sh's KITSYS_PHONE the emulated modem
+# (tests/phone/modem.py) is at the UART's other end.
+#
+# The lines: RTS away stops this side taking bytes from the UART (QEMU then
+# holds the sender, as a modem that sees its CTS go away stops); a reset
+# pulse, the supply and DTR go to the modem in band, as the byte 0xFF and a
+# letter (R: reset released; P, p: supply on, off; D, d: DTR on, off), which
+# modem.py --lines understands; CTS and RI are set by the test:
+#
+#   /dev/model/eia     cts on|off, ri on|off.  Read: "rts on dtr on reset
+#                      off power on cts on ri off resets N escapes N lost N"
+#                      (resets: reset pulses; lost: bytes that came before
+#                      the line was up)
+KE_UART3: uint64 = 0x40007000
+ke_out: uint32 = 0x25                    # RTS, DTR and the supply on
+ke_cts: uint32 = 1
+ke_ri: uint32 = 0
+ke_resets: uint32 = 0
+ke_escapes: uint32 = 0
+
+
+def _ke_pump():                         # interrupts masked
+    if (mmio_read32(KE_UART3 + 4) & 1) == 0:
+        b: uint32 = mu_tx_take()
+        if b != 0xFFFFFFFF:
+            mmio_write32(KE_UART3, b)
+
+
+def _ke_kick() -> int32:
+    _ke_pump()
+    return 0
+
+
+def model_uart3_tx_handler():           # IRQ 19: the byte has gone
+    irq: uint32 = cpu_irq_save()
+    mmio_write32(KE_UART3 + 0xC, 1)
+    _ke_pump()
+    if mu_irq() != 0:
+        lpuart_eia_irq()
+    cpu_irq_restore(irq)
+
+
+def model_uart3_rx_handler():           # IRQ 18: a byte has come
+    irq: uint32 = cpu_irq_save()
+    mmio_write32(KE_UART3 + 0xC, 2)
+    while (ke_out & 1) != 0 and (mmio_read32(KE_UART3 + 4) & 2) != 0:
+        mu_rx_inject(mmio_read32(KE_UART3) & 255, 0)
+        if mu_irq() != 0:
+            lpuart_eia_irq()
+    cpu_irq_restore(irq)
+
+
+def _ke_escape(c: uint32):              # interrupts masked
+    k: uint32 = 0
+    while k < 2:
+        while (mmio_read32(KE_UART3 + 4) & 1) != 0:
+            k = k
+        if k == 0:
+            mmio_write32(KE_UART3, 0xFF)
+        else:
+            mmio_write32(KE_UART3, c)
+        k = k + 1
+    ke_escapes = ke_escapes + 1
+
+
+def _ke_start(on: uint32) -> int32:
+    mu_kick_fn = _ke_kick
+    mu_kick_set = 1
+    mmio_write32(KE_UART3 + 0x10, 16)
+    mmio_write32(KE_UART3 + 8, 0xF)     # TX_EN, RX_EN and both interrupts
+    _nvic_on(18)
+    _nvic_on(19)
+    return 0
+
+
+def _ke_set(line: uint32, on: uint32) -> int32:
+    irq: uint32 = cpu_irq_save()
+    was: uint32 = (ke_out >> line) & 1
+    if on != 0:
+        ke_out = ke_out | (cast[uint32](1) << line)
+    else:
+        ke_out = ke_out & (0xFFFFFFFF ^ (cast[uint32](1) << line))
+    if was != on:
+        if line == LE_RTS and on != 0:
+            mmio_write32(0xE000E200, cast[uint32](1) << 18)    # take the bytes that waited
+        elif line == LE_RESET and on == 0:
+            ke_resets = ke_resets + 1
+            _ke_escape(82)
+        elif line == LE_POWER:
+            _ke_escape(112 - 32 * on)
+        elif line == LE_DTR:
+            _ke_escape(100 - 32 * on)
+    cpu_irq_restore(irq)
+    return 0
+
+
+def _ke_get(line: uint32) -> uint32:
+    if line == LE_CTS:
+        return ke_cts
+    if line == LE_RI:
+        return ke_ri
+    return 0
+
+
+def _ke_word(o: Ptr[DtOut], name: Ptr[uint8], v: uint32):
+    dt_s(o, name)
+    if v != 0:
+        dt_s(o, " on ")
+    else:
+        dt_s(o, " off ")
+
+
+def _eia_model_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    t: Array[160, uint8]
+    o: DtOut
+    o.p = &t[0]
+    o.n = 0
+    o.cap = 160
+    _ke_word(&o, "rts", (ke_out >> LE_RTS) & 1)
+    _ke_word(&o, "dtr", (ke_out >> LE_DTR) & 1)
+    _ke_word(&o, "reset", (ke_out >> LE_RESET) & 1)
+    _ke_word(&o, "power", (ke_out >> LE_POWER) & 1)
+    _ke_word(&o, "cts", ke_cts)
+    _ke_word(&o, "ri", ke_ri)
+    dt_s(&o, "resets ")
+    dt_u(&o, cast[uint64](ke_resets))
+    dt_s(&o, " escapes ")
+    dt_u(&o, cast[uint64](ke_escapes))
+    dt_s(&o, " lost ")
+    dt_u(&o, cast[uint64](mu_rx_lost))
+    dt_c(&o, 10)
+    return devtree_text(&t[0], o.n, buf, n, pos)
+
+
+def _eia_model_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    s: DtIn
+    dt_in(&s, buf, n)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    which: uint32 = 0
+    if dt_word(&s, "cts") != 0:
+        which = 1
+    elif dt_word(&s, "ri") != 0:
+        which = 2
+    v: uint32 = 2
+    if dt_word(&s, "on") != 0:
+        v = 1
+    elif dt_word(&s, "off") != 0:
+        v = 0
+    if which == 0 or v == 2:
+        return dt_fail(-22, "eia model: cts on|off, ri on|off")
+    if which == 1:
+        ke_cts = v
+    else:
+        ke_ri = v
+    return cast[int64](n)
+
+
+def _eia_start():
+    lpuart_eia_add("eia2", "eia2ctl", 0x40194000, 24000000, 0x3F, _ke_start, _ke_set, _ke_get)
+    devtree_add("model/eia", cast[uint64](&_eia_model_rd), cast[uint64](&_eia_model_wr), 0)
+
+
 # The on-chip clock (soc/imxrt1062/snvs.ad) over its model, whose battery
 # is four words of the emulator's memory that a test keeps from one
 # emulator to the next (tests/imxrt/rtc_test.py), and whose time is the
@@ -835,6 +1007,7 @@ def board_devices_start() -> int32:
     msn_clock_set = 1
     snvs_start()
     _audio_start()
+    _eia_start()
     mmio_write32(0x40005010, 16)         # UART1: the fastest divider the model takes
     mmio_write32(0x40005008, 1)          # TX_EN
     devtree_add("model/panel", cast[uint64](&_panel_rd), cast[uint64](&_panel_wr), 0)

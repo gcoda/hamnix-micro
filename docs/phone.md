@@ -53,7 +53,8 @@ comes in takes the screen from whatever is on it.
 | the files from a program's side | `lib/phone/client.ad` | mounts `/srv/phone` at `/phone` when it is not there; used by the tools and flick |
 | `phone`, `sms` | `user/progs/phone.ad`, `sms.ad` | the shell's tools |
 | flick's apps | `lib/flick/phone.ad`, `lib/flick/msgs.ad` | section 6 |
-| the modem's line on the QEMU boards | `/dev/eia2`: `drivers/tty/cmsdk_eia.ad` on UART3 | the Teensy has no such file yet (section 10) |
+| the modem's line on the Teensy | `/dev/eia2`, `/dev/eia2ctl`: `drivers/tty/lpuart_eia.ad` on LPUART5 (`boards/teensy41/modem.ad`) | interrupt-driven, with rings; RTS/CTS, DTR, RI, reset and the supply as words of the ctl file (section 3a); model-tested, no modem wired |
+| the modem's line on the QEMU boards | `/dev/eia2`: `drivers/tty/cmsdk_eia.ad` on UART3 | polled |
 
 Nothing of it is in the kernel. A board without a modem pays for three
 programs in `/bin` (section 11) and nothing else: phoned is not started by
@@ -203,6 +204,76 @@ later. phoned ending at the wrong moment can make a message appear twice
 **Memory.** phoned holds no message and no list: the engine's line and
 transmit buffers, one PDU, the 9P message buffers, eight event lines: 14
 KB of data (section 11).
+
+## 3a. The modem's line on the Teensy
+
+**Not on hardware: no modem is wired.** Tested against the LPUART's
+register model, and in the kit's emulator with the emulated modem at the
+model's other end (section 9).
+
+`/dev/eia2` is LPUART5, the Teensy 4.1's `Serial8`
+(`drivers/tty/lpuart_eia.ad`; the pins in `boards/teensy41/modem.ad`, each
+a constant or one line there). The wiring to an EG25-G Mini PCIe card,
+whose UART and control pins are **3.3 V** (its hardware design V1.0, table 8
+and section 3.9: no level shifter on these; its PCM pins are 1.8 V,
+section 7):
+
+| Teensy pin | | Card pin | | Needed |
+|--|--|--|--|--|
+| 35 (TX8) | LPUART5 TX | 11 UART_RX | | yes |
+| 34 (RX8) | LPUART5 RX | 13 UART_TX | | yes |
+| GND | | any GND | | yes |
+| 36 | RTS, a GPIO, low = "send" | 23 UART_CTS | | for `flow on` |
+| 37 | CTS, a GPIO, low = "send" | 25 UART_RTS | | for `flow on` |
+| 41 | DTR, low = "stay awake" | 31 DTR | | for the modem's sleep (`AT+QSCLK=1`) |
+| 31 | RI, low = a call or a message | 17 RI | | to wake the tablet (not used yet) |
+| 40 | reset, open drain, low = reset | 22 PERST# | | to restart a modem that stopped answering |
+| 30 | high = on | the enable of a switch in the card's 3.3 V supply | | to really turn it off; a Mini PCIe card has no power key |
+
+LPUART5's own RTS and CTS pads are the PSRAM's data lines on the Teensy
+4.1, so RTS and CTS are GPIOs moved and read by the driver. Nothing touches
+any of these pins until the line is first used: a Teensy without a modem
+has them as before.
+
+```
+hamsh$ cat /dev/eia2ctl
+baud 115200 flow off up 1
+rts on cts on dtr on ri off reset off power on
+rx 4017 tx 1370 overruns 0 dropped 0 errors 0 peak 58 throttled 0 stalled 0 irqs 4017
+hamsh$ echo reset > /dev/eia2ctl        # the reset line held 300 ms (reset MS: another time)
+```
+
+| `/dev/eia2ctl` | |
+|--|--|
+| `baud N` | 9600 to 921600; 115200 at the start, the EG25-G's default (`AT+IPR`) |
+| `flow on\|off` | RTS/CTS. Off at the start: RTS stays on, CTS is not looked at |
+| `dtr on\|off` | on at the start |
+| `reset [MS]` | the reset line held for MS milliseconds (300: PERST# wants 150 to 460) |
+| `power on\|off` | the supply switch |
+
+`on` and `off` are what a line means; which level that is, is the board's
+business. A line a board has not got reads `-`.
+
+**Receiving** is by interrupt into a ring of 2048 bytes (178 ms at 115200
+baud); a read of `/dev/eia2` waits for the first byte and returns what is
+there. The UART's own FIFO holds four bytes: the interrupt may be held off
+for 350 us before a byte is lost, and `overruns` counts the times that
+happened; `dropped` counts bytes that found the ring full, `peak` is the
+fullest it has been. With `flow on`, RTS is taken away at three quarters
+of the ring and given back at a half (`throttled`). **Sending**: a write
+goes into a ring of 256 bytes that the transmit interrupt empties and
+returns when the last byte has gone to the transmitter; with `flow on` a
+write that finds CTS away looks again every millisecond (`stalled`) and
+fails after a second without a byte moving. No polling otherwise: an idle
+line costs nothing (the QEMU boards' polled driver wakes the processor 230
+times a second with phoned waiting on it).
+
+The phone's own choice is `flow off`: AT commands are short, the modem's
+longest answer (a full message store listed) is 7 KB at 11.5 KB a second,
+and phoned's reader takes bytes as they come (the kit's whole test
+session: 4017 bytes in, the ring never fuller than 58). `overruns` and
+`dropped` on the board will say whether that holds; `/etc/phone.conf` can
+turn flow control on (section 3).
 
 ## 4. The AT state machine
 
@@ -451,7 +522,8 @@ device's, from the same specifications.
 | `tests/phone/smspdu.py` | `make test` | the PC's codec: known PDUs, packing, round trips of every kind of text (36 checks) |
 | `tests/phone/host_test.py` | `make test` | `lib/phone` compiled for the PC (`tests/phone/host.sh`), the modem at its other end, in a time of the test's own. The codec: known PDUs, and 317 texts encoded and decoded by both sides, byte for byte. 87 checks of scenarios: calls both ways and every way they end, messages (alphabets, parts in any order, a part that never comes, `+CMT`, a full store at the start, a message that cannot be kept), garbage, a lost command, a slow modem, answers a byte at a time, a restart in a call and a silent one, no modem, no SIM, a PIN, no service, roaming, power off and on, both vendors. **1000 fuzzed runs**: noise and unsolicited lines between the lines of every answer, lost commands and restarts at random, calls and messages both ways; afterwards every message that came is there once and whole, every message sent went out once or was said to have failed, no call is left and the status is the modem's |
 | `tests/phone/phone_test.py` | `make test`, `make test-m4` | phoned in the system, the modem on `/dev/eia2`: the files, `phone` and `sms`, calls, messages, events, marking and deleting, phoned killed and started again (a queued message is sent), the modem restarting, a restart of the whole system with the card kept (41 checks) |
-| `tests/imxrt/kitphone.sh` | `make test-teensy` | the Teensy's image with flick: dial from the Phone app, the screen of a call that comes in, answer, hang up, a message that arrives shown in Messages with its notification, a message written on the on-screen keyboard received by the modem; the ring's sound |
+| `tests/imxrt/drvtest.sh` (`test_eia`) | `make test-teensy` | the Teensy's line driver against the LPUART's register model: start, receive, an overrun of the FIFO, a full ring, RTS at three quarters and a half, the transmit ring and its interrupt, CTS away and back, another baud rate (15 checks) |
+| `tests/imxrt/kitphone.sh` | `make test-teensy` | **on the Teensy's line driver**: `/dev/eia2` is `drivers/tty/lpuart_eia.ad` over the LPUART model, whose wire is an emulated UART with the emulated modem (as an EG25-G) behind it; the reset line and DTR reach the modem (`modem.py --lines`). The Teensy's image with flick: dial from the Phone app, the screen of a call that comes in, answer, hang up, a message that arrives shown in Messages with its notification, a message written on the on-screen keyboard received by the modem; the ring's sound |
 
 The fuzzed runs found what the scenarios did not: an answer that comes
 after its command was given up was taken for the next command's (a whole
@@ -461,16 +533,11 @@ the message store reused before its clearing was confirmed.
 
 ## 10. What is left
 
-- **The modem's line on the Teensy.** `/dev/eia2` exists on the QEMU
-  boards only. The Teensy needs one of its LPUARTs as such a file, with
-  the receiver on its interrupt and a ring (115200 baud is a byte every 87
-  us; the QEMU boards' driver polls once a tick), and RTS/CTS if the
-  module wants them. Which pins: with the board.
-- **Power.** The module's power key and reset line (GPIOs: `power on` that
-  really powers it up, a reset when it stops answering), its sleep (DTR or
-  the vendor's command, and the 15 s questions replaced by unsolicited
-  lines: `+CREG`, signal reports, `+CLCC` or `+CIEV`), RING as a wake-up
-  source for the tablet's own sleep ([`power.md`](power.md)).
+- **The modem's line on the board**: built and model-tested (section 3a),
+  never run with a modem.
+- **RI as a wake-up source** for the tablet's own sleep
+  ([`power.md`](power.md)): the line is read (`ri` in `/dev/eia2ctl`), no
+  interrupt is taken from it yet.
 - **Call audio**: section 7.
 - **Mobile data** (the plan, not built). The network stack is netd's
   ([`net.md`](net.md)), on `/net/ether0`. Two ways to give it the modem:
@@ -521,8 +588,11 @@ thread, which a read of the serial line that does not wait would save. On
 the QEMU boards, which copy programs into RAM, phoned's block is 64 KB.
 The QEMU boards' serial driver is polled: an idle system with phoned
 waiting on the line wakes 230 times a second there (1000 before the
-driver learnt to look less often at a silent line); the Teensy's driver
-is to be interrupt-driven (section 10).
+driver learnt to look less often at a silent line); the Teensy's is
+interrupt-driven (section 3a). It costs 8.6 KB of the kernel's flash
+(7.2 KB of it the driver, a third of that the text of its ctl file), 232
+bytes of kernel data, and 2.3 KB of kernel heap for its two rings from
+the first use of the line on (2026-12-15).
 
 ## 12. Choices that could have gone the other way
 

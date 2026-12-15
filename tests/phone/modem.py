@@ -11,12 +11,18 @@ into the engine.  The few vendor commands the phone software uses are in
 PROFILES, one table a vendor, so the chosen module's quirks go in one
 place.  It is no radio: calls and messages come from a script.
 
-    modem.py --unix PATH [--listen] [--profile simcom] [--ctl FIFO] [--log FILE]
+    modem.py --unix PATH [--listen] [--profile simcom] [--ctl FIFO] [--log FILE] [--lines]
 
 --ctl names a FIFO (made if missing) that takes one scenario command a
 line (below; stdin takes them too when it is a terminal or --stdin is
 given); --log gets a line for everything the phone side did ("dial N",
 "answer", "hangup", "sent NUMBER TEXT", "cmd AT...").
+
+--lines: the wire also carries the modem's reset line, supply and DTR, as
+the byte 0xFF and a letter (R: the reset line was pulsed; P, p: the supply
+on, off; D, d: DTR on, off): what the kit's emulator sends when the
+Teensy's driver moves those lines (tests/imxrt/kitsys/devices.ad).  The log
+gets "line reset", "line power 0|1", "line dtr 0|1".
 
 Scenario commands (Modem.command):
     ring NUMBER             an incoming call (no number: withheld)
@@ -29,6 +35,7 @@ Scenario commands (Modem.command):
     urc LINE                any unsolicited line
     garbage HEX             raw bytes
     reset                   the modem restarts: banner, echo on, settings gone
+    hang                    it takes nothing and says nothing until it is reset (the scenario's, or the line's)
     off / on                power lost / back (silent, then the banner)
     sim absent|ready|pin    the SIM
     reg STAT [OPERATOR]     registration (0 none, 1 home, 2 searching, 3 denied, 5 roaming)
@@ -140,6 +147,9 @@ class Modem:
         self.profile_name = profile
         self.p = PROFILES[profile]
         self.powered = True
+        self.supplied = True            # the supply switch (--lines)
+        self.hung = False               # takes and says nothing until it is reset (scenario: hang)
+        self.dtr = True
         self.sim = "ready"
         self.pin = "1234"
         self.stat = 1
@@ -210,7 +220,7 @@ class Modem:
             self.logf.flush()
 
     def raw(self, data):
-        if not self.powered:
+        if not self.powered or self.hung:
             return
         if self.fragment:
             for i in range(len(data)):
@@ -257,7 +267,7 @@ class Modem:
 
     # ---- input from the phone side
     def feed(self, data):
-        if not self.powered:
+        if not self.powered or self.hung:
             return
         for b in data:
             if self.entry is not None:
@@ -684,6 +694,26 @@ class Modem:
                 continue
             self.urc(b)
 
+    # ---- the lines beside RX and TX (Link, --lines)
+    def line_change(self, c):
+        if c == "R":
+            self.log("line reset")
+            if self.supplied:
+                self.hung = False
+                self.restart()
+        elif c in "Pp":
+            self.log("line power %d" % (c == "P"))
+            self.supplied = c == "P"
+            if self.supplied:
+                self.hung = False
+                self.restart()
+            else:
+                self.powered = False
+                self.calls = []
+        elif c in "Dd":
+            self.dtr = c == "D"
+            self.log("line dtr %d" % self.dtr)
+
     # ---- SMS
     def fmt_stored(self, name, idx, st, pdu):
         pre = "%s: " % name + ("%d," % idx if idx is not None else "")
@@ -792,7 +822,10 @@ class Modem:
         elif c == "garbage":
             self.raw(bytes.fromhex(rest.strip()))
         elif c == "reset":
+            self.hung = False
             self.restart()
+        elif c == "hang":
+            self.hung = True
         elif c == "off":
             self.powered = False
             self.calls = []
@@ -836,8 +869,10 @@ class Modem:
 
 class Link:
     """A Modem on a Unix socket, in real time, in a thread of its own."""
-    def __init__(self, path, listen=True, profile="generic", log=None, ring_every=3.0):
+    def __init__(self, path, listen=True, profile="generic", log=None, ring_every=3.0, lines=False):
         self.path = path
+        self.lines = lines
+        self.esc = False                # the last byte was 0xFF (--lines)
         self.lock = threading.RLock()
         self.conn = None
         self.srv = None
@@ -919,7 +954,24 @@ class Link:
                     continue
                 with self.lock:
                     self.modem.advance(time.monotonic() - self.t0)
+                    if self.lines:
+                        data = self._lines(data)
                     self.modem.feed(data)
+
+    def _lines(self, data):
+        """Take the line changes (0xFF and a letter) out of the bytes; the rest."""
+        out = bytearray()
+        for b in data:
+            if self.esc:
+                self.esc = False
+                self.modem.feed(bytes(out))
+                out = bytearray()
+                self.modem.line_change(chr(b))
+            elif b == 0xFF:
+                self.esc = True
+            else:
+                out.append(b)
+        return bytes(out)
 
 
 def main():
@@ -931,9 +983,10 @@ def main():
     ap.add_argument("--log")
     ap.add_argument("--stdin", action="store_true")
     ap.add_argument("--ring-every", type=float, default=3.0)
+    ap.add_argument("--lines", action="store_true", help="0xFF and a letter on the wire are the reset line, the supply and DTR")
     a = ap.parse_args()
     log = open(a.log, "w") if a.log else None
-    link = Link(a.unix, a.listen, a.profile, log, a.ring_every)
+    link = Link(a.unix, a.listen, a.profile, log, a.ring_every, a.lines)
 
     def take(f):
         for ln in f:

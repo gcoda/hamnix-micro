@@ -23,11 +23,15 @@
 #                        boot: the boot shell enters level N by itself
 #   KITSYS_FLASH=1       the image also has the Teensy's flash region driver
 #                        over its model (tests/imxrt/etc_test.py)
-#   KITSYS_PHONE=1       the image also has a fourth UART as /dev/eia2 with
-#                        the emulated modem (tests/phone/modem.py) at its
-#                        other end, and phoned, phone and sms in /bin
-#                        (tests/imxrt/kitphone.sh); the session's `modem`
-#                        writes the modem's script, $B/modem.log is its log
+#   KITSYS_PHONE=1       the emulated modem (tests/phone/modem.py) is at the
+#                        other end of /dev/eia2 (the Teensy's LPUART driver
+#                        on the LPUART model, whose wire is QEMU's fourth
+#                        UART: tests/imxrt/kitsys/devices.ad), and phoned,
+#                        phone and sms are in /bin (tests/imxrt/kitphone.sh);
+#                        the session's `modem` writes the modem's script,
+#                        $B/modem.log is its log
+#   KITSYS_MODEM=NAME    ... the modem's personality (generic, simcom,
+#                        quectel; default quectel)
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 ADDER="${ADDER:-../adder}"
@@ -59,16 +63,11 @@ if [ -n "${KITSYS_FLASH:-}" ]; then
     T41_SWAPS="boards/mps2_an500/devices.ad=$B/devices_flash.ad soc/imxrt/reg.ad=tests/imxrt/models/reg.ad soc/imxrt/delay.ad=tests/imxrt/models/delay.ad"
     T41_OBJS="$T41_OBJS $B/flexnor_c.o"
 fi
-# KITSYS_PHONE=1 (tests/imxrt/kitphone.sh): the modem's line, UART3 of the
-# QEMU board through the QEMU boards' driver (drivers/tty/cmsdk_eia.ad): the
-# Teensy has no such file yet (docs/phone.md, section 10)
+# KITSYS_PHONE=1 (tests/imxrt/kitphone.sh): the emulated modem on the wire
+# of /dev/eia2 (the fourth -serial is QEMU's UART3, which the kit's devices
+# give the LPUART model as its wire), the phone's programs in /bin
 QPHONE=""; MODEMPID=""
 if [ -n "${KITSYS_PHONE:-}" ]; then
-    mkdir -p $B
-    sed -e 's/^from fs.devtree import /from drivers.tty.cmsdk_eia import cmsdk_eia_add\nfrom fs.devtree import /' \
-        -e 's/^    devtree_add("model\/cardkb", .*/&\n    cmsdk_eia_add("eia2", 0x40007000)/' tests/imxrt/kitsys/devices.ad > $B/devices_phone.ad
-    [ "$(grep -c 'cmsdk_eia_add' $B/devices_phone.ad)" = 2 ] || { echo "FAIL: /dev/eia2 could not be put into the kit's devices ($B/devices_phone.ad)"; exit 1; }
-    T41_SWAPS="boards/mps2_an500/devices.ad=$B/devices_phone.ad soc/imxrt/reg.ad=tests/imxrt/models/reg.ad soc/imxrt/delay.ad=tests/imxrt/models/delay.ad"
     PROGS="$PROGS phoned phone sms"
     QPHONE="-serial unix:$B/modem.sock"
 fi
@@ -137,7 +136,7 @@ QFLAGS="-M mps2-an500 -nographic -monitor none -serial stdio -no-reboot -icount 
 rm -f $B/uart.in $B/frames.bin $B/audio.bin; mkfifo $B/uart.in; : > $B/shell.out
 if [ -n "$QPHONE" ]; then
     rm -f $B/modem.sock $B/modem.ctl $B/modem.log
-    python3 -I tests/phone/modem.py --unix $B/modem.sock --listen --ctl $B/modem.ctl --log $B/modem.log --ring-every 2 2> $B/modem.err &
+    python3 -I tests/phone/modem.py --unix $B/modem.sock --listen --lines --profile ${KITSYS_MODEM:-quectel} --ctl $B/modem.ctl --log $B/modem.log --ring-every 2 2> $B/modem.err &
     MODEMPID=$!
     for i in $(seq 100); do [ -S $B/modem.sock ] && [ -p $B/modem.ctl ] && break; sleep 0.1; done
     [ -S $B/modem.sock ] || { echo "FAIL: the emulated modem did not start ($B/modem.err)"; exit 1; }

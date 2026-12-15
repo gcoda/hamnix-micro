@@ -18,6 +18,16 @@
 #                from the 24 MHz root, onto a wire log
 # Test controls: mu_rx_inject(byte, error), mu_stuck (transmitter never
 # finishes), mu_baud_hz() (what the BAUD register means).
+#
+# One model: tests/imxrt/models/reg.ad answers with it at LPUART6 (the
+# Teensy's console) and at LPUART5 (the modem's line, /dev/eia2); no image
+# drives both.
+#
+# The wire may be somebody else's (the kit's emulator gives it an emulated
+# UART of QEMU's, with the emulated modem behind it: tests/imxrt/kitsys/
+# devices.ad): with mu_kick_set, a byte written to DATA calls mu_kick_fn,
+# mu_tx_take() hands over the next byte of the FIFO when the wire can take
+# one, and mu_tick moves nothing.
 
 MU_STAT_W1C: uint32 = 0x001F0000         # IDLE OR NF FE PF
 MU_STAT_CFG: uint32 = 0x3E000000         # MSBF RXINV RWUID BRK13 LBKDE
@@ -43,6 +53,8 @@ mu_wire_n: uint32 = 0
 mu_tx_lost: uint32 = 0
 mu_rx_lost: uint32 = 0
 mu_stuck: uint32 = 0
+mu_kick_fn: Fn[int32]
+mu_kick_set: uint32 = 0
 
 
 def mu_reset_regs():
@@ -151,6 +163,8 @@ def mu_wr(off: uint64, v: uint32):
         else:
             mu_tx[mu_txn] = v & 0xFF
             mu_txn = mu_txn + 1
+            if mu_kick_set != 0:
+                mu_kick_fn()
     elif off == 0x24:
         mu_modir = v
     elif off == 0x28:
@@ -163,9 +177,23 @@ def mu_wr(off: uint64, v: uint32):
         mu_water = v & 0x30003
 
 
+# The next byte of the transmit FIFO for a wire of the caller's own, or
+# 0xFFFFFFFF when there is none (or the transmitter is off).
+def mu_tx_take() -> uint32:
+    if mu_txn == 0 or (mu_ctrl & 0x80000) == 0:
+        return 0xFFFFFFFF
+    b: uint32 = mu_tx[0]
+    i: uint32 = 1
+    while i < mu_txn:
+        mu_tx[i - 1] = mu_tx[i]
+        i = i + 1
+    mu_txn = mu_txn - 1
+    return b
+
+
 # One microsecond of the transmitter.
 def mu_tick():
-    if mu_stuck != 0:
+    if mu_stuck != 0 or mu_kick_set != 0:
         return
     if mu_shift_left > 0:
         mu_shift_left = mu_shift_left - 1

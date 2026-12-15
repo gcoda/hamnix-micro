@@ -193,6 +193,21 @@ def main(fdir, font, shell, mlog, audio):
     if f:
         check(K.text_at(f, 56, 26, 'To:', DIM), 'Messages: New: a number is asked for')
 
+    # the line: the Teensy's LPUART driver, the LPUART model, the emulated modem behind it
+    ln = part('kp-line', 5)
+    m = re.match(r'^rx (\d+) tx (\d+) overruns (\d+) dropped (\d+) errors (\d+) peak (\d+) throttled (\d+) stalled (\d+) irqs (\d+)$', ln[2] if len(ln) > 2 else '')
+    check(len(ln) > 3 and ln[0] == 'baud 115200 flow off up 1' and ln[1] == 'rts on cts on dtr on ri off reset off power on', '/dev/eia2ctl: 115200 baud, up, the lines (%r)' % ln[:2])
+    check(bool(m) and int(m.group(1)) > 1000 and int(m.group(2)) > 300 and m.group(3, 4, 5) == ('0', '0', '0') and int(m.group(9)) > 500,
+          'the whole session went over the interrupt-driven line: %s' % (ln[2] if len(ln) > 2 else '?'))
+    if m:
+        print('info: /dev/eia2: the fullest the 2048-byte receive ring has been: %s bytes' % m.group(6))
+    check(len(ln) > 3 and ln[3].startswith('rts on dtr on reset off power on cts on ri off resets 0 '), 'the model\'s lines before the reset (%r)' % (ln[3] if len(ln) > 3 else '?'))
+    rs = part('kp-reset', 14)
+    check('line reset' in modem and modem.count('restart') >= 1 and 'modem ready' in rs and any(l.startswith('rts on dtr on reset off power on cts on ri off resets 1 ') for l in rs),
+          '"reset" written to /dev/eia2ctl: the reset line pulsed once, the modem restarted, phoned set it up again (modem ready)')
+    fl = part('kp-flow', 14)
+    check(len(fl) > 2 and fl[0] == 'baud 115200 flow on up 1' and fl[1] == 'rts on cts on dtr off ri off reset off power on' and 'modem ready' in fl and 'line dtr 0' in modem and 'line dtr 1' in modem,
+          'flow on, dtr off: shown in /dev/eia2ctl, DTR reaches the modem, the phone goes on with RTS/CTS in use')
     # what it costs, for docs/phone.md
     blk = [l for l in part('kp-blocks', 14) if re.search(r' (phoned|flick)( |$)', l)]
     for l in blk:

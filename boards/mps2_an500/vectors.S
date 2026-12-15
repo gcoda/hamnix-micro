@@ -59,7 +59,13 @@ hmicro_vectors:
         .word   usb_model_irq_handler   /* IRQ 15 (weak): the USB test's
                                            controller model raises the
                                            Teensy's USB_OTG1 interrupt here */
-        .rept   16                      /* external interrupts 16..31     */
+        .rept   2                       /* external interrupts 16, 17     */
+        .word   irq_default_handler
+        .endr
+        .word   model_uart3_rx_handler  /* IRQ 18: UART3 receive (weak): the
+                                           kit test's wire to the modem    */
+        .word   model_uart3_tx_handler  /* IRQ 19: UART3 transmit (weak)  */
+        .rept   12                      /* external interrupts 20..31     */
         .word   irq_default_handler
         .endr
         .size hmicro_vectors, . - hmicro_vectors

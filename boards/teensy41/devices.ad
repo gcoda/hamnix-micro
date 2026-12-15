@@ -65,6 +65,7 @@ from soc.imxrt1062.progflash import progflash_start, pf_flush_fn, pf_flush_set
 from soc.imxrt1062.soc import dcache_inval_dma, icache_invalidate
 from kernel.rt import rt_memcpy
 from fs.devtree import devtree_add
+from board.modem import t41_modem_add
 
 extern def __audio_mem_start()
 extern def __audio_mem_end()
@@ -235,4 +236,5 @@ def board_devices_start() -> int32:
         i2c_up = 1
     else:
         kputs("i2c: LPI2C1 did not start; no I2C\n")
+    t41_modem_add()                     # /dev/eia2, /dev/eia2ctl: the modem's line (board/modem.ad); no pin is touched until it is used
     return 0

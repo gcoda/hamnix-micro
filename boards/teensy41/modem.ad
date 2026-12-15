@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro board: Teensy 4.1, the modem's serial line: /dev/eia2 and
+# /dev/eia2ctl (drivers/tty/lpuart_eia.ad; docs/phone.md 3a has the wiring).
+#
+# UNTESTED ON HARDWARE: no modem is wired yet.  The pins are a plan, and
+# every one is a constant or one line of this file.
+#
+#   pin 35  TX8    LPUART5 TX   -> the modem's UART_RX   (EG25-G Mini PCIe pin 11)
+#   pin 34  RX8    LPUART5 RX   <- the modem's UART_TX   (pin 13)
+#   pin 36  RTS    GPIO2 bit 18 -> the modem's UART_CTS  (pin 23), low = "send"
+#   pin 37  CTS    GPIO2 bit 19 <- the modem's UART_RTS  (pin 25), low = "send"
+#   pin 41  DTR    GPIO1 bit 21 -> the modem's DTR       (pin 31), low = "stay awake"
+#   pin 31  RI     GPIO3 bit 22 <- the modem's RI        (pin 17), low = a ring or a message
+#   pin 40  RESET  GPIO1 bit 20 -> the modem's PERST#    (pin 22), low = reset; open drain,
+#                                  never driven high (the card pulls it up)
+#   pin 30  POWER  GPIO3 bit 23 -> the enable input of a switch in the modem's
+#                                  supply, high = on (a Mini PCIe card has no power
+#                                  key: it runs while it is supplied)
+#
+# Serial8 of the Teensy 4.1 is LPUART5 (PJRC's pinout card: RX8 34, TX8 35;
+# pads GPIO_B1_13 and GPIO_B1_12, whose ALT1 is LPUART5 in NXP's
+# fsl_iomuxc.h: tests/imxrt/check_pins.py compares every call below with
+# it).  LPUART5's own RTS and CTS pads (GPIO_EMC_27, _28) are the PSRAM's
+# data lines on this board, so RTS and CTS are plain GPIOs that the driver
+# moves and reads.  The card's UART, RI, DTR and PERST# are 3.3 V signals
+# (EG25-G Mini PCIe Hardware Design V1.0, table 8 and 3.9): no level shifter
+# on these seven; its PCM pins are 1.8 V (docs/phone.md 7).
+#
+# Nothing here touches a pin until the line is first used (t41_modem_start,
+# called by the driver): a Teensy without a modem has pins 30, 31, 34-37, 40
+# and 41 as it always had them.
+
+from soc.imxrt.iomuxc import iomuxc_pin
+from soc.imxrt.gpio import gpio_output, gpio_input, gpio_set, gpio_clear, gpio_read
+from soc.imxrt1062.soc import LPUART5_BASE, LPUART5_IRQ, GPIO1_BASE, GPIO2_BASE, GPIO3_BASE, CCM_GATE_LPUART5, CCM_GATE_GPIO1, CCM_GATE_GPIO2, CCM_GATE_GPIO3, ccm_gate_on, nvic_enable, clk_uart_root_osc
+from drivers.tty.lpuart_eia import lpuart_eia_add, lpuart_eia_irq, LE_RTS, LE_CTS, LE_DTR, LE_RI, LE_RESET, LE_POWER
+from kernel.print import kputs
+
+T41_MODEM: uint32 = 1               # 0: no /dev/eia2
+# which of the six lines are wired (bits LE_*): all of them
+T41_MODEM_LINES: uint32 = 0x3F      # unchecked: 1 << LE_RTS | ... | 1 << LE_POWER
+MODEM_RTS_BIT: uint32 = 18          # unchecked: GPIO2_IO18, pin 36 (the mux call below is checked)
+MODEM_CTS_BIT: uint32 = 19          # unchecked: GPIO2_IO19, pin 37
+MODEM_DTR_BIT: uint32 = 21          # unchecked: GPIO1_IO21, pin 41
+MODEM_RESET_BIT: uint32 = 20        # unchecked: GPIO1_IO20, pin 40
+MODEM_RI_BIT: uint32 = 22           # unchecked: GPIO3_IO22, pin 31
+MODEM_POWER_BIT: uint32 = 23        # unchecked: GPIO3_IO23, pin 30
+
+PAD_MODEM_RX: uint32 = 0x1F038      # pad: DSE=7 PKE PUE PUS=3 HYS; 22k up (PJRC HardwareSerial)
+PAD_MODEM_TX: uint32 = 0x000D9      # pad: SRE DSE=3 SPEED=3 (PJRC HardwareSerial)
+PAD_MODEM_OUT: uint32 = 0x00038     # pad: DSE=7 (PJRC pinMode OUTPUT)
+PAD_MODEM_OD: uint32 = 0x00838      # pad: ODE DSE=7 (PJRC pinMode OUTPUT_OPENDRAIN)
+PAD_MODEM_IN: uint32 = 0x1B000      # pad: PKE PUE PUS=2 HYS; 100k up: a line that is not wired reads "off"
+
+
+def eia2_irq_handler():             # IRQ 24: LPUART5
+    lpuart_eia_irq()
+
+
+# The driver's first use of the line: clocks, pins, the interrupt.
+def t41_modem_start(on: uint32) -> int32:
+    ccm_gate_on(CCM_GATE_GPIO1)
+    ccm_gate_on(CCM_GATE_GPIO2)
+    ccm_gate_on(CCM_GATE_GPIO3)
+    ccm_gate_on(CCM_GATE_LPUART5)
+    # the outputs' levels before their pins are theirs: RTS and DTR low
+    # (on), reset released, the supply on
+    gpio_output(GPIO2_BASE, MODEM_RTS_BIT, 0)
+    gpio_output(GPIO1_BASE, MODEM_DTR_BIT, 0)
+    gpio_output(GPIO1_BASE, MODEM_RESET_BIT, 1)
+    gpio_output(GPIO3_BASE, MODEM_POWER_BIT, 1)
+    gpio_input(GPIO2_BASE, MODEM_CTS_BIT)
+    gpio_input(GPIO3_BASE, MODEM_RI_BIT)
+    iomuxc_pin(0x401F81B0, 0x1, 0x401F8548, 0x1, 0x401F83A0, PAD_MODEM_RX, 0)   # IOMUXC_GPIO_B1_13_LPUART5_RX, Teensy pin 34
+    iomuxc_pin(0x401F81AC, 0x1, 0x401F854C, 0x1, 0x401F839C, PAD_MODEM_TX, 0)   # IOMUXC_GPIO_B1_12_LPUART5_TX, Teensy pin 35
+    iomuxc_pin(0x401F8184, 0x5, 0, 0, 0x401F8374, PAD_MODEM_OUT, 0)             # IOMUXC_GPIO_B1_02_GPIO2_IO18, Teensy pin 36
+    iomuxc_pin(0x401F8188, 0x5, 0, 0, 0x401F8378, PAD_MODEM_IN, 0)              # IOMUXC_GPIO_B1_03_GPIO2_IO19, Teensy pin 37
+    iomuxc_pin(0x401F8110, 0x5, 0, 0, 0x401F8300, PAD_MODEM_OUT, 0)             # IOMUXC_GPIO_AD_B1_05_GPIO1_IO21, Teensy pin 41
+    iomuxc_pin(0x401F810C, 0x5, 0, 0, 0x401F82FC, PAD_MODEM_OD, 0)              # IOMUXC_GPIO_AD_B1_04_GPIO1_IO20, Teensy pin 40
+    iomuxc_pin(0x401F80A4, 0x5, 0, 0, 0x401F8294, PAD_MODEM_IN, 0)              # IOMUXC_GPIO_EMC_36_GPIO3_IO22, Teensy pin 31
+    iomuxc_pin(0x401F80A8, 0x5, 0, 0, 0x401F8298, PAD_MODEM_OUT, 0)             # IOMUXC_GPIO_EMC_37_GPIO3_IO23, Teensy pin 30
+    nvic_enable(LPUART5_IRQ, 0x80)
+    return 0
+
+
+def _level(base: uint64, bit: uint32, high: uint32):
+    if high != 0:
+        gpio_set(base, bit)
+    else:
+        gpio_clear(base, bit)
+
+
+# A line on or off: which level that is, is here and nowhere else.
+def t41_modem_set(line: uint32, on: uint32) -> int32:
+    if line == LE_RTS:
+        _level(GPIO2_BASE, MODEM_RTS_BIT, 1 - on)       # low = on
+    elif line == LE_DTR:
+        _level(GPIO1_BASE, MODEM_DTR_BIT, 1 - on)       # low = on
+    elif line == LE_RESET:
+        _level(GPIO1_BASE, MODEM_RESET_BIT, 1 - on)     # low = in reset (open drain: high is "let go")
+    elif line == LE_POWER:
+        _level(GPIO3_BASE, MODEM_POWER_BIT, on)         # high = on
+    return 0
+
+
+def t41_modem_get(line: uint32) -> uint32:
+    if line == LE_CTS:
+        return 1 - gpio_read(GPIO2_BASE, MODEM_CTS_BIT) # low = on
+    if line == LE_RI:
+        return 1 - gpio_read(GPIO3_BASE, MODEM_RI_BIT)  # low = on
+    return 0
+
+
+def t41_modem_add():
+    if T41_MODEM == 0:
+        return
+    if lpuart_eia_add("eia2", "eia2ctl", LPUART5_BASE, clk_uart_root_osc(), T41_MODEM_LINES, t41_modem_start, t41_modem_set, t41_modem_get) < 0:
+        kputs("eia2: no room for the modem's line in the device tree\n")

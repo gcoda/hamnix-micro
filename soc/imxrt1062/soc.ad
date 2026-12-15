@@ -25,9 +25,11 @@
 from soc.imxrt.reg import reg_rd, reg_wr, reg_rd16, reg_wr16
 from soc.imxrt.delay import delay_init, DWT_CYCCNT
 
+LPUART5_BASE: uint64 = 0x40194000
 LPUART6_BASE: uint64 = 0x40198000
 GPIO1_BASE: uint64 = 0x401B8000
 GPIO2_BASE: uint64 = 0x401BC000
+GPIO3_BASE: uint64 = 0x401C0000
 LPI2C1_BASE: uint64 = 0x403F0000
 LPSPI3_BASE: uint64 = 0x4039C000
 LPSPI4_BASE: uint64 = 0x403A0000
@@ -40,6 +42,7 @@ WDOG1_BASE: uint64 = 0x400B8000
 WDOG2_BASE: uint64 = 0x400D0000
 RTWDOG_BASE: uint64 = 0x400BC000
 
+LPUART5_IRQ: uint32 = 24
 LPUART6_IRQ: uint32 = 25
 LPI2C1_IRQ: uint32 = 28
 LPSPI3_IRQ: uint32 = 34
@@ -116,9 +119,11 @@ CCM_ANALOG_PFD_528_PFD0_CLKGATE: uint32 = 0x80
 
 # Clock gates: (CCGR index << 8) | bit position of the 2-bit field, the
 # encoding of NXP's clock_ip_name_t (fsl_clock.h); the comment names it.
+CCM_GATE_LPUART5: uint32 = 0x0302   # kCLOCK_Lpuart5
 CCM_GATE_LPUART6: uint32 = 0x0306   # kCLOCK_Lpuart6
 CCM_GATE_GPIO1: uint32 = 0x011A     # kCLOCK_Gpio1
 CCM_GATE_GPIO2: uint32 = 0x001E     # kCLOCK_Gpio2
+CCM_GATE_GPIO3: uint32 = 0x021A     # kCLOCK_Gpio3
 CCM_GATE_LPI2C1: uint32 = 0x0206    # kCLOCK_Lpi2c1
 CCM_GATE_LPSPI3: uint32 = 0x0104    # kCLOCK_Lpspi3
 CCM_GATE_LPSPI4: uint32 = 0x0106    # kCLOCK_Lpspi4

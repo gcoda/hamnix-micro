@@ -1,0 +1,521 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- an LPUART (i.MX RT) as a serial line file with its
+# interrupt and rings: the modem's line, /dev/eia2 and /dev/eia2ctl on the
+# Teensy 4.1 (boards/teensy41/modem.ad has the pins; docs/phone.md 3a).
+#
+# UNTESTED ON HARDWARE: tested against the LPUART register model
+# (tests/imxrt/drvtest_main.ad) and, in the kit's emulator, with the
+# emulated modem at the model's other end (tests/imxrt/kitphone.sh).
+#
+#   /dev/eia2      read: waits for at least one received byte and returns
+#                  what is there (a note or the end of the process ends the
+#                  wait); write: the bytes are sent, and the write returns
+#                  when the last has gone to the transmitter.  No line
+#                  discipline, no echo: a byte channel, as /dev/eia1 is.
+#   /dev/eia2ctl   write, a command a line:
+#                      baud N        9600 ... 921600 (115200 at the start); 8N1
+#                      flow on|off   RTS/CTS (off at the start)
+#                      dtr on|off    the DTR line (on at the start: "awake")
+#                      reset [MS]    the modem's reset line held for MS
+#                                    milliseconds (300 if not given)
+#                      power on|off  the modem's supply switch
+#                  read:
+#                      baud 115200 flow off up 1
+#                      rts on cts on dtr on ri off reset off power on
+#                      rx 5120 tx 310 overruns 0 dropped 0 errors 0 peak 212 throttled 0 stalled 0 irqs 5301
+#                  (a line the board has not got reads "-"; on is the
+#                  line's meaning, not its level: the board knows which
+#                  level that is; rx and tx are
+#                  bytes; overruns: times the UART's 4-byte FIFO was found
+#                  overrun, a byte or more lost each time; dropped: bytes
+#                  that found the ring full; errors: noise, framing or
+#                  parity; peak: the fullest the ring has been; throttled:
+#                  times RTS was taken away; stalled: times the transmitter
+#                  found CTS away)
+#
+# The line is started by the first read or write of /dev/eia2 or the first
+# command written to /dev/eia2ctl (the pins are muxed, the rings taken from
+# the heap: LE_RXRING + LE_TXRING bytes), and stays up.  Until then the
+# pins are nobody's and the input lines read "?".
+#
+# Receiving: the interrupt (RDRF: the FIFO is not empty; OR: it was overrun)
+# moves the FIFO into the ring and wakes the readers.  At 115200 baud a
+# byte takes 87 us and the FIFO holds four: the interrupt may be held off
+# for 350 us before a byte is lost (the kernel masks interrupts for less;
+# what the board measures is `overruns`).  The ring holds LE_RXRING bytes: a
+# reader may stay away 178 ms at 115200 baud.
+#
+# RTS/CTS are GPIOs of the board, not the UART's own pins (on the Teensy
+# 4.1 LPUART5's RTS and CTS pads are the PSRAM's).  With `flow on`: RTS is
+# taken away when the ring is three quarters full and given back at a
+# half (the sender may still send a few bytes: a quarter of the ring is
+# room for them); the transmitter looks at CTS before every byte it moves
+# into the FIFO, and a write that finds it away looks again every tick and
+# gives up after LE_CTS_WAIT ticks without a byte moving.  With `flow off`
+# RTS stays on (a modem that waits for it sends all the same) and CTS is
+# not looked at.
+
+from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, dt_word, dt_num, dt_fail, DtOut, dt_c, dt_s, dt_u
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, thread_killed, thread_sleep, sched_running, WAIT_FOREVER
+from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
+from mm.slab import kmalloc_c, KC_DRV
+from soc.imxrt.reg import reg_rd, reg_wr
+from soc.imxrt.lpuart import lpuart_init, LPUART_STAT, LPUART_CTRL, LPUART_DATA, LPUART_WATER, LPUART_STAT_TDRE, LPUART_STAT_OR, LPUART_STAT_NF, LPUART_STAT_FE, LPUART_STAT_PF, LPUART_STAT_MSBF, LPUART_STAT_RXINV, LPUART_STAT_RWUID, LPUART_STAT_BRK13, LPUART_STAT_LBKDE, LPUART_CTRL_RIE, LPUART_CTRL_ORIE, LPUART_CTRL_TIE, LPUART_WATER_RXCOUNT, LPUART_WATER_RXCOUNT_SHIFT
+
+LE_RXRING: uint32 = 2048            # unchecked: driver policy (178 ms at 115200 baud)
+LE_TXRING: uint32 = 256             # unchecked: driver policy (an AT command; a PDU goes through in pieces)
+LE_RTS_OFF: uint32 = 1536           # unchecked: three quarters of the ring
+LE_RTS_ON: uint32 = 1024            # unchecked: half of it
+LE_CTS_WAIT: uint32 = 1000          # unchecked: ticks a write waits for CTS without a byte moving
+LE_RESET_MS: uint64 = 300           # unchecked: the EG25-G Mini PCIe's PERST# wants 150..460 ms (its hardware design, 3.9)
+
+# the lines a board may have besides RX and TX (bits of le_lines)
+LE_RTS: uint32 = 0                  # out: on = "send, I listen"
+LE_CTS: uint32 = 1                  # in:  on = the other side listens
+LE_DTR: uint32 = 2                  # out: on = "stay awake"
+LE_RI: uint32 = 3                   # in:  on = the modem signals a ring or a message
+LE_RESET: uint32 = 4                # out: on = held in reset
+LE_POWER: uint32 = 5                # out: on = supplied
+LE_NLINES: uint32 = 6
+
+le_base: uint64 = 0
+le_clk: uint32 = 0
+le_baud: uint32 = 115200
+le_up: uint32 = 0
+le_flow: uint32 = 0
+le_lines: uint32 = 0
+le_out: uint32 = 0                  # the output lines as they were set (bits as le_lines)
+le_start_fn: Fn[int32, uint32]      # (1): the clock gate and the pins; 0, or a negative errno
+le_set_fn: Fn[int32, uint32, uint32]    # (line, on)
+le_get_fn: Fn[uint32, uint32]       # (line) -> on
+le_rx: uint64 = 0                   # LE_RXRING bytes
+le_rx_head: uint32 = 0
+le_rx_n: uint32 = 0
+le_tx: uint64 = 0                   # LE_TXRING bytes
+le_tx_head: uint32 = 0
+le_tx_n: uint32 = 0
+le_rts_away: uint32 = 0
+le_rx_bytes: uint64 = 0             # statistics
+le_tx_bytes: uint64 = 0
+le_overruns: uint64 = 0
+le_dropped: uint64 = 0
+le_errors: uint64 = 0
+le_peak: uint32 = 0
+le_throttled: uint64 = 0
+le_stalled: uint64 = 0
+le_irqs: uint64 = 0
+le_rx_wq: WaitQueue
+le_tx_wq: WaitQueue
+le_lock: Mutex                      # writers and ctl commands
+
+
+def _has(line: uint32) -> uint32:
+    return (le_lines >> line) & 1
+
+
+def _set(line: uint32, on: uint32):
+    if _has(line) == 0:
+        return
+    irq: uint32 = cpu_irq_save()
+    if on != 0:
+        le_out = le_out | (cast[uint32](1) << line)
+    else:
+        le_out = le_out & (0xFFFFFFFF ^ (cast[uint32](1) << line))
+    le_set_fn(line, on)
+    cpu_irq_restore(irq)
+
+
+# RTS as the ring's fill wants it.  Interrupts masked.
+def _rts():
+    if le_flow == 0:
+        return
+    if le_rts_away == 0 and le_rx_n >= LE_RTS_OFF:
+        le_rts_away = 1
+        le_throttled = le_throttled + 1
+        _set(LE_RTS, 0)
+    elif le_rts_away != 0 and le_rx_n <= LE_RTS_ON:
+        le_rts_away = 0
+        _set(LE_RTS, 1)
+
+
+# The transmit ring into the FIFO while both allow, and CTS; the transmit
+# interrupt on while bytes are left that may go.  Interrupts masked.
+# Returns 1 when CTS keeps bytes back.
+def _tx_move() -> uint32:
+    base: uint64 = le_base
+    held: uint32 = 0
+    if le_tx_n != 0 and le_flow != 0 and _has(LE_CTS) != 0 and le_get_fn(LE_CTS) == 0:
+        held = 1
+    if held == 0:
+        while le_tx_n != 0 and (reg_rd(base + LPUART_STAT) & LPUART_STAT_TDRE) != 0:
+            reg_wr(base + LPUART_DATA, cast[uint32](cast[Ptr[uint8]](le_tx)[le_tx_head]))
+            le_tx_head = (le_tx_head + 1) & (LE_TXRING - 1)
+            le_tx_n = le_tx_n - 1
+            le_tx_bytes = le_tx_bytes + 1
+    c: uint32 = reg_rd(base + LPUART_CTRL)
+    if le_tx_n != 0 and held == 0:
+        if (c & LPUART_CTRL_TIE) == 0:
+            reg_wr(base + LPUART_CTRL, c | LPUART_CTRL_TIE)
+    elif (c & LPUART_CTRL_TIE) != 0:
+        reg_wr(base + LPUART_CTRL, c & (0xFFFFFFFF ^ LPUART_CTRL_TIE))
+    return held
+
+
+# What the interrupt has to do.  Interrupts masked.
+def _service():
+    base: uint64 = le_base
+    st: uint32 = reg_rd(base + LPUART_STAT)
+    errs: uint32 = st & (LPUART_STAT_OR | LPUART_STAT_NF | LPUART_STAT_FE | LPUART_STAT_PF)
+    if errs != 0:
+        # write one to clear, STAT's configuration bits carried through.
+        # An overrun stops the receiver until OR is cleared; the four bytes
+        # in the FIFO are good.
+        reg_wr(base + LPUART_STAT, (st & (LPUART_STAT_MSBF | LPUART_STAT_RXINV | LPUART_STAT_RWUID | LPUART_STAT_BRK13 | LPUART_STAT_LBKDE)) | errs)
+        if (errs & LPUART_STAT_OR) != 0:
+            le_overruns = le_overruns + 1
+        if (errs & (LPUART_STAT_NF | LPUART_STAT_FE | LPUART_STAT_PF)) != 0:
+            le_errors = le_errors + 1
+    # as many reads of DATA as the FIFO has words, never one more (a read
+    # of the empty FIFO is an underflow: FIFO[RXUF])
+    k: uint32 = (reg_rd(base + LPUART_WATER) & LPUART_WATER_RXCOUNT) >> LPUART_WATER_RXCOUNT_SHIFT
+    got: uint32 = k
+    while k != 0:
+        d: uint32 = reg_rd(base + LPUART_DATA)
+        le_rx_bytes = le_rx_bytes + 1
+        if le_rx_n >= LE_RXRING:
+            le_dropped = le_dropped + 1
+        else:
+            cast[Ptr[uint8]](le_rx)[(le_rx_head + le_rx_n) & (LE_RXRING - 1)] = cast[uint8](d)
+            le_rx_n = le_rx_n + 1
+        k = k - 1
+    if got != 0:
+        if le_rx_n > le_peak:
+            le_peak = le_rx_n
+        _rts()
+        wq_wake_all(&le_rx_wq)
+    if le_tx_n != 0 or (reg_rd(base + LPUART_CTRL) & LPUART_CTRL_TIE) != 0:
+        _tx_move()
+        if le_tx_n == 0:
+            wq_wake_all(&le_tx_wq)
+
+
+# The LPUART's interrupt (the board's vector calls this).
+def lpuart_eia_irq():
+    irq: uint32 = cpu_irq_save()
+    if le_up != 0:
+        le_irqs = le_irqs + 1
+        _service()
+    cpu_irq_restore(irq)
+
+
+@noinline
+def _hw_start() -> int32:
+    if lpuart_init(le_base, le_clk, le_baud) < 0:
+        return -22
+    reg_wr(le_base + LPUART_CTRL, reg_rd(le_base + LPUART_CTRL) | LPUART_CTRL_RIE | LPUART_CTRL_ORIE)
+    return 0
+
+
+# The rings' memory from the caller (LE_RXRING + LE_TXRING bytes) instead
+# of the heap: a test without a heap.
+def lpuart_eia_mem(mem: uint64):
+    le_rx = mem
+    le_tx = mem + cast[uint64](LE_RXRING)
+
+
+# Start the line (once).  0, or a negative errno with its words.
+def lpuart_eia_up() -> int64:
+    if le_up != 0:
+        return 0
+    if le_rx == 0:
+        m: uint64 = kmalloc_c(cast[uint64](LE_RXRING + LE_TXRING), KC_DRV)
+        if m == 0:
+            return dt_fail(-12, "eia2: out of memory (the line's rings)")
+        lpuart_eia_mem(m)
+    if le_start_fn(1) < 0:
+        return dt_fail(-16, "eia2: the line's pins are in use by another driver")
+    irq: uint32 = cpu_irq_save()
+    le_rx_head = 0
+    le_rx_n = 0
+    le_tx_head = 0
+    le_tx_n = 0
+    le_rts_away = 0
+    if _hw_start() < 0:
+        cpu_irq_restore(irq)
+        return dt_fail(-22, "eia2: no such rate here")
+    le_up = 1
+    cpu_irq_restore(irq)
+    _set(LE_RESET, 0)
+    _set(LE_POWER, 1)
+    _set(LE_DTR, 1)
+    _set(LE_RTS, 1)
+    return 0
+
+
+# Up to n received bytes, without waiting.  Interrupts masked.
+def lpuart_eia_take(buf: Ptr[uint8], n: uint64) -> uint64:
+    got: uint64 = 0
+    while got < n and le_rx_n != 0:
+        buf[got] = cast[Ptr[uint8]](le_rx)[le_rx_head]
+        le_rx_head = (le_rx_head + 1) & (LE_RXRING - 1)
+        le_rx_n = le_rx_n - 1
+        got = got + 1
+    if got != 0:
+        _rts()
+    return got
+
+
+# As many of n bytes as the transmit ring has room for, and the
+# transmitter started.  Interrupts masked.
+def lpuart_eia_put(buf: Ptr[uint8], n: uint64) -> uint64:
+    done: uint64 = 0
+    while done < n and le_tx_n < LE_TXRING:
+        cast[Ptr[uint8]](le_tx)[(le_tx_head + le_tx_n) & (LE_TXRING - 1)] = buf[done]
+        le_tx_n = le_tx_n + 1
+        done = done + 1
+    _tx_move()
+    return done
+
+
+def _rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    if n == 0:
+        return 0
+    r: int64 = lpuart_eia_up()
+    if r < 0:
+        return r
+    irq: uint32 = cpu_irq_save()
+    while le_rx_n == 0:
+        wq_wait(&le_rx_wq, WAIT_FOREVER)
+        if thread_killed() != 0:
+            cpu_irq_restore(irq)
+            return -4
+    got: uint64 = lpuart_eia_take(buf, n)
+    cpu_irq_restore(irq)
+    return cast[int64](got)
+
+
+def _wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    r: int64 = lpuart_eia_up()
+    if r < 0:
+        return r
+    mutex_lock(&le_lock)
+    done: uint64 = 0
+    idle: uint32 = 0                # ticks since a byte last moved
+    r = 0
+    irq: uint32 = cpu_irq_save()
+    while done < n or le_tx_n != 0:
+        k: uint64 = lpuart_eia_put(cast[Ptr[uint8]](cast[uint64](buf) + done), n - done)
+        done = done + k
+        n0: uint32 = le_tx_n
+        if done >= n and le_tx_n == 0:
+            break
+        held: uint32 = _tx_move()
+        if held != 0:
+            if idle == 0:
+                le_stalled = le_stalled + 1
+            wq_wait(&le_tx_wq, 1)   # CTS is a pin without an interrupt: looked at again next tick
+            idle = idle + 1
+        else:
+            wq_wait(&le_tx_wq, 20)  # the transmit interrupt wakes it when the ring is empty
+            if le_tx_n < n0 or k != 0:
+                idle = 0
+            else:
+                idle = idle + 20
+        if idle >= LE_CTS_WAIT:
+            le_tx_n = 0
+            _tx_move()
+            r = dt_fail(-5, "eia2: the bytes do not leave (CTS is away, or the transmitter is stuck)")
+            break
+        if thread_killed() != 0:
+            r = -4
+            break
+    cpu_irq_restore(irq)
+    mutex_unlock(&le_lock)
+    if r < 0:
+        return r
+    return cast[int64](n)
+
+
+# (out of line, each: inlined at every use the status text was 7.6 KB of code)
+@noinline
+def _onoff(o: Ptr[DtOut], name: Ptr[uint8], line: uint32, input: uint32):
+    dt_s(o, name)
+    if _has(line) == 0:
+        dt_s(o, " -")
+        return
+    v: uint32 = (le_out >> line) & 1
+    if input != 0:
+        if le_up == 0:
+            dt_s(o, " ?")           # the pins are not the line's yet
+            return
+        v = le_get_fn(line)
+    if v != 0:
+        dt_s(o, " on")
+    else:
+        dt_s(o, " off")
+
+
+@noinline
+def _num(o: Ptr[DtOut], name: Ptr[uint8], v: uint64):
+    dt_s(o, name)
+    dt_u(o, v)
+
+
+def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    text: Array[320, uint8]
+    o: DtOut
+    o.p = &text[0]
+    o.n = 0
+    o.cap = 320
+    _num(&o, "baud ", cast[uint64](le_baud))
+    if le_flow != 0:
+        _num(&o, " flow on up ", cast[uint64](le_up))
+    else:
+        _num(&o, " flow off up ", cast[uint64](le_up))
+    _onoff(&o, "\nrts", LE_RTS, 0)
+    _onoff(&o, " cts", LE_CTS, 1)
+    _onoff(&o, " dtr", LE_DTR, 0)
+    _onoff(&o, " ri", LE_RI, 1)
+    _onoff(&o, " reset", LE_RESET, 0)
+    _onoff(&o, " power", LE_POWER, 0)
+    _num(&o, "\nrx ", le_rx_bytes)
+    _num(&o, " tx ", le_tx_bytes)
+    _num(&o, " overruns ", le_overruns)
+    _num(&o, " dropped ", le_dropped)
+    _num(&o, " errors ", le_errors)
+    _num(&o, " peak ", cast[uint64](le_peak))
+    _num(&o, " throttled ", le_throttled)
+    _num(&o, " stalled ", le_stalled)
+    _num(&o, " irqs ", le_irqs)
+    dt_c(&o, 10)
+    return devtree_text(&text[0], o.n, buf, n, pos)
+
+
+# Another rate (the line goes on; what is in the FIFOs is lost).  0 or -22.
+def lpuart_eia_baud(v: uint32) -> int32:
+    if v < 9600 or v > 921600:
+        return -22
+    irq: uint32 = cpu_irq_save()
+    old: uint32 = le_baud
+    le_baud = v
+    r: int32 = 0
+    if le_up != 0 and _hw_start() < 0:
+        le_baud = old                   # a rate the clock cannot make: as it was
+        _hw_start()
+        r = -22
+    cpu_irq_restore(irq)
+    return r
+
+
+# RTS/CTS on or off.  0, or -19 when the board has not got both lines.
+def lpuart_eia_flow(f: uint32) -> int32:
+    if f != 0 and (_has(LE_RTS) == 0 or _has(LE_CTS) == 0):
+        return -19
+    irq: uint32 = cpu_irq_save()
+    le_flow = f
+    if f == 0 and le_rts_away != 0:
+        le_rts_away = 0
+        _set(LE_RTS, 1)
+    _rts()
+    if le_up != 0:
+        _tx_move()
+    cpu_irq_restore(irq)
+    return 0
+
+
+@noinline
+def _w(s: Ptr[DtIn], w: Ptr[uint8]) -> uint32:
+    return dt_word(s, w)
+
+
+# on|off -> 1|0, or 2 for anything else
+def _word_onoff(s: Ptr[DtIn]) -> uint32:
+    if _w(s, "on") != 0:
+        return 1
+    if _w(s, "off") != 0:
+        return 0
+    return 2
+
+
+def _ctl_cmd(s: Ptr[DtIn]) -> int64:
+    ok: uint32 = 0
+    if _w(s, "baud") != 0:
+        v: uint64 = dt_num(s, 0, &ok)
+        if ok == 0 or v > 921600 or lpuart_eia_baud(cast[uint32](v)) < 0:
+            return dt_fail(-22, "eia2: baud 9600..921600")
+        return 0
+    if _w(s, "flow") != 0:
+        f: uint32 = _word_onoff(s)
+        if f == 2:
+            return dt_fail(-22, "eia2: flow on|off")
+        if lpuart_eia_flow(f) < 0:
+            return dt_fail(-19, "eia2: this board has no RTS and CTS for the line")
+        return 0
+    if _w(s, "dtr") != 0:
+        d: uint32 = _word_onoff(s)
+        if d == 2:
+            return dt_fail(-22, "eia2: dtr on|off")
+        if _has(LE_DTR) == 0:
+            return dt_fail(-19, "eia2: this board has no DTR for the line")
+        _set(LE_DTR, d)
+        return 0
+    if _w(s, "power") != 0:
+        p: uint32 = _word_onoff(s)
+        if p == 2:
+            return dt_fail(-22, "eia2: power on|off")
+        if _has(LE_POWER) == 0:
+            return dt_fail(-19, "eia2: this board cannot switch the modem's supply")
+        _set(LE_POWER, p)
+        return 0
+    if _w(s, "reset") != 0:
+        ms: uint64 = LE_RESET_MS
+        if dt_end(s) == 0:
+            ms = dt_num(s, 0, &ok)
+            if ok == 0 or ms == 0 or ms > 5000:
+                return dt_fail(-22, "eia2: reset [MS] (1..5000)")
+        if _has(LE_RESET) == 0:
+            return dt_fail(-19, "eia2: this board has no reset line for the modem")
+        _set(LE_RESET, 1)
+        if sched_running != 0:
+            thread_sleep(ms)
+        _set(LE_RESET, 0)
+        return 0
+    return dt_fail(-22, "eia2: baud N, flow on|off, dtr on|off, reset [MS], power on|off")
+
+
+def _ctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    s: DtIn
+    dt_in(&s, buf, n)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    r: int64 = lpuart_eia_up()
+    if r < 0:
+        return r
+    mutex_lock(&le_lock)
+    r = _ctl_cmd(&s)
+    if r == 0 and dt_end(&s) == 0:
+        r = dt_fail(-22, "eia2: one command a line")
+    mutex_unlock(&le_lock)
+    if r < 0:
+        return r
+    return cast[int64](n)
+
+
+# The line as /dev/<path> and /dev/<ctlpath> (string constants): the LPUART
+# at `base`, its root clock clk_hz, the lines the board has (bits LE_*) and
+# its three functions.  Nothing is touched until the first use.
+def lpuart_eia_add(path: Ptr[uint8], ctlpath: Ptr[uint8], base: uint64, clk_hz: uint32, lines: uint32, start: Fn[int32, uint32], set: Fn[int32, uint32, uint32], get: Fn[uint32, uint32]) -> int32:
+    le_base = base
+    le_clk = clk_hz
+    le_lines = lines
+    le_start_fn = start
+    le_set_fn = set
+    le_get_fn = get
+    wq_init(&le_rx_wq)
+    wq_init(&le_tx_wq)
+    mutex_init(&le_lock)
+    mutex_register(&le_lock)
+    devtree_add(ctlpath, cast[uint64](&_ctl_rd), cast[uint64](&_ctl_wr), 0)
+    return devtree_add(path, cast[uint64](&_rd), cast[uint64](&_wr), 0)
