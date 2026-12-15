@@ -454,6 +454,23 @@ def _brace_block2() -> uint32:
             lx_next()
             continue
         if _isop(O_RBRACE) != 0:
+            if py_shell_syntax != 0:
+                # `for ... { ... } &`, `{ ... } | wc`, `if x { ... } > f`: a
+                # block is run by this shell, statement by statement; it is
+                # not a command that could be put in the background, piped
+                # or redirected as a whole.  Said here, before anything of
+                # it has run (it was "invalid syntax" for &, and for | and >
+                # the block ran and then "parse error: empty command").
+                q: uint64 = lx_pos
+                while q < lx_end and (lx_src[q] == 32 or lx_src[q] == 9):
+                    q = q + 1
+                if q < lx_end:
+                    if lx_src[q] == 38 and (q + 1 >= lx_end or lx_src[q + 1] != 38):
+                        lx_fail("a block cannot be followed by & (hamsh -c 'TEXT' & runs TEXT in a shell in the background)")
+                        return 0
+                    if (lx_src[q] == 124 and (q + 1 >= lx_end or lx_src[q + 1] != 124)) or lx_src[q] == 62 or lx_src[q] == 60:
+                        lx_fail("a block cannot be piped or redirected as a whole (pipe or redirect the commands inside it)")
+                        return 0
             lx_next()
             break
         if lx_kind == PK_EOF:

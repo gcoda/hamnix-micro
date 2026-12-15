@@ -31,3 +31,28 @@ $ seq 1 100000 | head -1
 > 1
 $ cat /dev/zero | tr '\0' '\n' | head -3 | wc -l
 = 3
+
+== a block followed by & | >
+# said before anything of the block has run
+$ for i in range(200): { cp a b ; rm b } &
+~ SyntaxError: a block cannot be followed by & \(hamsh -c 'TEXT' & runs TEXT in a shell in the background\)
+? 1
+$ for i in range(3) { echo turn$i } | wc -l
+~ SyntaxError: a block cannot be piped or redirected as a whole
+! turn0
+$ if True { echo yes-it-ran } > /tmp/blk
+~ SyntaxError: a block cannot be piped or redirected as a whole
+! ^yes-it-ran
+$ ls /tmp/blk
+? 1
+# what stays as it was
+$ for i in range(2) { echo t$i } ; echo after
+= t0
+= t1
+= after
+$ if 1 > 2 { echo a } else { echo b }
+= b
+$ hamsh -c 'for i in range(3) { echo bg$i }' &
+~ ^\[1\] \d+
+$ wait
+= bg2

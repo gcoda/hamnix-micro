@@ -110,6 +110,19 @@ A compound statement's body is
 At the prompt an indented block ends with an empty line, a braced one at
 its `}`.
 
+**A block is not a command.** It is run by this shell, statement by
+statement, so it cannot be put in the background, piped or redirected as a
+whole, as sh's `for ...; done &` or `done | wc` can. `for i in range(200) {
+cp a b ; rm b } &` is `SyntaxError: a block cannot be followed by & (hamsh
+-c 'TEXT' & runs TEXT in a shell in the background)`, and a `|`, `>` or `<`
+behind the closing brace is `SyntaxError: a block cannot be piped or
+redirected as a whole (pipe or redirect the commands inside it)`, both
+before anything of the block has run (since 2026-12-15; `&` was `invalid
+syntax`, and with `|` or `>` the block ran and then came `parse error:
+empty command`). What works: `hamsh -c 'for i in range(200) { cp a b ; rm
+b }' &` (a new shell: this one's variables are not in it), `x = $(cmd)` in
+the loop, a redirection on each command (`echo $i >> /tmp/log`).
+
 ## 6. Namespaces
 
 Unchanged in both block forms (docs/namespaces.md):
