@@ -2,12 +2,15 @@
 <!-- Copyright (C) 2026 David Hamner -->
 # The phone
 
-Status (2026-12-14): **emulator only, all of it.** The hack tablet is to
+Status (2026-12-15): **emulator only, all of it.** The hack tablet is to
 become a phone prototype: an LTE modem with VoLTE on a serial line, calls
-and text messages (David, 2026-12-14). No modem is chosen and none is
-wired; what is here is the part that does not depend on which one it will
-be, built and tested against an emulated modem (section 9). What a real
-module has to confirm is listed in section 8.
+and text messages (David, 2026-12-14). The modem is to be a **Quectel
+EG25-G Mini PCIe card** (its voice version; David, 2026-12-15): it is not
+here yet, and nothing is wired. What is here was built and tested against
+an emulated modem (section 9) that follows Quectel's manuals where they
+say something, and guesses, marked as guesses, where they do not. What the
+real module has to confirm is in section 8; **section 13 is the first day
+with it**, step by step.
 
 ```
 hamsh$ phoned &                          # owns the modem's line, serves /srv/phone
@@ -76,18 +79,26 @@ files mounts it (`mount /srv/phone /phone`, after `mkdir /phone`); `phone`,
 | `/phone/sms/log` | every message, a line each, oldest first: `ID FLAG TIME NUMBER TEXT` | |
 | `/phone/sms/send` | | `to NUMBER`, a newline, the text: the message is queued and sent. One write is one message |
 | `/phone/sms/ctl` | | `read ID`, `seen NUMBER` (every unread message of that number is read), `delete ID`, `forget NUMBER` (every message of that number) |
+| `/phone/at` | the answer to the last command written here, the modem's own lines | any AT command (120 characters): for the first days with a modem (`phone at 'AT+QNWINFO'`). The answer is there when the event `at` has come |
 
 **`/phone/ctl`**
 
 | Line | Does | AT command |
 |--|--|--|
 | `dial NUMBER` | a voice call; digits, `*`, `#`, a leading `+` | `ATD<number>;` |
-| `answer` | takes the call that rings | `ATA` |
-| `hangup` | ends the call, or declines the one that rings | `AT+CHUP` (`ATH` if that is refused) |
+| `answer` | takes the call that rings. With a call up and another waiting: ends the one and takes the other | `ATA`; `AT+CHLD=1` |
+| `hangup` | ends the call, or declines the one that rings. With another waiting, only the call that is up ends, and the other then rings as a call does | `AT+CHUP` (`ATH` if that is refused); `AT+CHLD=1<n>` |
+| `decline` | sends away the call that waits beside the call; without one, as `hangup` for a call that rings | `AT+CHLD=0` |
 | `mute on\|off` | the microphone, at the modem | `AT+CMUT=1\|0` |
-| `speaker on\|off` | noted in `/phone/call`; with `phoned -a` also the modem's own switch (section 8) | vendor's |
-| `dtmf KEYS` | tones during a call: `0-9 * # A-D` | `AT+VTS=<key>` each |
-| `power off\|on` | the radio off (the modem stays on its line, registered nowhere) and on again | `AT+CFUN=0\|1` |
+| `speaker on\|off` | noted in `/phone/call`; with `audio on` also the modem's own switch (section 8) | vendor's |
+| `volume N` | how loud the other side is, 0 to 5, at the modem | `AT+CLVL=<n>` |
+| `dtmf KEYS` | tones during a call: `0-9 * # A-D` | `AT+VTS=<key>` each (`AT+VTS="<key>"` for Quectel) |
+| `airplane on\|off` | the radio off and on; the modem and its SIM stay awake | `AT+CFUN=4\|1` |
+| `power off` | the modem powers down (it leaves the network first), and a second after it has said so its supply is switched off, where the board can (section 3a). A modem without such a command: the radio off, `AT+CFUN=0` | Quectel `AT+QPOWD=1`, SIMCom `AT+CPOF` |
+| `power on` | the supply on and a pulse on the reset line, where the board has them; the modem is found and set up again | (`AT+CFUN=1` after `AT+CFUN=0`) |
+| `restart` | the modem restarts | `AT+CFUN=1,1` |
+| `volte on\|off\|auto` | VoLTE forced on, forced off, or as the carrier profile says; kept by the modem, in force after `restart` (Quectel only) | `AT+QCFG="ims",1\|2\|0` |
+| `profile NAME\|auto` | the carrier profile (an "MBN file", `Commercial-TMO_VoLTE`), or the modem's own choice by the SIM; in force after `restart` (Quectel only) | `AT+QMBNCFG="AutoSel",0`, `"Deactivate"`, `"Select","NAME"`; `"AutoSel",1` |
 | `ussd CODE` | a code for the network (`*100#`); its answer is an event and a notification | `AT+CUSD=1,"<code>",15` |
 | `pin CODE` | the SIM's PIN | `AT+CPIN="<code>"` |
 
@@ -95,13 +106,17 @@ files mounts it (`mount /srv/phone /phone`, after `mkdir /phone`); `phone`,
 
 ```
 modem ready            ready | starting (being found or set up) | absent (no answer) | off (power off)
-model SIMCOM_SIM7600G-H   what ATI says (its first two lines)
+model Quectel, EG25    what ATI says (its first two lines)
 sim ready              ready | absent | pin | unknown
-reg home               home | roaming | searching | denied | none | unknown   (+CREG)
+reg home               home | roaming | searching | denied | none | unknown   (+CREG and +CEREG: either saying "registered" is enough)
 operator T-Mobile      (+COPS; - when not registered)
 signal 4 -73 dBm       bars 0..4 and the level +CSQ stands for; "0 unknown" without service
 volte yes              yes | no | unknown: the vendor's own question (section 8)
-battery 87 3950 mV     percent and millivolts as +CBC gives them; "-" for what it does not give; unknown
+battery 87 3950 mV     percent and millivolts as +CBC gives them (the modem's supply); "-" for what it does not give; unknown
+airplane off           on | off
+store ok               ok | full: the modem's own message store (a message that cannot be kept here stays there)
+profile Commercial-TMO_VoLTE   Quectel only: the carrier profile that is selected (- when none is)
+pcm 3,0,0,4,0,0,1,1    Quectel only: the digital audio interface, AT+QDAI?'s answer (section 7); - when the card has none
 unread 2               messages in the log that were not read
 ```
 
@@ -114,11 +129,14 @@ dir out                out | in
 secs 42                since it was answered (active), else since it began
 mute off
 speaker off
+waiting +15558887777   only while a second call waits beside this one (- when its number is withheld)
 ```
 
 and while there is no call, `state idle` and `last WHY`: how the last one
 ended (`ended`, `hung up`, `busy`, `no answer`, `no carrier`, `missed`,
-`declined`, `failed`, `no answer from the modem`, `modem restarted`).
+`declined`, `failed`, `no answer from the modem`, `modem restarted`,
+`airplane mode`, `power off`). `state held` is a call the other side or
+the network put on hold: this side holds none (section 12).
 
 **`/phone/event`**, a line a read:
 
@@ -128,8 +146,11 @@ sms in 12 +15551234567        a message arrived: its ID and sender
 sms queued 13 +15551234567    a message was written to send
 sms sent 13                   ... the network took it
 sms failed 13 the network refused it: +CMS ERROR 500
+call waiting +15558887777     a second call waits beside the call (its end is a line of /phone/log: missed or declined)
 status                        /phone/status changed
 ussd Your balance is 12.34    the network's answer to a code
+clock set                     the system's clock was set from the network's time
+at                            the answer to the command written to /phone/at is there
 ```
 
 **The call log**, `/phone/log`: `TIME KIND NUMBER SECONDS`, TIME the second
@@ -160,18 +181,31 @@ files are otherwise only added to.
 ## 3. phoned
 
 ```
-phoned [-d DEVICE] [-s DIRECTORY] [-p POLL_MS] [-w PART_WAIT_MS] [-a]
+phoned [-c FILE] [-d DEVICE] [-s DIRECTORY] [-p POLL_MS] [-w PART_WAIT_MS] [-a]
 ```
 
-| | |
-|--|--|
-| `-d` | the modem's serial line; `/dev/eia2` if not given |
-| `-s` | where the two stores are kept. If not given: `/n/card/phone` when the card's own file system is mounted at `/n/card` ([`fs.md`](fs.md) section 9), else `/home/phone` (which is the card's `/sd/home/phone` where there is a card, and memory where there is none) |
-| `-p` | how often signal, registration, operator, battery and VoLTE are asked for: 15000 ms |
-| `-w` | how long the missing parts of a long message are waited for: 300000 ms |
-| `-a` | the vendor's audio commands are sent (section 8); off, because where the call's sound goes is not decided (section 7) |
+Its settings are a file's, **`/etc/phone.conf`**, or without one the
+card's **`/sd/etc/phone.conf`** (the Teensy's `/etc` is memory until its
+flash has an `etc`: [`services.md`](services.md)); `-c FILE` names
+another. A `key value` line each, `#` for a comment; the options, kept
+from before there was a file, come after it.
 
-Started by its user: `phoned &` at the console, or as a service
+| `phone.conf` | Option | |
+|--|--|--|
+| `device /dev/eia2` | `-d` | the modem's serial line; `/dev/eia2` if not given |
+| `vendor quectel` | | `quectel`, `simcom`, `generic`, or `auto` (the default: as `ATI` says) |
+| `store DIR` | `-s` | where the two stores are kept. If not given: `/n/card/phone` when the card's own file system is mounted at `/n/card` ([`fs.md`](fs.md) section 9), else `/home/phone` (which is the card's `/sd/home/phone` where there is a card, and memory where there is none) |
+| `poll SECONDS` | `-p` (ms) | how often signal, registration, operator, battery and VoLTE are asked for. If not given: every 15 s of a modem that reports nothing by itself, every 300 s of one that does (section 4) |
+| `partwait SECONDS` | `-w` (ms) | how long the missing parts of a long message are waited for: 300 s |
+| `audio on` | `-a` | the vendor's audio commands are sent (section 8); off, because where the call's sound goes is not decided (section 7) |
+| `baud N`, `flow on` | | written to the line's ctl file (section 3a) before the modem is looked for; the modem's own rate and flow control are set by hand (`AT+IPR`, `AT+IFC`: section 13) |
+| `sleep on` | | the modem's low power mode: section 4, "Sleep". `wake MS`: how long after DTR the first byte is sent (100) |
+| `urcport uart1` | | Quectel: the port its unsolicited lines are to come out of (`uart1`, the main UART; `usbat`; `all`) |
+| `clock off` | | the system's clock is not set from the network's time (it is, when it is not set, if nothing is said) |
+| `reset off` | | a modem that has stopped answering does not get its reset line pulsed (it does if nothing is said, where the line has one) |
+
+A line that is not understood is said and phoned does not start. Started
+by its user: `phoned &` at the console, or as a service
 ([`services.md`](services.md)):
 
 ```
@@ -183,7 +217,24 @@ hamsh$ echo "restart: on-failure" >> /etc/services.d/phoned.svc
 hamsh$ svc start phoned
 ```
 
-No image starts it by itself: no board has a modem yet.
+**The modem's lines** (where the serial line has a ctl file: the
+Teensy's, section 3a). A modem that has stopped answering (`modem absent`:
+five `AT`s without an answer) has its **reset line pulsed**, after 30 s,
+then 60, 120 ... up to every 10 minutes, and is looked for again. `power
+off` switches its **supply** off a second after it said `POWERED DOWN` (or
+65 s after the command if it never says so: Quectel's manual 1.8); `power
+on` switches it on and pulses the reset line. With `sleep on`, **DTR** is
+taken away when nothing has been asked of the modem for 5 s and nothing is
+to be for 5 more, and given back, `wake` milliseconds before the first
+byte, when there is something to ask.
+
+**The clock.** If the system's clock is not set when phoned starts (a
+Teensy whose on-chip clock lost its battery), the network's time is asked
+for once the modem is registered and the clock is set from it: Quectel's
+`AT+QLTS=1` (UTC as the network last said it, counted on: its manual 6.8),
+the others' `AT+CCLK?`. A network that has not said yet (`+QLTS: ""`) is
+asked again every 10 s, 30 times. The time zone is not touched
+(`/dev/timezone` is the user's).
 
 **What it keeps.** `sms.log` and `calls.log` in its directory. They are
 read through once at the start (the next ID, the unread count, the messages
@@ -302,29 +353,68 @@ turn flow control on (section 3).
   have restarted. An answer that is only late must not be taken for the
   next command's: the commands whose answers may still come are counted,
   and the set-up begins when each has answered or its 5 s are over.
-- **A modem that restarted** says `RDY` (or `+CFUN: 1`), or gives itself
-  away by echoing a command although echo was turned off: the call that was
-  up is ended (`last modem restarted`) and the set-up is made again.
+- **A modem that restarted** says `RDY` (or `+CFUN: 1` with no `RDY`
+  before it), or gives itself away by echoing a command although echo was
+  turned off: the call that was up is ended (`last modem restarted`) and
+  the set-up is made again. The lines a Quectel module prints after `RDY`
+  (`+CFUN: 1`, `+CPIN: READY`, `+QUSIM: 1`, `+QIND: SMS DONE`, `+QIND: PB
+  DONE`: its manual's table 24) are one start, not several; if the SMS
+  commands of the set-up were refused because they came before `SMS DONE`,
+  the set-up is made once more when that line comes.
 - **No answer to five `AT`s**: `modem absent`; it is asked again every 3 s
-  and set up when it appears.
-- **A call is followed with `AT+CLCC`** once a second while there is one
-  (and for no longer): no unsolicited line is needed to see it begin to
-  ring at the other side, connect, or end; a call that stops ringing
-  without a word is `missed` at the next look.
+  and set up when it appears (and its reset line is pulsed: section 3).
+- **What the calls are is asked of the list**, `AT+CLCC`: it is the one
+  place that says it for every modem. *When* it is asked depends on the
+  modem. One that reports a call's changes by itself (Quectel's `^DSCI`,
+  its `+QIND: "ccinfo"`, `+CCWA` for a call that waits) is asked at each
+  such line, and every 10 s besides in case one was lost; the report's own
+  numbers are not relied on. One that reports nothing is asked every
+  second while there is a call (and for no longer), until it has reported
+  that call once. A call that stops ringing without a word is `missed` at
+  the next look. A line of the list that is no voice call is passed over
+  (Quectel lists the LTE data connection as call 1: its manual 7.16).
+- **A second call** while one is up waits (`+CLCC`'s state 5): it is the
+  `waiting` line of `/phone/call`. `decline` sends it away (`AT+CHLD=0`),
+  `answer` ends the call and takes it (`AT+CHLD=1`), `hangup` ends only the
+  call that is up (`AT+CHLD=1<n>`) and the other then rings as a call
+  does. This side never holds a call (section 12). A call that waited and
+  is gone has its own line in the call log, `missed` or `declined`.
+- **Registered** is what `+CREG` or `+CEREG` says, whichever says so: on a
+  network with LTE and nothing else a modem may never register for
+  circuit-switched service.
 - **Messages**: section 5.
 
 The set-up, in order: `ATE0`, `AT+CMEE=1`, `ATI` (which names the vendor),
-`AT+CPIN?`, `AT+CLIP=1`, `AT+CREG=1`, `AT+COPS=3,0`, `AT+CMGF=0`,
-`AT+CPMS="ME","ME","ME"` (a refusal is passed over), `AT+CNMI=2,1,0,0,0`,
-`AT+CLCC` (a call that is up already is taken up), `AT+CMGL=4` (the
-messages that arrived while nobody listened). Then every 15 s: `AT+CSQ`,
-`AT+CREG?`, `AT+COPS?` while registered, `AT+CBC`, the vendor's VoLTE
-question, and `AT+CPIN?` while the SIM is not ready. A command the modem
-refuses (`+CBC`, the VoLTE question) is not asked again.
+`AT+CPIN?`, `AT+CLIP=1`, `AT+CREG=1`, `AT+CEREG=1`, `AT+COPS=3,0`,
+`AT+CMGF=0`, `AT+CPMS="ME","ME","ME"`, `AT+CNMI=2,1,0,0,0`, `AT+CCWA=1` (a
+refusal of any of the last six is passed over), the vendor's own (section
+8), `AT+CLCC` (a call that is up already is taken up), `AT+CMGL=4` (the
+messages that arrived while nobody listened).
 
-That is 5 commands every 15 s while nothing happens. It keeps the status
-true without trusting any unsolicited line, and it is what a modem that is
-to sleep must not be asked: section 10.
+**How often the modem is asked anything.** A round of questions is
+`AT+CSQ`, `AT+CREG?`, `AT+CEREG?`, `AT+COPS?` while registered, `AT+CBC`,
+the vendor's VoLTE question, and `AT+CPIN?` while the SIM is not ready or
+there is no service. A command the modem refuses is not asked again. A
+round is made after the set-up, **whenever the registration changes** (the
+modem says so itself: `+CREG`, `+CEREG`), and on a timer: every **15 s**
+of a modem that reports nothing else, every **300 s** of one that reports
+its signal by itself (Quectel: `+QIND: "csq"`; SIMCom: `+CSQ` with
+`AT+AUTOCSQ=1,1`), in case a line was lost. So an EG25-G that sits
+registered with nothing happening is asked six questions every five
+minutes and nothing between (tested: no command in 280 s); a weaker
+signal, a call, a message, a lost network, a SIM taken out (where the
+card's socket tells the module) come as lines of its own. VoLTE has no
+line of its own in Quectel's manual: `volte` is as old as the last round.
+
+**Sleep** (`sleep on`; Quectel's manual 13.5). `AT+QSCLK=1` in the set-up
+lets the module sleep whenever DTR is away; phoned takes DTR away after 5
+s with nothing to say and gives it back before it speaks (section 3). The
+module wakes by itself for what the network sends and says it as always:
+its lines are read, and answered with DTR back. Not measured: how long
+after DTR the module's UART listens (`wake`, 100 ms, is a guess), what it
+draws asleep, and whether its first line after waking is whole. The
+tablet's own sleep, with RI as the line that wakes it, is not built
+(section 10).
 
 ## 5. Text messages
 
@@ -466,62 +556,106 @@ the codec's second input and its bias.
 ours (silence into the transmit ring): the SIM7600 manual at hand does not
 list `AT+CMUT`.
 
-## 8. What the real modem must confirm
+## 8. The EG25-G's own commands, and what the real one must confirm
 
-The commands of TS 27.007 and 27.005 used here are all in the SIM7500 and
-SIM7600 series AT command manual (V2.00) as they are used. The vendors' own
-commands are in one place, the functions `vq_*` of `lib/phone/at.ad`
-(and the table `PROFILES` of `tests/phone/modem.py`, which answers them):
+From Quectel's **"EC2x&EG9x&EG2x-G&EM05 Series AT Commands Manual" V2.0**
+(2021-02-24; **[AT]**) and **"... QCFG AT Commands Manual" V1.0**
+(2022-05-30; **[QCFG]**), read from copies in the agents' scratch folders
+(not in this repository: Quectel's documents are theirs; the sections are
+named so that anyone's copy will do). Every one is in `vq_*` of
+`lib/phone/at.ad`, and answered by the personality `quectel` of
+`tests/phone/modem.py`.
 
-| | SIMCom SIM7600 | Quectel EG25-G | Known from |
+| What | Command, and what comes back | Where | When phoned sends it |
 |--|--|--|--|
-| the vendor is known by | `SIMCOM` or `SIM7` in ATI's answer | `Quectel`, `EG25` or `EC25` | their manuals' examples |
-| VoLTE registered? | `AT+CIREG?` -> `+CIREG: n,stat` | `AT+QCFG="ims"` -> `+QCFG: "ims",mode,stat` | **not confirmed**: `+CIREG` is TS 27.007's and is not in the SIM7600 manual at hand; Quectel's from memory of its AT manual |
-| battery | `+CBC: 3.950V` | `+CBC: 0,87,3950` | SIM7600 manual 19.2.11; TS 27.007 |
-| call connected, ended | `VOICE CALL: BEGIN`, `VOICE CALL: END: 000012` | (none: `+CLCC` only) | SIM7600 manual |
-| speaker or earpiece (`-a`) | `AT+CSDVC=3` / `=1` | `AT+QAUDMOD=1` / `=0` | SIMCom's audio application note; Quectel's from memory |
-| PCM for the call (`-a`) | `AT+CPCMREG=1` when it connects, `=0` after | (none) | SIMCom's USB audio application note: there it starts PCM **over USB**; whether the PCM pins need it is to be tried |
+| the vendor | `ATI` -> `Quectel`, `EG25`, `Revision: EG25GGBR07A08M2G` | [AT] 2.1 | set-up |
+| where unsolicited lines go | `AT+QURCCFG="urcport"` -> `+QURCCFG: "urcport","usbat"`; `AT+QURCCFG="urcport","uart1"`. **The default is the USB AT port** ([AT] 2.26 note 1): on the UART nothing would ever ring. Kept by the module, so it is asked every time and written only when it is another | [AT] 2.25 | set-up |
+| the signal by itself | `AT+QINDCFG="csq",1` -> `+QIND: "csq",<rssi>,<ber>` when it changes | [AT] 4.3 | set-up (not kept by the module) |
+| a full message store | `AT+QINDCFG="smsfull",1` -> `+QIND: "smsfull","ME"` | [AT] 4.3 | set-up |
+| a call's changes | `AT^DSCI=1` -> `^DSCI: <id>,<dir>,<stat>,<type>,<number>,<num_type>,<tone_info>`, stat 1 hold, 2 original, 3 connect, 4 incoming, 5 waiting, 6 end, 7 alerting; type 1 is the data connection | [AT] 7.23 | set-up (not kept) |
+| ... the other way | `AT+QINDCFG="ccinfo",1` -> `+QIND: "ccinfo",<id>,<dir>,<state>,<mode>,<mpty>,<number>,<type>`: understood if it comes, not turned on (the manual does not list its states) | [AT] 4.3 | never |
+| a call that waits | `AT+CCWA=1` -> `+CCWA: "<number>",<type>,<class>`; `AT+CHLD=0`, `=1`, `=1<n>` | [AT] 11.2, 11.3 | set-up; `decline`, `answer`, `hangup` |
+| the list of calls | `AT+CLCC` -> `+CLCC: <id>,<dir>,<stat>,<mode>,<mpty>,"<number>",<type>`; `+CLCC: 1,0,0,1,0,"",128` is the "PS call in LTE mode" | [AT] 7.16 | at every report, and every 10 s of a call |
+| registration | `AT+CREG=1`, `AT+CEREG=1` -> `+CREG: <stat>`, `+CEREG: <stat>` | [AT] 6.2, 10.14 | set-up |
+| VoLTE now | `AT+QCFG="ims"` -> `+QCFG: "ims",<ims_conf>,<volte_cap>`: conf 0 as the profile says, 1 on, 2 off; cap 1: VoLTE is there | [QCFG] 7.6 | every round |
+| VoLTE on, off | `AT+QCFG="ims",1\|2\|0`; "takes effect after the module is rebooted", kept | [QCFG] 7.6 | `volte on\|off\|auto` |
+| the carrier profile | `AT+QMBNCFG="List"` -> `+QMBNCFG: "List",<index>,<selected>,<activated>,"<name>",...`; `"AutoSel",0`, `"Deactivate"`, `"Select","<name>"` | [AT] 4.4.1 to 4.4.4 | set-up (the selected one is `profile` in the status); `profile NAME\|auto` |
+| the SIM taken out | `+QSIMSTAT: <enable>,<inserted>`, `+CPIN: NOT READY`: read if they come. Turning them on (`AT+QSIMSTAT=1`, and `AT+QSIMDET` for the socket's switch) is the board's matter: by hand, section 13 | [AT] 5.11, 5.10 | never |
+| the time | `AT+QLTS=1` -> `+QLTS: "2026/12/14,16:30:05-28,0"` (UTC, zone in quarter hours); `+QLTS: ""` before the network said | [AT] 6.8 | once, when the clock is not set |
+| DTMF | `AT+VTS="5"`: "the string should be enclosed in quotation marks" | [AT] 12.4 | `dtmf` |
+| mute, loudness | `AT+CMUT=1\|0` ("must be set during the call", not kept), `AT+CLVL=0..5` (kept, default 3) | [AT] 12.2, 12.1 | `mute`, `volume` |
+| speaker or earpiece | `AT+QAUDMOD=2` (the speaker's echo canceller and gains), `=0` (the handset's); 3 turns all processing off | [AT] 12.6 | `speaker`, with `audio on` only |
+| the digital audio interface | `AT+QDAI?` -> `+QDAI: 3,0,0,4,0,0,1,1` (the default: Quectel's codec, master); `AT+QDAI=1,1,0,1,0,0,1,1` for PCM as a slave at 256 kHz, in force after a restart | [AT] 12.7 | set-up (`pcm` in the status); the setting by hand, section 13 |
+| side tone | `AT+QSIDET=<gain>` (0 to 65535, default 0, not kept) | [AT] 12.9 | never (by hand) |
+| low power | `AT+QSCLK=1`: sleeps while DTR (and WAKEUP_IN) are high | [AT] 13.5 | set-up, `=1` with `sleep on`, else `=0` |
+| power down | `AT+QPOWD=1` -> `OK`, then `POWERED DOWN`; the supply may go a second later, or after 65 s without it | [AT] 13.1, 1.8 | `power off` |
+| restart | `AT+CFUN=1,1`; airplane mode `AT+CFUN=4`, `=1` | [AT] 2.22 | `restart`, `airplane` |
+| what it says when it starts | `RDY`, `+CFUN: 1`, `+CPIN: READY`, `+QIND: SMS DONE`, `+QIND: PB DONE` (and `+QUSIM: 1`) | [AT] 15.6, table 24 | read at any time |
+| the message store | `AT+CPMS="ME","ME","ME"`; `+CPMS: "ME",0,255,...` in its example | [AT] 9.4 | set-up |
+| GNSS | not used: `AT+QGPS=1`, `AT+QGPSLOC=0`, `AT+QGPSEND`; NMEA goes to the USB port unless `AT+QGPSCFG="outport","uartdebug"` | Quectel's GNSS Application Note V1.3, 2.4 to 2.6, 2.2.1 | never (section 10) |
 
-To try on the module, in this order:
+SIMCom's (SIM7500 and SIM7600 series AT command manual V2.00) stay as they
+were, for a module that is not the one chosen: `VOICE CALL: BEGIN` / `END`,
+`+CBC: 3.950V`, `AT+CPOF`, `AT+CPCMREG` and `AT+CSDVC` with `audio on`,
+`AT+CIREG?` for VoLTE (TS 27.007's; not in that manual), and, new,
+`AT+AUTOCSQ=1,1` (its 3.2.9) for the signal by itself.
 
-1. `phoned -d` on its line: `phone` must show `modem ready`, the model,
-   `sim ready`, `reg home`, the operator, a signal. If `reg` stays `none`
-   or `unknown` on a network that is LTE only: which of `+CREG`, `+CGREG`
-   and `+CEREG` says "registered" there (phoned reads `+CREG` and passes
-   over the other two).
-2. `volte`: is the question the right one, and does the module register
-   with T-Mobile's IMS at all (its firmware and the carrier's
-   certification decide; a call falls back to nothing where there is no
-   2G or 3G).
-3. A call each way; `phone hangup` while it rings: does `AT+CHUP` decline
-   it. Whether `ATD` answers `OK` at once (assumed; the SIM7600 manual's
-   example shows `OK`, then `VOICE CALL: BEGIN`) or only when the call
-   connects (then 30 s is its limit).
-4. The start: what the module prints when it powers up (`RDY`, `+CPIN:
-   READY`, `SMS DONE`, `PB DONE` are expected of SIMCom), and how long
-   after `RDY` it takes commands.
-5. A message each way, one of 300 characters, one with an emoji; a message
-   sent to the module while phoned does not run, then phoned started.
-   Whether the store is `"ME"` and how many places it has.
-6. `AT+CMUT`, `AT+VTS` during a call.
-7. Its sleep (section 10) and what it draws.
+**Not in the manuals, so guessed, and to be seen on the module:**
+
+1. Whether `RDY` and the lines after it come out of the UART at all while
+   the port of unsolicited lines is still the USB's. (phoned does not need
+   them: a modem that restarted is also known by its echo.)
+2. How long after power the module takes commands (about 12 s is said),
+   and what it answers to the SMS commands before `+QIND: SMS DONE` (the
+   emulated one refuses them with `+CMS ERROR: 314`; phoned then makes the
+   set-up once more after `SMS DONE`, whatever the refusal was).
+3. Whether `^DSCI` is there in this firmware (R07) and comes on the UART.
+   If it never comes, nothing breaks: phoned then asks the list every
+   second during a call, as it does of any modem.
+4. `+QIND: "ccinfo"`'s states (not listed in [AT] 4.3). Not relied on.
+5. Whether `+CREG` or `+CEREG` (or both) says "registered" on T-Mobile:
+   either is taken.
+6. Whether a call the other side ends says `NO CARRIER`, a `^DSCI` with
+   6, or both: all are taken.
+7. Whether `AT+CHUP` ends a call that waits too (taken so here: `hangup`
+   with a call waiting uses `AT+CHLD=1<n>` instead).
+8. Whether `AT+CMUT` and `AT+CLVL` act on the PCM pins' path.
+9. After `AT+QPOWD`: whether a pulse on PERST# starts the module again, or
+   only its supply does (`power on` does both).
+10. `AT+QSCLK=1` and DTR: the time from DTR low to a listening UART, and
+    the current asleep (section 4, "Sleep").
+11. Whether the card's SIM socket has the switch `AT+QSIMDET` needs.
+12. Whether `"ME"` is the store that fills, and how many it holds.
 
 ## 9. The emulated modem and the tests
 
 `tests/phone/modem.py` is the modem: the AT commands above with their
 answers and unsolicited lines, text and PDU mode, a store for messages,
 calls that a script moves (`ring N`, `remote answer`, `sms N TEXT`, `reset`,
-`sim absent`, `reg 2`, `slow MS`, `drop N`, `fragment on`, `fuzz SEED RATE`:
-its head has the list), and the vendors' differences as profiles. On a Unix
-socket it is a QEMU board's UART; in the PC tests it is called directly.
-Its SMS codec (`tests/phone/smspdu.py`) was written apart from the
-device's, from the same specifications.
+`hang`, `sim absent`, `reg 2`, `csreg 0`, `nitz off`, `storecap N`, `slow
+MS`, `drop N`, `fragment on`, `fuzz SEED RATE`: its head has the list), a
+second call that waits, and three **personalities**: `generic` (TS 27.007
+and 27.005 and nothing else), `simcom`, and **`quectel`**, the EG25-G as
+its manuals describe it: unsolicited lines go nowhere until
+`AT+QURCCFG="urcport"` says the UART; a restart is a second of silence,
+then `RDY`, `+CFUN: 1`, `+CPIN: READY`, `+QUSIM: 1`, `+QIND: SMS DONE`,
+`+QIND: PB DONE`, with the SMS commands refused before `SMS DONE`;
+`^DSCI`, `+QIND: "csq"`, `"smsfull"`, `"ccinfo"`, `+CCWA`, `+QSIMSTAT`;
+the data connection as call 1 of `+CLCC`; `AT+QCFG="ims"` and
+`AT+QMBNCFG`, in force after a restart; `AT+QLTS`; `AT+VTS` refused
+without its quotation marks; `AT+QSCLK` with DTR (asleep, it takes no
+byte); `AT+QPOWD` and `POWERED DOWN`. What the manuals do not say is
+guessed there and listed in section 8. On a Unix socket it is a QEMU
+board's UART (with `--lines` the wire also carries the reset line, the
+supply and DTR, as the kit's emulator sends them); in the PC tests it is
+called directly. Its SMS codec (`tests/phone/smspdu.py`) was written apart
+from the device's, from the same specifications.
 
 | Test | Where | What |
 |--|--|--|
 | `tests/phone/smspdu.py` | `make test` | the PC's codec: known PDUs, packing, round trips of every kind of text (36 checks) |
-| `tests/phone/host_test.py` | `make test` | `lib/phone` compiled for the PC (`tests/phone/host.sh`), the modem at its other end, in a time of the test's own. The codec: known PDUs, and 317 texts encoded and decoded by both sides, byte for byte. 87 checks of scenarios: calls both ways and every way they end, messages (alphabets, parts in any order, a part that never comes, `+CMT`, a full store at the start, a message that cannot be kept), garbage, a lost command, a slow modem, answers a byte at a time, a restart in a call and a silent one, no modem, no SIM, a PIN, no service, roaming, power off and on, both vendors. **1000 fuzzed runs**: noise and unsolicited lines between the lines of every answer, lost commands and restarts at random, calls and messages both ways; afterwards every message that came is there once and whole, every message sent went out once or was said to have failed, no call is left and the status is the modem's |
-| `tests/phone/phone_test.py` | `make test`, `make test-m4` | phoned in the system, the modem on `/dev/eia2`: the files, `phone` and `sms`, calls, messages, events, marking and deleting, phoned killed and started again (a queued message is sent), the modem restarting, a restart of the whole system with the card kept (41 checks) |
+| `tests/phone/host_test.py` | `make test` | `lib/phone` compiled for the PC (`tests/phone/host.sh`), the modem at its other end, in a time of the test's own. The codec: known PDUs, and 317 texts encoded and decoded by both sides, byte for byte. 88 checks of scenarios on the generic modem: calls both ways and every way they end, messages (alphabets, parts in any order, a part that never comes, `+CMT`, a full store at the start, a message that cannot be kept), garbage, a lost command, a slow modem, answers a byte at a time, a restart in a call and a silent one, no modem, no SIM, a PIN, no service, roaming, power off and on, both vendors. **On each of the three personalities** (31 checks each): a call out with the list asked for at the modem's reports and every 10 s (Quectel: 4 to 10 times in 35 s) or every second (the others), calls in answered, missed and declined, messages of every kind, the network's time, a restart in a call, the SIM out and in, service lost and found within 5 s, airplane mode, a raw command. **A second call** on two of them (11 each): declined, taken, the first hung up, the caller giving up. **The EG25-G's own** (31): the port of unsolicited lines, nothing asked for 280 s and one round at 300, a signal change with no command, `+CREG: 0` with `+CEREG: 1`, the data connection in the list, a restart's lines and the set-up made once more after `SMS DONE`, VoLTE and the carrier profile across restarts, the SIM's own report, the store full and emptied, power down with and without `POWERED DOWN`, no time from the network yet. **1000 fuzzed runs** on a personality drawn each time: noise and unsolicited lines between the lines of every answer, lost commands and restarts at random, calls and messages both ways; afterwards every message that came is there once and whole, every message sent went out once or was said to have failed, no call is left and the status is the modem's |
+| `tests/phone/phone_test.py` | `make test` (the generic modem), `make test-m4` (**the EG25-G**) | phoned in the system, the modem on `/dev/eia2`: the files, `phone` and `sms`, the clock set from the network's time, `phone at`, calls, a second call declined, airplane mode, messages, events, marking and deleting, phoned killed and started again (a queued message is sent), the modem restarting, a restart of the whole system with the card kept (47 checks) |
 | `tests/imxrt/drvtest.sh` (`test_eia`) | `make test-teensy` | the Teensy's line driver against the LPUART's register model: start, receive, an overrun of the FIFO, a full ring, RTS at three quarters and a half, the transmit ring and its interrupt, CTS away and back, another baud rate (15 checks) |
 | `tests/imxrt/kitphone.sh` | `make test-teensy` | **on the Teensy's line driver**: `/dev/eia2` is `drivers/tty/lpuart_eia.ad` over the LPUART model, whose wire is an emulated UART with the emulated modem (as an EG25-G) behind it; the reset line and DTR reach the modem (`modem.py --lines`). The Teensy's image with flick: dial from the Phone app, the screen of a call that comes in, answer, hang up, a message that arrives shown in Messages with its notification, a message written on the on-screen keyboard received by the modem; the ring's sound |
 
@@ -559,12 +693,21 @@ the message store reused before its clearing was confirmed.
   USB is the better end (speed, and the modem's audio over USB becomes
   possible); PPP needs no host stack. phoned's part either way is small:
   `data on|off` in `/phone/ctl`, the APN, and the state in `/phone/status`.
-- **The clock** from the network (`AT+CCLK?`, NITZ) for a tablet whose
-  clock is not set.
+- **GNSS.** The EG25-G has a receiver (Quectel's GNSS application note
+  V1.3: `AT+QGPS=1` turns it on, `AT+QGPSLOC=0` gives a fix or an error,
+  `AT+QGPSEND` turns it off; its NMEA sentences go to a USB port unless
+  `AT+QGPSCFG="outport","uartdebug"`). The design, not built: `gps on|off`
+  in `/phone/ctl`, and `/phone/gps` read as one line (`fix LAT LON ALT
+  HDOP TIME` or `nofix`) from `AT+QGPSLOC` asked when the file is read, no
+  more often than every 5 s; nothing asked while it is off. The antenna
+  connector is the card's third (GNSS); an active antenna needs the
+  module's bias, another setting to find.
 - **flick**: contacts (names for numbers), scrolling a long conversation
-  and the list of calls, a second call while one is up (call waiting is
-  not turned on and not handled), conference calls, the ring silenced by a
-  key, a ring tone from a file.
+  and the list of calls, the call that waits (phoned has it: `waiting`,
+  `decline`), airplane mode, conference calls and holding a call, the ring
+  silenced by a key, a ring tone from a file.
+- **VoLTE's state by itself.** No unsolicited line for the IMS
+  registration is in Quectel's manual: `volte` is asked every round.
 - **A large message log** is read through by Messages each time it is
   opened (section 6); an index in phoned (the conversations, and where each
   one's last messages are) is the answer when that is slow.
@@ -572,12 +715,14 @@ the message store reused before its clearing was confirmed.
 ## 11. What it costs
 
 Measured 2026-12-14 on the Teensy 4.1's build (programs run in place from
-flash there; emulator only):
+flash there; emulator only); phoned's line again on 2026-12-15, with the
+EG25-G's commands, the second call, the settings file, `/phone/at`, the
+clock and the modem's lines in it:
 
 | | Flash | RAM while it runs |
 |--|--|--|
-| `phoned` | 43.0 KB | 20 KB of program memory (14.2 KB of buffers and tables, a 4 KB stack of which 1.1 KB is used) and **15 KB of the kernel heap** (its process and its reader thread, each with a kernel stack; the 9P connection and the mount) |
-| `phone`, `sms` | 2.7 KB, 3.7 KB | while they run |
+| `phoned` | 55.5 KB (43.0 KB on 2026-12-14) | 24 KB of program memory (16.6 KB of buffers and tables, of which the settings file's text 0.5 KB, the answer to `/phone/at` 0.8 KB, the list of calls and the second call 0.3 KB; a 4 KB stack) and **15 KB of the kernel heap** (its process and its reader thread, each with a kernel stack; the 9P connection and the mount) |
+| `phone`, `sms` | 3.1 KB, 3.7 KB | while they run |
 | flick: Phone, Messages, the ring | 16.7 KB (its code 115,530 -> 132,268 bytes) | 4.0 KB of its data (the tables of 8 conversations, 6 messages, 7 calls); one more open file (`/phone/call`) |
 | six icons | 2.9 KB in the kernel's flash | |
 
@@ -609,7 +754,94 @@ the first use of the line on (2026-12-15).
 - **Enter sends** in Messages (there is no way to type a newline there).
 - **phoned is started by hand.** When a board has a modem its image should
   start it (a built-in service of the boot shell, as flick is).
-- **`power off` is `AT+CFUN=0`**, the radio off, not the module's power.
-- **The 15 s questions** (section 4), which a sleeping phone cannot afford.
+- **`power off` powers the module down** (`AT+QPOWD`) and switches its
+  supply off; `airplane on` is the radio alone (`AT+CFUN=4`). Until
+  2026-12-15 `power off` was `AT+CFUN=0`, which it still is for a modem
+  that has no command to power down.
+- **This side holds no call.** A second call can be declined, or taken in
+  place of the first: no hold, no swapping, no conference. Fewer states
+  to get wrong on a 320-pixel screen; `AT+CHLD=2` is there when wanted.
+- **What the calls are is always asked of `+CLCC`**, also on a modem that
+  reports changes by itself: one more command at each change (five or six
+  a call), and no state machine that trusts the order of a vendor's
+  lines. The reports say when to ask.
+- **A round of questions every 5 minutes** even of a modem that reports
+  everything: a line lost on the wire would otherwise be wrong for ever.
+  `poll` in `phone.conf` sets another time.
+- **The clock is set from the network only when it is not set at all.** It
+  is not corrected afterwards, and the time zone is left alone.
+- **`/phone/at` takes any command**, also one that breaks phoned's
+  set-up (`ATE1`, another `AT+CNMI`): it is for the bench. phoned notices
+  an echo and sets the modem up again.
 - **`/phone/ctl` is writable by everyone who has the mount**, as `/net` is:
   the mount is its owner's ([`users.md`](users.md)), so `none` has no phone.
+
+## 13. The first day with the real EG25-G
+
+Nothing below has been done: it is the order to do it in. Write down what
+the module prints, with the time: section 8's list of guesses is what the
+notes will settle.
+
+### A. On the PC (the card in its USB adapter, both antennas on)
+
+The AT port is the third serial port the card shows (`/dev/ttyUSB2`),
+115200 baud: `picocom -b 115200 --logfile eg25-day1.log /dev/ttyUSB2`.
+Before the SIM goes in, steps 1 to 3 (five minutes, inside the seller's
+return window).
+
+| # | Type | Want | If not |
+|--|--|--|--|
+| 1 | read the label | `EG25GGB...` or `EG25GGC...` | `EG25GGD` is data only: send it back |
+| 2 | `ATI`, `AT+QGMR`, `AT+CGSN` | `Quectel`, `EG25`, `Revision: EG25GGBR07A08M2G` (or `GGC`); the full version and the IMEI in the notes | |
+| 3 | `AT+QDAI?` | a line of numbers (`+QDAI: 3,0,0,4,0,0,1,1`): the card has digital audio | `ERROR`: a data-only card |
+| 4 | SIM in. `AT+CPIN?`, `AT+QCCID`, `AT+CSQ`, `AT+COPS?` | `READY`, the SIM's number, a signal above 10, `T-Mobile` | |
+| 5 | `AT+CREG?`, `AT+CEREG?`, `AT+QNWINFO` | `+CEREG: 0,1`; note what `+CREG` says (guess 5 of section 8); `"FDD LTE","310260","LTE BAND 2"` (or 4, 12, 66) | |
+| 6 | `AT+QMBNCFG="List"` | the row `Commercial-TMO_VoLTE` with `1,1` (selected, activated) | `AT+QMBNCFG="AutoSel",0`, `AT+QMBNCFG="Deactivate"`, `AT+QMBNCFG="Select","Commercial-TMO_VoLTE"`, `AT+CFUN=1,1` |
+| 7 | `AT+QCFG="ims"` (a minute or two after registering) | `+QCFG: "ims",1,1` or `0,1`: the second number is VoLTE | `AT+QCFG="ims",1`, `AT+CFUN=1,1`, ask again. Still `x,0`: stop, see `VOICE.md`'s stop rule |
+| 8 | `AT+CFUN=1,1` and watch | every line after it and the seconds between: `RDY`, `+CFUN: 1`, `+CPIN: READY`, `+QUSIM: 1`, `+QIND: SMS DONE`, `+QIND: PB DONE` (guesses 1, 2) | |
+| 9 | `ATE0`, `AT+CMEE=1`, `AT+CLIP=1`, `AT^DSCI=1`, `AT+CCWA=1`, `AT+QINDCFG="csq",1` | `OK` each (guess 3: is `^DSCI` taken) | note which is refused: phoned passes a refusal over |
+| 10 | `ATD<a number of yours>;` then `AT+CLCC` while it rings, answer it, `AT+CLCC` again | `OK` at once; `^DSCI: 2,0,2,...`, `...,7,...`, `...,3,...` as it goes; `+CLCC: 1,0,0,1,0,"",128` and `+CLCC: 2,0,0,0,0,"<number>",129` | no `^DSCI`: note it (phoned then asks every second) |
+| 11 | `AT+VTS="5"`, `AT+CMUT=1`, `AT+CMUT=0`, `AT+CLVL?`, then `AT+CHUP` | `OK` each; the other phone hears the tone; which lines the hang-up prints | |
+| 12 | call the SIM from the other phone | `RING`, `+CLIP: "<number>",...`, `^DSCI: 2,1,4,...`; `ATA` answers; hang up at the other end: `NO CARRIER`, `^DSCI ...,6,...` or both (guess 6) | |
+| 13 | during a call, call the SIM from a third phone | `+CCWA: "<number>",129,1`; `AT+CLCC` shows state 5; `AT+CHLD=0` sends it away | no `+CCWA`: call waiting is off at the network (`AT+CCWA=1,1` turns it on) |
+| 14 | `AT+CMGF=0`, `AT+CPMS?`, `AT+CNMI=2,1,0,0,0`; send the SIM a message | `+CPMS: "ME",0,255,...` (guess 12); `+CMTI: "ME",0`; `AT+CMGR=0` prints a line of hex; `AT+CMGD=0` | |
+| 15 | `AT+CMGF=1`, `AT+CMGS="<number>"`, text, Ctrl-Z; then `AT+CMGF=0` | `+CMGS: <n>`, `OK`; it arrives | |
+| 16 | `AT+QLTS=1`, `AT+CCLK?` | `+QLTS: "2027/01/..,..:..:..-28,0"`: UTC now | `+QLTS: ""`: not yet; again in a minute |
+| 17 | `AT+IPR?`, `AT+IFC?`, `AT+QSIMDET?`, `AT+QCFG="risignaltype"`, `AT+QCFG="urc/ri/ring"` | `115200`, `0,0`; the rest in the notes | `AT+IPR=115200` (kept by the module) |
+| 18 | `AT+QURCCFG="urcport","all"` | `OK`: unsolicited lines now come out of the UART **and** this USB port, so the PC can watch what the Teensy gets | |
+| 19 | leave it registered two hours; step 10 at 30, 60 and 120 minutes | no `+CEREG: 3` (denied); the calls connect | `VOICE.md`'s stop rule |
+
+Not on the first day: `AT+QDAI=1,1,0,1,0,0,1,1` (PCM as a slave for the
+Teensy's SAI2, in force after a restart: when section 7 is built),
+`AT+QSCLK=1`, GNSS.
+
+### B. On the Teensy
+
+The card stays in its USB adapter, powered from a USB charger or the PC
+(which can go on watching the USB AT port). Three wires, 3.3 V signals
+(section 3a): **Teensy pin 35 (TX8) to the card's pin 11**, **pin 34
+(RX8) to pin 13**, **GND to GND**; with a fourth, **pin 40 to pin 22**
+(PERST#), phoned can reset it. Before the first wire: a meter on the
+card's pin 13 while it idles must read about 3.3 V (not 1.8: then stop, a
+level shifter is needed, and the hardware manual's table 8 is wrong for
+this card).
+
+| # | At the Teensy's shell | Want | If not |
+|--|--|--|--|
+| 1 | `cat /dev/eia2ctl` | `baud 115200 flow off up 0`, the lines `?`: nothing was touched | no such file: an image from before 2026-12-15 |
+| 2 | a wire from pin 35 to pin 34, nothing else; `cat /dev/eia2 &` then `echo hello > /dev/eia2`; `cat /dev/eia2ctl` | `hello` printed; `rx 6 tx 6 overruns 0 dropped 0 errors 0`: the driver's first bytes on the chip | nothing: the pins, the mux (`boards/teensy41/modem.ad`); errors: the baud rate's clock |
+| 3 | `kill` that `cat`, the wire off, the modem's three wires on | | |
+| 4 | `echo 'urcport all' > /etc/phone.conf ; phoned &` then `phone` after 10 s | `modem ready`, `model Quectel, EG25`, `sim ready`, `reg home`, `operator T-Mobile`, a signal, `volte yes`, `profile Commercial-TMO_VoLTE`, `pcm ...` | `modem absent`: TX and RX swapped, or no common ground; `starting` for ever: `phone at ATI` and read |
+| 5 | `cat /dev/eia2ctl` | `overruns 0 dropped 0 errors 0`; `peak` far below 2048 | overruns: note how many per minute; `flow on` in `phone.conf` needs pins 36 and 37 wired (section 3a) |
+| 6 | `phone at 'AT+QCFG="ims"'`, `phone at AT+QNWINFO` | the modem's own lines | |
+| 7 | `phone dial <number>`, `phone` while it rings and when answered, `phone dtmf 5`, `phone hangup`, `phone log` | `state dialing`, `alerting`, `active` within a second or two of the other phone; the log's line with the time | states late by up to 10 s: `^DSCI` never comes after having come once (guess 3) |
+| 8 | call it; `phone` ; `phone answer`; hang up at the other end | `state ringing` with the number; `active`; `idle`, `last ended` | |
+| 9 | `sms <number> hello from the tablet`; send it one; `sms` | `sent`; the message listed, `*` unread | |
+| 10 | `init 5`: flick. Phone: dial, a call in over another app; Messages: read, answer | as `docs/flick-micro.md` 6e shows it from the emulator | |
+| 11 | `phone airplane on`, `phone`, `phone airplane off` | `reg none`, then `home` within 10 s | |
+| 12 | `phone restart` and watch `phone` | `modem starting`, then `ready` in about 20 s | |
+| 13 | with pin 40 wired: `echo reset > /dev/eia2ctl` | the same | |
+| 14 | an hour idle, then `cat /dev/eia2ctl` and `phone at AT+CSQ` | `rx` a few hundred bytes (a round every 5 minutes), nothing lost | |
+
+Then, to keep it: `mkdir /sd/etc ; cp /etc/phone.conf /sd/etc/phone.conf`
+(the card is where a Teensy's settings last), and phoned as a service.

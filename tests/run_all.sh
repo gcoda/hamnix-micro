@@ -1855,7 +1855,7 @@ if [ "$MACHINE" = mps2-an500 ]; then
         python3 -I tests/phone/host_test.py $B/phonehost/phonehost --fuzz 1000 > $B/phone-host.txt 2>&1; phrc=$?
         cat $B/phone-host.txt
         nph="$(grep -c '^\[phone-host\] ok: ' $B/phone-host.txt)"
-        [ $phrc -eq 0 ] && [ "$nph" = 98 ] && ok "phone: the AT state machine and the SMS codec on the PC: $nph checks" || bad "phone: the AT state machine and the SMS codec on the PC: status $phrc, $nph of 98 checks ok"
+        [ $phrc -eq 0 ] && [ "$nph" = 245 ] && ok "phone: the AT state machine and the SMS codec on the PC: $nph checks (the generic modem, SIMCom's, Quectel's EG25-G)" || bad "phone: the AT state machine and the SMS codec on the PC: status $phrc, $nph of 245 checks ok"
     else
         bad "phone: the PC build of lib/phone failed ($B/phonehost.log)"; cat $B/phonehost.log
     fi
@@ -1866,7 +1866,7 @@ fi
 python3 -I tests/phone/phone_test.py $B $MACHINE > $B/phone-test.txt 2>&1; ptrc=$?
 cat $B/phone-test.txt
 npt="$(grep -c '^\[phone\] ok: ' $B/phone-test.txt)"
-[ $ptrc -eq 0 ] && [ "$npt" = 41 ] && ok "phone: phoned in the system: $npt checks" || bad "phone: phoned in the system: status $ptrc, $npt of 41 checks ok"
+[ $ptrc -eq 0 ] && [ "$npt" = 47 ] && ok "phone: phoned in the system: $npt checks" || bad "phone: phoned in the system: status $ptrc, $npt of 47 checks ok"
 fi
 echo
 if [ $fails -eq 0 ]; then echo "[test] ALL TESTS PASSED"; exit 0; fi

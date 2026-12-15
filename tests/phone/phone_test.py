@@ -6,6 +6,8 @@
 phoned in the system (docs/phone.md): the emulated modem (tests/phone/
 modem.py) on the board's fourth UART (/dev/eia2), phoned started at the
 shell, its files and the tools `phone` and `sms` used as a user uses them.
+The modem is the generic one on the M7 board (make test) and Quectel's
+EG25-G on the M4 board (make test-m4); PHONE_TEST_PROFILE names another.
 
   1  the build's card: the files of /phone; the status; messages coming in
      (plain, accents, UCS2, several parts) and going out (sms, a write to
@@ -37,6 +39,11 @@ W = os.path.join(B, "phone")
 rc.W = W
 BASE, SIZE = 0x20200000, 2 << 20
 DEBUG = bool(os.environ.get("PHONE_TEST_DEBUG"))
+PROFILE = os.environ.get("PHONE_TEST_PROFILE") or ("generic" if len(sys.argv) < 3 or sys.argv[2] == "mps2-an500" else "quectel")
+Q = PROFILE == "quectel"
+# /phone/status with nothing going on
+STATUS = ["modem ready", "model Quectel, EG25" if Q else "model Emulated Modem, HM-AT1", "sim ready", "reg home", "operator T-Mobile", "signal 4 -73 dBm", "volte yes" if Q else "volte unknown",
+          "battery 87 3950 mV", "airplane off", "store ok"] + (["profile Commercial-TMO_VoLTE", "pcm 3,0,0,4,0,0,1,1"] if Q else []) + ["unread 0"]
 fails = 0
 
 
@@ -88,7 +95,8 @@ def main():
     more = ["-serial", "null", "-serial", "null", "-serial", "unix:" + sock]
 
     print("[phone] --- run 1", flush=True)
-    link = Link(sock, listen=True, ring_every=2.0, log=open(os.path.join(W, "modem.log"), "w"))
+    print("[phone] the modem: %s" % PROFILE, flush=True)
+    link = Link(sock, listen=True, profile=PROFILE, ring_every=2.0, log=open(os.path.join(W, "modem.log"), "w"))
     m = link.modem
     r = rc.Run(os.path.join(B, "sd.img"), more)
 
@@ -114,15 +122,25 @@ def main():
     o = sh("phoned -w 6000 &")
     pid = re.search(r"\] (\d+)", "\n".join(o))
     o = until("mkdir /phone ; mount /srv/phone /phone ; cat /phone/status", lambda o: "modem ready" in o and "reg home" in o)
-    want = ["modem ready", "model Emulated Modem, HM-AT1", "sim ready", "reg home", "operator T-Mobile", "signal 4 -73 dBm", "volte unknown", "battery 87 3950 mV", "unread 0"]
-    check(o[-9:] == want, "phoned started, /srv/phone mounted at /phone: /phone/status is %r" % o[-9:])
+    o = until("cat /phone/status", lambda o: o[-len(STATUS):] == STATUS, 20)
+    check(o[-len(STATUS):] == STATUS, "phoned started, /srv/phone mounted at /phone: /phone/status is %r" % o[-len(STATUS):])
     o = sh("ls -l /phone /phone/sms")
     want = ["/phone:", "-rw-rw-rw- phone 0\tctl", "-r--r--r-- phone 0\tstatus", "-r--r--r-- phone 0\tcall", "-r--r--r-- phone 0\tevent", "-r--r--r-- phone 0\tlog",
-            "dr-xr-xr-x phone 0\tsms", "/phone/sms:", "--w--w--w- phone 0\tctl", "-r--r--r-- phone 0\tlog", "--w--w--w- phone 0\tsend"]
-    check(o == want, "ls -l /phone /phone/sms: ctl, status, call, event, log, sms/ctl, sms/log, sms/send (%r)" % o)
+            "dr-xr-xr-x phone 0\tsms", "-rw-rw-rw- phone 0\tat", "/phone/sms:", "--w--w--w- phone 0\tctl", "-r--r--r-- phone 0\tlog", "--w--w--w- phone 0\tsend"]
+    check(o == want, "ls -l /phone /phone/sms: ctl, status, call, event, log, at, sms/ctl, sms/log, sms/send (%r)" % o)
     o = sh("phone ; cat /phone/call ; cat /phone/ctl")
-    check(o[:9] == ["modem ready", "model Emulated Modem, HM-AT1", "sim ready", "reg home", "operator T-Mobile", "signal 4 -73 dBm", "volte unknown", "battery 87 3950 mV", "unread 0"]
-          and o[9] == "state idle" and o[10] == "state idle" and o[11].startswith("dial N | answer | hangup"), "`phone` alone prints the status and the call; /phone/ctl read lists its commands")
+    n = len(STATUS)
+    check(o[:n] == STATUS and o[n] == "state idle" and o[n + 1] == "state idle" and o[n + 2].startswith("dial N | answer | hangup | decline") and "airplane on|off" in o[n + 2],
+          "`phone` alone prints the status and the call; /phone/ctl read lists its commands")
+    # the clock: not set on this board until the network's time came
+    tl = lambda o: [l for l in o if re.match(r"^\d+ \d+ \d+ \d+$", l)]
+    o = tl(until("cat /dev/time", lambda o: tl(o) and not tl(o)[0].startswith("0 "), 30))
+    tnow = int(o[0].split()[0]) if o else 0
+    check(abs(tnow - 1797265800) < 600, "the system's clock was not set: phoned set it from the network's time (%s; 2026-12-14 16:30 UTC is 1797265800; %s)"
+          % (tnow, "AT+QLTS=1" if Q else "AT+CCLK?"))
+    o = sh("phone at 'AT+CSQ' ; echo st-$status ; phone at ATI | head -2 ; phone at ls ; echo st-$status")
+    check(o[:3] == ["+CSQ: 20,99", "OK", "st-0"] and o[3] == ("Quectel" if Q else "Emulated Modem") and o[-2:] == ["phone: an AT command, 120 characters at most", "st-1"],
+          "phone at 'AT+CSQ' prints the modem's own answer; what is no AT command is refused (%r)" % o)
     sh("cat /phone/event > /tmp/events &")
 
     # messages coming in
@@ -182,7 +200,7 @@ def main():
     o = sh("phone dial 5550000 ; echo st-$status ; phone bogus ; echo st-$status")
     check(o == ["phone: a call is up", "st-1", "phone: phone: unknown command", "st-1"], "a second dial and an unknown command are refused with phoned's words, status 1 (%r)" % o)
     o = sh("sleep 3 ; phone hangup ; sleep 1 ; cat /phone/call ; phone log")
-    check(o[0] == "state idle" and o[1] == "last hung up" and re.match(r"^0000000000 out \+15551234567 ([4-9]|1\d)$", o[2] or ""), "phone hangup: idle, last hung up; phone log: out, the number, the seconds it was up (%r)" % o)
+    check(o[0] == "state idle" and o[1] == "last hung up" and re.match(r"^17972\d{5} out \+15551234567 ([4-9]|1\d)$", o[2] or ""), "phone hangup: idle, last hung up; phone log: when (the clock is set now), out, the number, the seconds it was up (%r)" % o)
     link.command("ring +15557654321")
     o = until("cat /phone/call", lambda o: "number +15557654321" in o)
     check(o[:3] == ["state ringing", "number +15557654321", "dir in"], "a call comes in: ringing, the caller's number, in")
@@ -200,13 +218,29 @@ def main():
     o = sh("phone hangup ; sleep 1 ; phone hangup ; echo st-$status ; phone log")
     check(o[0] == "phone: no call" and o[1] == "st-1", "hangup with no call: \"phone: no call\", status 1")
     lg = [l.split(" ") for l in o[2:]]
-    check([l[1:3] for l in lg] == [["out", "+15551234567"], ["in", "+15557654321"], ["missed", "+15550002222"], ["declined", "+15550003333"]] and int(lg[1][3]) >= 2,
+    check([l[1:3] for l in lg] == [["out", "+15551234567"], ["in", "+15557654321"], ["missed", "+15550002222"], ["declined", "+15550003333"]] and int(lg[1][3]) >= 2 and all(re.match(r"^17972\d{5}$", l[0]) for l in lg),
           "the call log: out, in (with its seconds), missed, declined (%r)" % [" ".join(l[1:]) for l in lg])
+    # a second call while one is up: it waits; decline sends it away
+    sh("phone dial 5550111")
+    until("cat /phone/call", lambda o: "state dialing" in o)
+    link.command("remote answer")
+    until("cat /phone/call", lambda o: "state active" in o)
+    link.command("ring +15558887777")
+    o = until("cat /phone/call", lambda o: "waiting +15558887777" in o)
+    check("state active" in o and "number 5550111" in o and "waiting +15558887777" in o, "a second call during a call: /phone/call has the line waiting +15558887777, the call goes on")
+    o = sh("phone decline ; sleep 2 ; cat /phone/call ; phone hangup ; sleep 2 ; phone log | tail -2")
+    check("chld 0" in link.events() and "state active" in o and not any(l.startswith("waiting") for l in o) and re.match(r"^\d{10} declined \+15558887777 0$", o[-2]) and re.match(r"^\d{10} out 5550111 \d+$", o[-1]),
+          "phone decline -> AT+CHLD=0: the call that waited is logged declined, the other goes on and is logged when it ends (%r)" % o[-2:])
+    # airplane mode
+    o = sh("phone airplane on ; sleep 2 ; grep -e airplane -e reg /phone/status ; phone dial 1 ; phone airplane off")
+    o2 = until("grep -e airplane -e reg /phone/status", lambda o: "reg home" in o, 30)
+    check(o[:3] == ["reg none", "airplane on", "phone: no service"] and o2 == ["reg home", "airplane off"] and "cmd AT+CFUN=4" in link.events(), "phone airplane on -> AT+CFUN=4: not registered, no call; off: home again (%r)" % o[:3])
     o = sh("phone ussd '*100#' ; sleep 2 ; cat /tmp/events")
     ev = "\n".join(o)
     check("call dialing +15551234567" in o and "call active +15551234567" in o and "call idle +15551234567" in o and "call ringing +15557654321" in o and "ussd Balance: 12.34 (*100#)" in o
           and "sms in 1 +15551112222" in o and "sms sent 5" in o and "sms queued 5 +15553334444" in o and any(l.startswith("sms failed 8 ") for l in o),
           "/phone/event, read by a cat since the start, has it all in lines: calls, messages in and out, the answer to a USSD code (%d lines)" % len(o))
+    check("call waiting +15558887777" in o and o.index("call waiting +15558887777") < len(o) - 1 and "status" in o, "... and the call that waited, and that /phone/status changed (%r)" % [l for l in o if "wait" in l])
 
     # marking and deleting
     o = sh("sms -r 1 ; echo 'seen +15553334444' > /phone/sms/ctl ; grep unread /phone/status ; sms -d 2 ; echo 'forget 5550100' > /phone/sms/ctl ; sms -d 99 ; echo st-$status ; sms")
@@ -247,7 +281,7 @@ def main():
     link.stop()
 
     print("[phone] --- run 2: a new emulator with that card", flush=True)
-    link = Link(sock, listen=True, ring_every=2.0)
+    link = Link(sock, listen=True, profile=PROFILE, ring_every=2.0)
     r = rc.Run(card1, more)
     sh("phoned &")
     o = until("mkdir /phone ; mount /srv/phone /phone ; cat /phone/sms/log ; phone log", lambda o: len(o) >= len(keep), 60)

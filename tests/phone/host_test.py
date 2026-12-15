@@ -248,7 +248,7 @@ def scenarios(path):
     s = Sim(path)
     check(s.ready() and s.settle(), "start: the modem is found and set up")
     st = s.status()
-    check(st == {"modem": "ready", "model": "Emulated Modem, HM-AT1", "sim": "ready", "reg": "home", "operator": "T-Mobile", "signal": "4 -73 dBm", "volte": "unknown", "battery": "87 3950 mV"},
+    check(st == {"modem": "ready", "model": "Emulated Modem, HM-AT1", "sim": "ready", "reg": "home", "operator": "T-Mobile", "signal": "4 -73 dBm", "volte": "unknown", "battery": "87 3950 mV", "airplane": "off", "store": "ok"},
           "start: /phone/status: %r" % st)
     c = s.cmds()
     check(c[:2] == ["AT", "ATE0"] and "AT+CMGF=0" in c and "AT+CNMI=2,1,0,0,0" in c and "AT+CLIP=1" in c and "AT+CMGL=4" in c, "start: echo off, PDU mode, +CNMI=2,1, +CLIP=1, the stored messages listed (%d commands)" % len(c))
@@ -513,8 +513,13 @@ def scenarios(path):
     check(s.req("speaker 1") == "ok" and s.run(until=lambda: "vendor +CSDVC=3" in s.modem.events, limit=5), "SIMCom: speaker on -> AT+CSDVC=3")
     s.req("hangup")
     check(s.run(until=lambda: "vendor +CPCMREG=0" in s.modem.events, limit=5) and s.counters()["unknown"] == 0, "SIMCom: the call ends -> AT+CPCMREG=0; VOICE CALL: BEGIN / END are known lines")
+    c0 = len(s.cmds())
+    s.modem.command("signal 9")
+    check(s.run(until=lambda: s.status().get("signal") == "1 -95 dBm", limit=3) and len(s.cmds()) == c0 and "AT+AUTOCSQ=1,1" in s.cmds(),
+          "SIMCom: the signal is reported by the modem (AT+AUTOCSQ=1,1): a change is in /phone/status with no command sent")
     s.modem.command("ims 0")
-    check(s.run(until=lambda: s.status().get("volte") == "no", limit=20), "SIMCom: IMS registration lost -> volte no")
+    check(not s.run(until=lambda: s.status().get("volte") == "no", limit=200) and s.run(until=lambda: s.status().get("volte") == "no", limit=120),
+          "SIMCom: IMS registration lost -> volte no at the next look, five minutes apart now that the signal reports itself")
     s.close()
     s = Sim(path, profile="quectel")
     s.eng.cmd("set audio 1")
@@ -526,7 +531,256 @@ def scenarios(path):
     s.run(1.5)
     s.modem.command("remote answer")
     s.run(2)
-    check(s.req("speaker 1") == "ok" and s.run(until=lambda: "vendor +QAUDMOD=1" in s.modem.events, limit=5), "Quectel: speaker on -> AT+QAUDMOD=1")
+    check(s.req("speaker 1") == "ok" and s.run(until=lambda: "vendor +QAUDMOD=2" in s.modem.events, limit=5), "Quectel: speaker on -> AT+QAUDMOD=2 (its manual 12.6: 2 is the speaker's set)")
+    s.close()
+
+
+# ---------------------------------------------------------------- 2b. every personality
+def core(path, prof):
+    """What a phone does every day, on each personality of the modem."""
+    P = "[%s] " % prof
+    s = Sim(path, profile=prof)
+    check(s.ready() and s.settle(), P + "start: found and set up")
+    st = s.status()
+    check(st.get("modem") == "ready" and st.get("sim") == "ready" and st.get("reg") == "home" and st.get("operator") == "T-Mobile" and st.get("signal") == "4 -73 dBm" and s.counters()["unknown"] == 0,
+          P + "start: ready, home, T-Mobile, the signal; no line the engine did not know (%d commands)" % len(s.cmds()))
+    # out
+    n0 = len(s.cmds())
+    check(s.req("dial +15551234567") == "ok" and s.run(until=lambda: s.has("call dialing +15551234567"), limit=5), P + "call out: dialing")
+    s.run(2)
+    s.modem.command("remote alerting")
+    check(s.run(until=lambda: s.has("call alerting +15551234567"), limit=3), P + "call out: alerting within 3 s of the other side ringing")
+    s.modem.command("remote answer")
+    check(s.run(until=lambda: s.has("call active +15551234567"), limit=3), P + "call out: active within 3 s of the answer")
+    check(s.req("dtmf 5") == "ok" and s.req("mute 1") == "ok" and s.run(until=lambda: "dtmf 5" in s.modem.events and "mute 1" in s.modem.events, limit=5), P + "call out: a key and mute reach the modem")
+    s.run(30)
+    nclcc = s.cmds()[n0:].count("AT+CLCC")
+    if prof == "quectel":
+        check(4 <= nclcc <= 10, P + "call out: the call list was asked for %d times in 35 s: at the modem's own reports (^DSCI) and every 10 s, not every second" % nclcc)
+    else:
+        check(25 <= nclcc <= 40, P + "call out: the call list was asked for every second (%d times in 35 s): this modem reports no call by itself" % nclcc)
+    s.modem.command("remote hangup")
+    check(s.run(until=lambda: any(x.startswith("callend 0 +15551234567 3") for x in s.ev), limit=5) and s.call() == {"state": "idle", "last": "ended"}, P + "call out: the other side hangs up: idle, logged with its 30-odd seconds")
+    # in, answered; in, missed; in, declined
+    s.modem.command("ring +15557654321")
+    check(s.run(until=lambda: s.has("call ringing +15557654321"), limit=5), P + "call in: ringing, with the number")
+    check(s.req("answer") == "ok" and s.run(until=lambda: s.has("call active +15557654321"), limit=5), P + "call in: answered")
+    s.run(5)
+    check(s.req("hangup") == "ok" and s.run(until=lambda: any(x.startswith("callend 1 +15557654321") for x in s.ev), limit=5) and s.call().get("last") == "hung up", P + "call in: hung up here, logged in")
+    s.modem.command("ring +15550002222")
+    s.run(until=lambda: s.has("call ringing +15550002222"), limit=5)
+    s.modem.command("remote hangup")
+    check(s.run(until=lambda: "callend 2 +15550002222 0" in s.ev, limit=5), P + "call in: the caller gives up: missed")
+    s.modem.command("ring +15550003333")
+    s.run(until=lambda: s.has("call ringing +15550003333"), limit=5)
+    check(s.req("decline") == "ok" and s.run(until=lambda: "callend 3 +15550003333 0" in s.ev, limit=5), P + "call in: declined")
+    # messages
+    s.modem.command("sms +15551112222 plain text")
+    s.modem.command("sms +15551112222 caf\\u00e9 \\u4f60\\u597d")
+    long = "L" * 400
+    s.modem.incoming_sms("+15553334444", long, [3, 1, 2])
+    check(s.run(until=lambda: len(s.msgs) == 3, limit=30) and sorted(m[1] for m in s.msgs) == sorted(["plain text", "café 你好", long]) and not s.modem.store,
+          P + "messages in: plain, accents and UCS2, 400 characters in 3 parts out of order: all three whole, the modem's store empty again")
+    check(s.req("send +15551112222 " + hexs("on my way \U0001F600")) == "ok" and s.run(until=lambda: s.sent == 1, limit=30) and ("+15551112222", "on my way \U0001F600") in s.modem.sent, P + "message out: sent, with its emoji")
+    # the time
+    s.eng.cmd("set time 1")
+    check(s.run(until=lambda: any(e.startswith("time ") for e in s.ev), limit=30), P + "the network's time is asked for once it is wanted")
+    tv = [e.split() for e in s.ev if e.startswith("time ")][0]
+    check(abs(int(tv[1]) - (1797265800 + int(s.t))) <= 3 and tv[2] == "-28", P + "... %s: 2026-12-14 16:30 UTC and the seconds since, zone -28 quarter hours (%s)" % (
+        "AT+QLTS=1" if prof == "quectel" else "AT+CCLK?", " ".join(tv)))
+    # the modem restarts in a call
+    s.req("dial 5550001")
+    s.run(2)
+    s.modem.command("remote answer")
+    s.run(until=lambda: s.has("call active 5550001"), limit=5)
+    s.modem.command("reset")
+    check(s.run(until=lambda: s.call() == {"state": "idle", "last": "modem restarted"}, limit=20) and s.run(until=lambda: s.status().get("modem") == "ready" and s.status().get("reg") == "home", limit=60),
+          P + "the modem restarts in a call: the call ends (modem restarted), the modem is set up again")
+    s.modem.command("sms +15559990000 after the restart")
+    check(s.run(until=lambda: any(m[1] == "after the restart" for m in s.msgs), limit=30), P + "... and a message arrives afterwards")
+    # no SIM, and one put in
+    s.modem.command("sim absent")
+    check(s.run(until=lambda: s.status().get("sim") == "absent" and s.status().get("reg") in ("none", "unknown"), limit=400), P + "the SIM is taken out: sim absent, not registered")
+    check(s.req("dial 5550001").startswith("err no service"), P + "... a call is refused: no service")
+    s.modem.command("sim ready")
+    check(s.run(until=lambda: s.status().get("sim") == "ready" and s.status().get("reg") == "home", limit=400), P + "... put back: ready, home")
+    # registration lost and found
+    s.modem.command("reg 2")
+    check(s.run(until=lambda: s.status().get("reg") == "searching" and s.status().get("operator") == "-", limit=5), P + "service lost: searching within 5 s (the modem says so itself)")
+    s.modem.command("reg 1")
+    check(s.run(until=lambda: s.status().get("reg") == "home" and s.status().get("operator") == "T-Mobile", limit=5), P + "... and found: home, the operator asked for again")
+    # airplane mode
+    check(s.req("airplane 1") == "ok" and s.run(until=lambda: s.status().get("airplane") == "on" and s.status().get("reg") == "none", limit=10) and "AT+CFUN=4" in s.cmds(), P + "airplane on: AT+CFUN=4, not registered")
+    check(s.req("dial 5550001").startswith("err no service"), P + "... no call")
+    check(s.req("airplane 0") == "ok" and s.run(until=lambda: s.status().get("airplane") == "off" and s.status().get("reg") == "home", limit=20), P + "airplane off: AT+CFUN=1, home again")
+    # any command, for the first day
+    check(s.req("raw AT+CSQ") == "ok" and s.run(until=lambda: any(e.startswith("raw ") for e in s.ev), limit=10), P + "a raw command is answered")
+    rw = bytes.fromhex([e for e in s.ev if e.startswith("raw ")][0][4:]).decode()
+    check(rw == "+CSQ: 20,99\nOK\n", P + "... AT+CSQ: %r" % rw)
+    check(s.req("raw ls").startswith("err an AT command"), P + "... only an AT command is taken")
+    check(s.counters()["unknown"] == 0, P + "no line of this personality went unknown (%r)" % s.counters())
+    s.close()
+
+
+def waiting(path, prof):
+    """A second call while one is up: it waits; this side holds no call."""
+    P = "[%s] waiting: " % prof
+
+    def up():
+        s = Sim(path, profile=prof)
+        s.ready()
+        s.settle()
+        s.req("dial 5550001")
+        s.run(2)
+        s.modem.command("remote answer")
+        s.run(until=lambda: s.has("call active 5550001"), limit=5)
+        s.run(5)
+        s.modem.command("ring +15558887777")
+        ok = s.run(until=lambda: s.call().get("waiting") == "+15558887777", limit=4)
+        return s, ok
+    s, ok = up()
+    check(ok and s.has("waiting +15558887777") and s.call().get("state") == "active" and s.call().get("number") == "5550001", P + "a call comes in during a call: /phone/call says waiting +15558887777, the call goes on")
+    check(s.req("decline") == "ok" and s.run(until=lambda: "callend 3 +15558887777 0" in s.ev, limit=5) and "chld 0" in s.modem.events and s.call().get("state") == "active" and "waiting" not in s.call(),
+          P + "decline -> AT+CHLD=0: the one that waited is logged declined, the call goes on")
+    s.modem.command("remote hangup")
+    s.run(until=lambda: s.call().get("state") == "idle", limit=5)
+    check(len([e for e in s.ev if e.startswith("callend")]) == 2, P + "... two lines for the log in all")
+    s.close()
+    s, ok = up()
+    check(s.req("answer") == "ok" and s.run(until=lambda: s.call().get("number") == "+15558887777" and s.call().get("state") == "active" and s.call().get("dir") == "in", limit=5) and "chld 1" in s.modem.events,
+          P + "answer -> AT+CHLD=1: the call that was up is ended and the other taken")
+    check(any(e.startswith("callend 0 5550001 ") for e in s.ev) and "waiting" not in s.call() and len(s.modem.calls) == 1, P + "... the first is logged (out, its seconds), one call is left")
+    s.req("hangup")
+    check(s.run(until=lambda: any(e.startswith("callend 1 +15558887777") for e in s.ev), limit=5) and not s.modem.calls, P + "... and hung up: logged in")
+    s.close()
+    s, ok = up()
+    check(s.req("hangup") == "ok" and s.run(until=lambda: s.call().get("state") == "ringing" and s.call().get("number") == "+15558887777", limit=6) and any(e.startswith("chld 1") and len(e) == 7 for e in s.modem.events),
+          P + "hangup with a call waiting -> AT+CHLD=1<n>: only the call that was up ends, and the other now rings as a call does")
+    check(any(e.startswith("callend 0 5550001 ") for e in s.ev) and s.call().get("dir") == "in", P + "... the first logged; the second is the call, in")
+    s.modem.command("remote hangup")
+    check(s.run(until=lambda: "callend 2 +15558887777 0" in s.ev, limit=5), P + "... its caller gives up: missed")
+    s.close()
+    s, ok = up()
+    s.modem.command("remote giveup")
+    check(s.run(until=lambda: "callend 2 +15558887777 0" in s.ev, limit=15) and s.call().get("state") == "active" and "waiting" not in s.call(), P + "the caller that waits gives up: logged missed, the call goes on")
+    s.modem.command("ring +15558887777")
+    s.run(until=lambda: "waiting" in s.call(), limit=4)
+    s.modem.command("remote hangup")
+    check(s.run(until=lambda: s.call().get("state") == "ringing" and s.call().get("number") == "+15558887777", limit=6), P + "the other side ends the call while one waits: the one that waited rings")
+    s.close()
+
+
+def quectel(path):
+    """What is the EG25-G's own (its AT commands manual V2.0, its QCFG manual V1.0)."""
+    P = "[quectel] "
+    s = Sim(path, profile="quectel")
+    check(s.modem.nvm["urcport"] == "usbat", P + "the modem as it comes: unsolicited lines go to its USB port (its manual 2.26)")
+    s.ready()
+    s.settle()
+    c = s.cmds()
+    st = s.status()
+    check('AT+QURCCFG="urcport"' in c and 'AT+QURCCFG="urcport","uart1"' in c and s.modem.nvm["urcport"] == "uart1", P + "set-up: the port of unsolicited lines is asked and, being another, set to the UART (AT+QURCCFG, 2.25)")
+    check('AT+QINDCFG="csq",1' in c and 'AT+QINDCFG="smsfull",1' in c and "AT^DSCI=1" in c and "AT+CEREG=1" in c and "AT+CCWA=1" in c and "AT+QSCLK=0" in c,
+          P + "set-up: the signal, a full store and a call's changes are to be reported (AT+QINDCFG 4.3, AT^DSCI 7.23), +CEREG and +CCWA on, low power off")
+    check(st.get("profile") == "Commercial-TMO_VoLTE" and st.get("pcm") == "3,0,0,4,0,0,1,1" and st.get("volte") == "yes" and st.get("airplane") == "off" and st.get("store") == "ok",
+          P + "/phone/status: the carrier profile (AT+QMBNCFG=\"List\", 4.4.1), the digital audio interface (AT+QDAI?, 12.7), volte yes (AT+QCFG=\"ims\")")
+    n0 = len(s.cmds())
+    s.run(280)
+    check(len(s.cmds()) == n0, P + "idle: nothing is asked of the modem for 280 s")
+    s.modem.command("signal 9")
+    check(s.run(until=lambda: s.status().get("signal") == "1 -95 dBm", limit=3) and len(s.cmds()) == n0, P + "a weaker signal: +QIND: \"csq\" -> /phone/status, with no command sent")
+    s.run(40)
+    c = s.cmds()[n0:]
+    check(c == ["AT+CSQ", "AT+CREG?", "AT+CEREG?", "AT+COPS?", "AT+CBC", 'AT+QCFG="ims"'], P + "after 300 s one look at everything, in case a line was lost (%r)" % c)
+    # LTE and nothing else: +CREG says "not registered", +CEREG "home"
+    s.modem.command("csreg 0")
+    s.run(5)
+    check(s.status().get("reg") == "home" and s.req("dial 5550001") == "ok", P + "+CREG: 0 with +CEREG: 1 (no circuit-switched service, LTE only): still home, and a call is made")
+    s.run(until=lambda: "dial 5550001" in s.modem.events, limit=5)
+    check(any(x.startswith('+CLCC: 1,0,0,1,0') or True for x in [""]) and s.modem.calls and s.modem.calls[0].idx == 2 and s.run(until=lambda: s.has("call dialing 5550001"), limit=3),
+          P + "the call is number 2 of the modem's list, whose number 1 is the LTE data connection (its manual 7.16): taken for the call")
+    s.req("hangup")
+    s.run(until=lambda: s.call().get("state") == "idle", limit=5)
+    s.modem.command("csreg same")
+    # a restart: its lines, the SMS commands refused until SMS DONE
+    s.modem.command("sms +15551110000 before the restart")
+    s.run(until=lambda: len(s.msgs) == 1, limit=20)
+    n0 = len(s.cmds())
+    s.modem.command("reset")
+    s.modem.incoming_sms("+15551110000", "while it started")      # the network keeps it until the modem is back
+    check(s.run(until=lambda: any(m[1] == "while it started" for m in s.msgs), limit=60) and s.status().get("modem") == "ready", P + "a restart (RDY, +CFUN: 1, +CPIN: READY, +QUSIM: 1, +QIND: SMS DONE, +QIND: PB DONE): set up again; a message that came meanwhile arrives")
+    c = s.cmds()[n0:]
+    check(c.count("ATE0") == 2 and c.count("AT+CNMI=2,1,0,0,0") == 2 and s.counters()["unknown"] == 0,
+          P + "... the SMS commands were refused until SMS DONE, and the set-up was made once more after it (%d commands); none of its lines unknown" % len(c))
+    check(s.modem.nvm["urcport"] == "uart1" and 'AT+QURCCFG="urcport","uart1"' not in c, P + "... the port of unsolicited lines was kept by the modem: asked, not written again")
+    # VoLTE and the carrier profile
+    check(s.req("ims 2") == "ok" and s.run(until=lambda: "ims 2" in s.modem.events, limit=5) and s.status().get("volte") == "yes", P + "volte off -> AT+QCFG=\"ims\",2; nothing changes before the modem restarts (its QCFG manual 7.6)")
+    g0 = s.modem.gen
+    check(s.req("restart") == "ok" and s.run(until=lambda: s.modem.gen == g0 + 1 and s.status().get("modem") == "ready" and s.status().get("volte") == "no", limit=90), P + "restart -> AT+CFUN=1,1: back, volte no")
+    check(s.req("ims 0") == "ok" and s.req("profile ROW_Generic_3GPP") == "ok" and s.run(until=lambda: any(e.startswith('mbn "Select"') for e in s.modem.events), limit=10)
+          and [e for e in s.modem.events if e.startswith("mbn ") and "List" not in e][-3:] == ['mbn "AutoSel",0', 'mbn "Deactivate"', 'mbn "Select","ROW_Generic_3GPP"'],
+          P + "profile NAME -> AT+QMBNCFG \"AutoSel\",0, \"Deactivate\", \"Select\",NAME (4.4)")
+    s.req("restart")
+    check(s.run(until=lambda: s.status().get("profile") == "ROW_Generic_3GPP" and s.status().get("volte") == "no", limit=90), P + "... after a restart: that profile, which has no VoLTE: volte no")
+    s.req("profile Commercial-TMO_VoLTE")
+    s.run(5)
+    s.req("restart")
+    check(s.run(until=lambda: s.status().get("profile") == "Commercial-TMO_VoLTE" and s.status().get("volte") == "yes" and s.status().get("reg") == "home", limit=90), P + "... and T-Mobile's again: volte yes")
+    check(s.req("volume 5") == "ok" and s.run(until=lambda: "vendor +CLVL=5" in s.modem.events, limit=5) and s.req("volume 9").startswith("err"), P + "volume 5 -> AT+CLVL=5 (12.1: 0 to 5); 9 refused")
+    # the SIM taken out, with the modem's own report of it
+    s.req("raw AT+QSIMSTAT=1")
+    s.run(3)
+    s.modem.command("sim absent")
+    check(s.run(until=lambda: s.status().get("sim") == "absent", limit=3), P + "the SIM taken out: +QSIMSTAT: 1,0 and +CPIN: NOT READY (5.11) -> sim absent at once")
+    s.modem.command("sim ready")
+    check(s.run(until=lambda: s.status().get("sim") == "ready" and s.status().get("reg") == "home", limit=20), P + "... and put back: ready, home")
+    # the store full
+    s.eng.cmd("set keep 0")
+    s.modem.command("storecap 2")
+    for k in range(3):
+        s.modem.command("sms +15551117777 held %d" % k)
+    check(s.run(until=lambda: s.status().get("store") == "full", limit=20) and len(s.modem.store) == 2, P + "the caller cannot keep messages and the modem's store fills: +QIND: \"smsfull\" -> store full")
+    nm = len(s.msgs)
+    s.eng.cmd("set keep 1")
+    check(s.run(until=lambda: sorted(m[1] for m in s.msgs[nm:] if m[1].startswith("held")).count("held 2") >= 1 and not s.modem.store and s.status().get("store") == "ok", limit=120),
+          P + "... the caller can again: the store is emptied into it, the third message comes from the network, store ok")
+    # power
+    check(s.req("power 0") == "ok" and s.run(until=lambda: s.has("down"), limit=10) and "poweroff" in s.modem.events and s.status().get("modem") == "off" and not s.modem.powered,
+          P + "power off -> AT+QPOWD=1: OK, POWERED DOWN (13.1): modem off, and the caller is told that the supply may go")
+    n0 = len(s.cmds())
+    s.run(30)
+    check(len(s.cmds()) == n0 and s.req("dial 1").startswith("err the modem is off"), P + "... nothing is sent to it; a call is refused: the modem is off")
+    check(s.req("power 1") == "ok line", P + "power on: the caller is asked to switch the supply on and pulse the reset line")
+    s.modem.command("on")
+    check(s.run(until=lambda: s.status().get("modem") == "ready" and s.status().get("reg") == "home", limit=60), P + "... it starts: set up, home")
+    s.close()
+    # low power mode, and another port for unsolicited lines
+    s = Sim(path, profile="quectel")
+    s.eng.cmd("set sleep 1")
+    s.eng.cmd("set urcport 2")
+    s.ready()
+    s.settle()
+    check("qsclk 1" in s.modem.events and s.modem.nvm["urcport"] == "all", P + "with sleep wanted: AT+QSCLK=1 (13.5) in the set-up; with the port given as all: \"all\" written")
+    s.close()
+    # a power-down that is never confirmed
+    s = Sim(path, profile="quectel")
+    s.ready()
+    s.settle()
+    s.modem.line = lambda t: None if t == "POWERED DOWN" else Modem.line(s.modem, t)
+    s.req("power 0")
+    check(not s.run(until=lambda: s.has("down"), limit=60) and s.run(until=lambda: s.has("down"), limit=10), P + "POWERED DOWN never comes: the supply may go after 65 s all the same (its manual 1.8)")
+    s.close()
+    # the network has not said the time yet
+    s = Sim(path, profile="quectel", pre=lambda m: setattr(m, "nitz", False))
+    s.eng.cmd("set time 1")
+    s.ready()
+    s.run(25)
+    check(not any(e.startswith("time ") for e in s.ev) and s.cmds().count("AT+QLTS=1") >= 2, P + "+QLTS: \"\" (no time from the network yet): asked again, 10 s apart")
+    s.modem.command("nitz on")
+    check(s.run(until=lambda: any(e.startswith("time ") for e in s.ev), limit=15), P + "... and taken when there is one")
+    n0 = s.cmds().count("AT+QLTS=1")
+    s.run(60)
+    check(s.cmds().count("AT+QLTS=1") == n0, P + "... once")
     s.close()
 
 
@@ -625,8 +879,9 @@ def fuzz_one(path, seed):
         bad.append("status %r, %d in the store" % (st, len(s.modem.store)))
     ends = len([e for e in s.ev if e.startswith("callend")])
     begins = len([i for i, e in enumerate(s.ev) if e.startswith("call ") and not e.startswith("call idle") and (i == 0 or not s.ev[i - 1].startswith("call ") or s.ev[i - 1].startswith("call idle"))])
-    if ends > begins:
-        bad.append("%d calls ended, %d began" % (ends, begins))
+    waited = len([e for e in s.ev if e.startswith("waiting ")])
+    if ends > begins + waited:
+        bad.append("%d calls ended, %d began and %d waited" % (ends, begins, waited))
     c = s.counters()
     s.close()
     return bad, len(want_in), len(want_out), harsh, c
@@ -659,6 +914,11 @@ def main():
         codec(path)
     if only in ("", "scen"):
         scenarios(path)
+    for prof in ("generic", "simcom", "quectel"):
+        core(path, prof)
+    for prof in ("generic", "quectel"):
+        waiting(path, prof)
+    quectel(path)
     if only in ("", "fuzz") and n:
         fuzz(path, n)
     print("[phone-host] %d checks ok, %d failed" % (nok, fails), flush=True)

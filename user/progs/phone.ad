@@ -4,8 +4,12 @@
 #
 #   phone                 the status and the call now
 #   phone dial NUMBER     (also: phone NUMBER)
-#   phone answer | hangup | power on|off | mute on|off | speaker on|off |
-#         dtmf KEYS | ussd CODE | pin CODE      one line to /phone/ctl
+#   phone answer | hangup | decline | mute on|off | speaker on|off | volume N |
+#         dtmf KEYS | ussd CODE | pin CODE | airplane on|off | power on|off |
+#         restart | volte on|off|auto | profile NAME|auto
+#                         one line to /phone/ctl
+#   phone at COMMAND      any AT command for the modem, and its answer
+#                         (phone at 'AT+QNWINFO': quote what the shell would read)
 #   phone log             the calls made, taken and missed
 #   phone wait            the next thing that happens (/phone/event), a line
 #
@@ -83,7 +87,37 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         sys_write(1, &b[0], cast[uint64](r))
         return 0
     if eq(a, "-h") != 0 or eq(a, "help") != 0:
-        say(1, "usage: phone [dial NUMBER | answer | hangup | power on|off | mute on|off | speaker on|off | dtmf KEYS | ussd CODE | pin CODE | log | status | wait]\n")
+        say(1, "usage: phone [dial NUMBER | answer | hangup | decline | mute on|off | speaker on|off | volume N | dtmf KEYS | ussd CODE | pin CODE | airplane on|off | power on|off | restart | volte on|off|auto | profile NAME|auto | at COMMAND | log | status | wait]\n")
+        return 0
+    if eq(a, "at") != 0:
+        # the command to /phone/at; its answer is there when the event "at" has come
+        ev: int32 = sys_open_mode("/phone/event", 0)
+        n: uint32 = 0
+        j: int32 = 2
+        while j < argc:
+            t: Ptr[uint8] = cast[Ptr[uint8]](argv[j])
+            if n != 0:
+                b[n] = 32
+                n = n + 1
+            q: uint32 = 0
+            while t[q] != 0 and n < 200:
+                b[n] = t[q]
+                n = n + 1
+                q = q + 1
+            j = j + 1
+        if ev < 0 or ph_write("/phone/at", &b[0], n) < 0:
+            say(2, "phone: ")
+            say(2, &ph_err[0])
+            say(2, "\n")
+            return 1
+        while True:
+            r2: int64 = sys_read(ev, &b[0], 1000)
+            if r2 <= 0:
+                return 1
+            if b[0] == 97 and b[1] == 116 and b[2] == 10:
+                break
+        sys_close(ev)
+        cat("/phone/at")
         return 0
     # everything else is a line for /phone/ctl; a number alone is dialled
     o: uint32 = 0

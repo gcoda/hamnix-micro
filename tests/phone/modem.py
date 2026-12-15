@@ -34,6 +34,10 @@ Scenario commands (Modem.command):
     smsraw HEX              an incoming message, the PDU given
     urc LINE                any unsolicited line
     garbage HEX             raw bytes
+    remote giveup           the caller that waits (a second call) gives up
+    csreg STAT|same         +CREG's own answer (circuit-switched service), apart from +CEREG's
+    nitz on|off             the network has said the time, or not yet
+    storecap N              the message store holds N messages
     reset                   the modem restarts: banner, echo on, settings gone
     hang                    it takes nothing and says nothing until it is reset (the scenario's, or the line's)
     off / on                power lost / back (silent, then the banner)
@@ -82,20 +86,28 @@ PROFILES = {
         "ati": ["Manufacturer: SIMCOM INCORPORATED", "Model: SIMCOM_SIM7600G-H", "Revision: SIM7600M22_V2.0.1", "IMEI: 867584030000000", "+GCAP: +CGSM"],
         "banner": ["RDY", "+CPIN: READY", "SMS DONE", "PB DONE"],
         "cbc": "volts",                 # +CBC: 3.950V
-        "vendor": {"+CPCMREG": 0, "+CSDVC": 1, "+CNMP": 2, "+CSCLK": 0, "+CLVL": 4},
+        "vendor": {"+CPCMREG": 0, "+CSDVC": 1, "+CNMP": 2, "+CSCLK": 0, "+CLVL": 4, "+AUTOCSQ": "0,0"},
         "call_urc": True,               # VOICE CALL: BEGIN / VOICE CALL: END: 000012
         "poweroff": "+CPOF",
     },
-    # Quectel EG25-G (EC2x&EG9x&EG2x-G&EM05 Series AT Commands Manual)
+    # Quectel EG25-G: "EC2x&EG9x&EG2x-G&EM05 Series AT Commands Manual" V2.0
+    # (2021-02-24) and "... QCFG AT Commands Manual" V1.0; the sections are
+    # named where each command is answered (Modem.quectel).  The lines after
+    # RDY are those of its table 24 ("Summary of URC"); how long after one
+    # another they come is a guess (seconds on the module, shortened here).
     "quectel": {
         "ati": ["Quectel", "EG25", "Revision: EG25GGBR07A08M2G"],
-        "banner": ["RDY"],
+        "banner": ["RDY", (0.3, "+CFUN: 1"), (0.6, "+CPIN: READY"), (0.7, "+QUSIM: 1"), (2.0, "+QIND: SMS DONE"), (3.0, "+QIND: PB DONE")],
+        "boot": 1.0,                    # silent for this long after a restart (about 12 s on the module)
+        "sms_gate": True,               # the SMS commands are refused until SMS DONE
         "cbc": "std",
-        "vendor": {"+QDAI": "1,0,0,1,0,0,1,1", "+QSCLK": 0, "+QAUDMOD": 0},
+        "vendor": {"+QAUDMOD": 0, "+QSIDET": 0, "+QMIC": "24384,24384", "+CLVL": 3, "+QSIMDET": "0,0", "+QEEC": 0, "+CVHU": 0, "+COLP": 0},
         "call_urc": False,
         "poweroff": "+QPOWD",
+        "store": 255,                   # "ME" (its manual's example of +CPMS?)
     },
 }
+MBN = ["ROW_Generic_3GPP", "Commercial-TMO_VoLTE", "Volte_OpenMkt-Commercial-CMCC", "hVoLTE-Verizon", "VoLTE-ATT"]
 NOISE_URCS = ["+CGEV: NW DETACH", "*PSUTTZ: 26,12,14,16,30,00,\"-28\",0", "+QIND: \"csq\",20,99", "+CTZV: -28", "+CIEV: 2,3", "+CGREG: 1"]
 
 
@@ -158,6 +170,15 @@ class Modem:
         self.csq = 20
         self.batt = (87, 3950)
         self.ims = 1
+        self.cs_stat = None             # +CREG's stat when it is not +CEREG's (scenario: csreg)
+        self.nitz = True
+        self.store_cap = self.p.get("store", 50)
+        self.full_said = False
+        self.booting = False
+        # what the module keeps over a restart (Quectel: "saved automatically")
+        self.nvm = {"urcport": "usbat", "ims": 0, "mbn": 1, "autosel": 1, "qdai": "3,0,0,4,0,0,1,1", "qsimstat": 0, "ctzu": 0, "qcfg": {}}
+        self.live_ims = 0               # +QCFG "ims" and the profile as they were at the last start
+        self.live_mbn = 1
         self.clock_off = 0.0            # +CCLK = host clock + this (seconds), or fixed below
         self.fixed_clock = datetime.datetime(2026, 12, 14, 9, 30, 0)
         self.tz = -28
@@ -178,6 +199,7 @@ class Modem:
         self.answer_due = 0.0           # a late answer is on its way until then
         self.gen = 0                    # restarts
         self.reset_settings()
+        self.sms_ready = True           # (it has been up for a while: only a restart makes the SMS commands wait)
         self.buf = bytearray()
         self.entry = None               # (kind, arg) while a +CMGS body is typed
 
@@ -195,6 +217,13 @@ class Modem:
         self.cfun = 1
         self.cops_fmt = 0
         self.vend = dict(self.p["vendor"])
+        self.ccwa = 0
+        self.dsci = 0
+        self.qind = {"all": 1, "csq": 0, "smsfull": 0, "ring": 1, "smsincoming": 1, "act": 0, "ccinfo": 0}
+        self.qsclk = 0
+        self.sms_ready = not self.p.get("sms_gate", False)
+        self.live_ims = self.nvm["ims"]
+        self.live_mbn = self.nvm["mbn"]
 
     # ---- time
     def at(self, delay, fn):
@@ -220,7 +249,7 @@ class Modem:
             self.logf.flush()
 
     def raw(self, data):
-        if not self.powered or self.hung:
+        if not self.powered or self.hung or self.booting:
             return
         if self.fragment:
             for i in range(len(data)):
@@ -233,7 +262,13 @@ class Modem:
 
     def urc(self, text):
         """An unsolicited line: now (they come between the lines of an answer, never inside one)."""
+        if self.profile_name == "quectel" and self.nvm["urcport"] not in ("uart1", "all"):
+            return                      # its manual 2.25, 2.26 note 1: they go to the USB AT port until told otherwise
         self.line(text)
+
+    def asleep(self):
+        """Quectel's manual 13.5: low power mode on and DTR high: the UART takes nothing."""
+        return self.qsclk == 1 and not self.dtr
 
     def noise(self):
         if self.fuzz is None or self.fuzz.randrange(1000) >= self.fuzz_rate:
@@ -267,7 +302,10 @@ class Modem:
 
     # ---- input from the phone side
     def feed(self, data):
-        if not self.powered or self.hung:
+        if not self.powered or self.hung or self.booting:
+            return
+        if self.asleep():
+            self.log("asleep: %d bytes not taken" % len(data))
             return
         for b in data:
             if self.entry is not None:
@@ -418,6 +456,8 @@ class Modem:
         if op == "=?":
             lines.append("%s: (0-1)" % name)
             return None
+        if name in ("+CPMS", "+CNMI", "+CMGL", "+CMGR", "+CMGD", "+CMGS") and not self.sms_ready:
+            return self.err(cms=314)    # the SIM's messages are not ready yet (until SMS DONE): a guess at what the module says
         if name == "+CMEE":
             if op == "=":
                 self.cmee = num(0)
@@ -456,7 +496,7 @@ class Modem:
             if op == "=":
                 setattr(self, attr, num(0))
             else:
-                lines.append("%s: %d,%d" % (name, getattr(self, attr, 0), self.stat))
+                lines.append("%s: %d,%d" % (name, getattr(self, attr, 0), self.cs() if name == "+CREG" else self.stat))
         elif name == "+COPS":
             if op == "=":
                 if num(0) == 3:
@@ -474,10 +514,23 @@ class Modem:
             self.hangup_all("hangup")
         elif name == "+CLCC":
             if op == "":
+                if self.pscall():
+                    lines.append('+CLCC: 1,0,0,1,0,"",128')     # Quectel's manual 7.16: "PS call in LTE mode"
                 for c in self.calls:
                     lines.append('+CLCC: %d,%d,%d,0,0,"%s",%d' % (c.idx, c.dir, c.stat, c.number, 145 if c.number.startswith("+") else 129))
         elif name == "+VTS":
-            self.log("dtmf " + arg)
+            if self.profile_name == "quectel" and not (arg.startswith('"') and arg.endswith('"')):
+                return self.err(cme=3)  # its manual 12.4: "The string should be enclosed in quotation marks"
+            self.log("dtmf " + arg.strip('"'))
+        elif name == "+CCWA":
+            if op == "=":
+                self.ccwa = num(0)      # (the network is asked nothing unless a mode is given)
+            else:
+                lines.append("+CCWA: %d" % self.ccwa)
+        elif name == "+CHLD":
+            r = self.chld(arg.strip())
+            if r is not None:
+                return r
         elif name == "+CMUT":
             if op == "=":
                 self.mute = num(0)
@@ -502,8 +555,9 @@ class Modem:
             else:
                 lines.append("+CNMI: %d,%d,%d,%d,%d" % tuple(self.cnmi))
         elif name == "+CPMS":
-            n = len(self.store)
-            lines.append('+CPMS: "SM",%d,50,"SM",%d,50,"SM",%d,50' % (n, n, n) if op == "?" else "+CPMS: %d,50,%d,50,%d,50" % (n, n, n))
+            n, cap = len(self.store), self.store_cap
+            mem = "ME" if self.profile_name == "quectel" else "SM"
+            lines.append('+CPMS: "%s",%d,%d,"%s",%d,%d,"%s",%d,%d' % (mem, n, cap, mem, n, cap, mem, n, cap) if op == "?" else "+CPMS: %d,%d,%d,%d,%d,%d" % (n, cap, n, cap, n, cap))
         elif name in ("+CSCA", "+CSMS", "+CSMP", "+CGDCONT", "+CGATT", "+CTZU", "+CTZR", "+CVHU", "+CRC", "+CGEREP", "+CSDH", "+CNMA", "+IPR", "+IFC"):
             if op == "?":
                 lines.append('%s: %s' % (name, '"+12063130004",145' if name == "+CSCA" else "0"))
@@ -540,6 +594,7 @@ class Modem:
             else:
                 return self.err(cms=321)
             self.log("cmgd %d %d" % (i, flag))
+            self.full_said = False
         elif name == "+CUSD":
             if op == "=" and len(a) > 1:
                 code = s(1)
@@ -570,18 +625,17 @@ class Modem:
             # TS 27.007 8.71: IMS registration
             if op == "?":
                 lines.append("+CIREG: 0,%d" % self.ims)
-        elif name == "+QCFG" and self.profile_name == "quectel":
-            if s(0) == "ims" and len(a) == 1:
-                lines.append('+QCFG: "ims",1,%d' % self.ims)
+        elif self.profile_name == "quectel" and (name.startswith("+Q") or name == "^DSCI"):
+            r = self.quectel(name, op, a, arg, lines, num, s)
+            if r is not None:
+                return r
+        elif name == "+AUTOCSQ" and self.profile_name == "simcom":
+            if op == "=":
+                self.vend[name] = arg
+            else:
+                lines.append("+AUTOCSQ: %s" % self.vend[name])
         elif self.p["poweroff"] == name:
-            self.log("poweroff")
-            self.answer([], "OK")
-            def off():
-                if self.profile_name == "quectel":
-                    self.urc("POWERED DOWN")
-                self.powered = False
-            self.at(0.2, off)
-            return "SILENT"
+            return self.power_down()
         elif name in self.vend:
             if op == "=":
                 self.vend[name] = arg
@@ -593,6 +647,55 @@ class Modem:
         return None
 
     # ---- calls
+    def pscall(self):
+        return self.profile_name == "quectel" and self.live_volte() and self.stat in (1, 5)
+
+    def new_idx(self):
+        i = 2 if self.pscall() else 1
+        while any(c.idx == i for c in self.calls):
+            i += 1
+        return i
+
+    def call_urc(self, c, stat):
+        """Quectel's own reports of a call's change: ^DSCI (its manual 7.23: 1 hold, 2 original, 3
+        connect, 4 incoming, 5 waiting, 6 end, 7 alerting) and +QIND: "ccinfo" (4.3; its states are
+        +CLCC's, and -1 for a call that ended is NOT in the manual: as other Quectel papers have it)."""
+        if self.profile_name != "quectel":
+            return
+        ty = 145 if c.number.startswith("+") else 129
+        if self.dsci:
+            self.urc("^DSCI: %d,%d,%d,0,%s,%d,0" % (c.idx, c.dir, stat, c.number, ty))
+        if self.qind["ccinfo"]:
+            cc = {1: 1, 2: 2, 3: 0, 4: 4, 5: 5, 6: -1, 7: 3}[stat]
+            self.urc('+QIND: "ccinfo",%d,%d,%d,0,0,"%s",%d' % (c.idx, c.dir, cc, c.number, ty))
+
+    def main_call(self):
+        for c in self.calls:
+            if c.stat != 5:
+                return c
+        return None
+
+    def waiting(self):
+        for c in self.calls:
+            if c.stat == 5:
+                return c
+        return None
+
+    def call_drop(self, c, said=True):
+        """Call c is over.  The one that waited beside it, if any, now rings as a call does."""
+        if c not in self.calls:
+            return
+        active = c.stat == 0
+        self.calls.remove(c)
+        if said:
+            self.call_urc(c, 6)
+        if active and self.p["call_urc"]:
+            self.urc("VOICE CALL: END: 000012")
+        w = self.waiting()
+        if w is not None and self.main_call() is None:
+            w.stat = 4
+            self.ring_on(w)
+
     def dial(self, rest):
         number = rest.rstrip(";").strip()
         if not rest.endswith(";"):
@@ -603,9 +706,10 @@ class Modem:
             return "NO CARRIER"
         if self.calls:
             return self.err(cme=3)
-        c = Call(1, 0, 2, number)
+        c = Call(self.new_idx(), 0, 2, number)
         self.calls.append(c)
         self.log("dial " + number)
+        self.at(0.01, lambda: self.call_urc(c, 2) if c in self.calls else None)
         if self.auto is not None:
             self.at(self.auto, lambda: self.remote("alerting"))
             self.at(self.auto * 2, lambda: self.remote("answer"))
@@ -616,6 +720,7 @@ class Modem:
             if c.dir == 1 and c.stat == 4:
                 c.stat = 0
                 self.log("answer")
+                self.at(0.02, lambda: self.call_urc(c, 3) if c in self.calls else None)
                 if self.p["call_urc"]:
                     self.at(0.05, lambda: self.urc("VOICE CALL: BEGIN"))
                 return None
@@ -625,23 +730,75 @@ class Modem:
         if self.calls and why:
             self.log(why)
         had = [c for c in self.calls if c.stat == 0]
+        gone = list(self.calls)
         self.calls = []
+        for c in gone:
+            self.call_urc(c, 6)
         if had and self.p["call_urc"]:
             self.urc("VOICE CALL: END: 000012")
 
-    def ring(self, number):
-        if self.calls or self.stat not in (1, 5) or not self.powered:
-            return
-        c = Call(1, 1, 4, number)
-        self.calls.append(c)
+    def chld(self, arg):
+        """TS 27.007 7.13 as far as a phone that holds no call needs it (Quectel's manual 11.3)."""
+        self.log("chld " + arg)
+        m, w = self.main_call(), self.waiting()
+        if arg == "0":
+            if w is None:
+                return self.err(cme=3)
+            self.call_drop(w)
+        elif arg == "1":
+            if w is None:
+                return self.err(cme=3)
+            if m is not None:
+                self.calls.remove(m)
+                self.call_urc(m, 6)
+            w.stat = 0
+            self.call_urc(w, 3)
+        elif len(arg) == 2 and arg[0] == "1" and arg[1].isdigit():
+            c = [x for x in self.calls if x.idx == int(arg[1])]
+            if not c:
+                return self.err(cme=3)
+            self.call_drop(c[0])
+        elif arg == "2":
+            if w is None:
+                return self.err(cme=3)
+            if m is not None:
+                m.stat = 1
+                self.call_urc(m, 1)
+            w.stat = 0
+            self.call_urc(w, 3)
+        else:
+            return self.err(cme=3)
+        return None
+
+    def ring_on(self, c):
+        number = c.number
 
         def again():
             if c in self.calls and c.stat == 4:
-                self.urc("RING")
+                if self.profile_name != "quectel" or self.qind["ring"]:
+                    self.urc("RING")
                 if self.clip:
                     self.urc('+CLIP: "%s",%d,"",0,"",0' % (number, 145 if number.startswith("+") else (129 if number else 128)))
                 self.at(self.ring_every, again)
         again()
+
+    def ring(self, number):
+        if self.stat not in (1, 5) or not self.powered or self.cfun != 1:
+            return
+        if self.calls:
+            # a second call while one is up: it waits (never a third)
+            if self.waiting() is not None or self.main_call() is None or self.main_call().stat == 4:
+                return
+            c = Call(self.new_idx(), 1, 5, number)
+            self.calls.append(c)
+            if self.ccwa:
+                self.urc('+CCWA: "%s",%d,1' % (number, 145 if number.startswith("+") else 129))
+            self.call_urc(c, 5)
+            return
+        c = Call(self.new_idx(), 1, 4, number)
+        self.calls.append(c)
+        self.call_urc(c, 4)
+        self.ring_on(c)
 
     def remote(self, what):
         if not self.calls:
@@ -651,48 +808,228 @@ class Modem:
             # command that made it, not before
             self.at(self.answer_due - self.now + 0.001, lambda: self.remote(what))
             return
-        c = self.calls[0]
+        if what == "giveup":
+            w = self.waiting()
+            if w is not None:
+                self.call_drop(w)
+            return
+        c = self.main_call()
+        if c is None:
+            return
         if what == "alerting" and c.dir == 0 and c.stat == 2:
             c.stat = 3
+            self.call_urc(c, 7)
         elif what == "answer" and c.dir == 0 and c.stat in (2, 3):
             c.stat = 0
+            self.call_urc(c, 3)
             if self.p["call_urc"]:
                 self.urc("VOICE CALL: BEGIN")
         elif what in ("hangup", "busy", "noanswer"):
-            active = c.stat == 0
-            self.calls = []
-            if active and self.p["call_urc"]:
-                self.urc("VOICE CALL: END: 000012")
+            self.call_drop(c)
             self.urc({"hangup": "NO CARRIER", "busy": "BUSY", "noanswer": "NO ANSWER"}[what])
 
     # ---- registration
+    def cs(self):
+        return self.stat if self.cs_stat is None else self.cs_stat
+
+    def live_volte(self):
+        """VoLTE as the module would have it now: the setting and profile of its last start, and the network."""
+        on = self.live_ims == 1 or (self.live_ims == 0 and "VoLTE" in MBN[self.live_mbn])
+        return bool(on and self.ims)
+
     def set_reg(self, stat, operator=None):
         if operator:
             self.operator = operator
         if stat == self.stat:
             return
+        cs0 = self.cs()
         self.stat = stat
         if stat not in (1, 5) and self.calls:
+            gone = list(self.calls)
             self.calls = []
+            for c in gone:
+                self.call_urc(c, 6)
             self.urc("NO CARRIER")
-        if self.creg:
-            self.urc("+CREG: %d" % stat)
+        if self.creg and self.cs() != cs0:
+            self.urc("+CREG: %d" % self.cs())
         if self.cereg:
             self.urc("+CEREG: %d" % stat)
+
+    def set_signal(self, v):
+        if v == self.csq:
+            return
+        self.csq = v
+        if self.profile_name == "quectel" and self.qind["csq"]:
+            self.urc('+QIND: "csq",%d,99' % v)      # its manual 4.3
+        elif self.profile_name == "simcom" and str(self.vend.get("+AUTOCSQ", "0")).startswith("1"):
+            self.urc("+CSQ: %d,99" % v)             # SIMCom's manual 3.2.9
+
+    def power_down(self):
+        """Quectel's manual 13.1 and 1.8: OK at once, POWERED DOWN when it has left the network."""
+        self.log("poweroff")
+        self.answer([], "OK")
+
+        def off():
+            if self.profile_name == "quectel":
+                self.line("POWERED DOWN")
+            self.powered = False
+            self.calls = []
+        self.at(0.5, off)
+        return "SILENT"
+
+    def quectel(self, name, op, a, arg, lines, num, s):
+        """Quectel's own commands, by its AT commands manual V2.0 (sections named) and QCFG manual V1.0."""
+        if name == "+QURCCFG":                      # 2.25
+            if s(0).lower() != "urcport":
+                return self.err(cme=3)
+            if len(a) == 1:
+                lines.append('+QURCCFG: "urcport","%s"' % self.nvm["urcport"])
+            elif s(1) in ("usbat", "usbmodem", "uart1", "uart2", "all"):
+                self.nvm["urcport"] = s(1)
+            else:
+                return self.err(cme=3)
+        elif name == "+QINDCFG":                    # 4.3
+            k = s(0).lower()
+            if k not in self.qind:
+                return self.err(cme=3)
+            if len(a) == 1:
+                lines.append('+QINDCFG: "%s",%d' % (k, self.qind[k]))
+            else:
+                self.qind[k] = num(1)
+        elif name == "^DSCI":                       # 7.23
+            if op == "=":
+                self.dsci = num(0)
+            else:
+                lines.append("^DSCI: %d" % self.dsci)
+        elif name == "+QMBNCFG":                    # 4.4
+            k = s(0).lower()
+            if k == "list":
+                for i, n in enumerate(MBN):
+                    lines.append('+QMBNCFG: "List",%d,%d,%d,"%s",0x0501081F,201901141' % (i, self.nvm["mbn"] == i, self.live_mbn == i, n))
+            elif k == "select" and s(1) in MBN:
+                self.nvm["mbn"] = MBN.index(s(1))
+            elif k == "deactivate":
+                self.nvm["mbn"] = 0
+            elif k == "autosel":
+                if len(a) == 1:
+                    lines.append('+QMBNCFG: "AutoSel",%d' % self.nvm["autosel"])
+                else:
+                    self.nvm["autosel"] = num(1)
+            else:
+                return self.err(cme=3)
+            self.log("mbn " + arg)
+        elif name == "+QCFG":                       # the QCFG manual
+            k = s(0).lower()
+            if k == "ims":                          # its 7.6: +QCFG: "ims",<ims_conf>,<volte_cap>; in force after a restart
+                if len(a) == 1:
+                    lines.append('+QCFG: "ims",%d,%d' % (self.nvm["ims"], self.live_volte() and self.stat in (1, 5)))
+                elif num(1) in (0, 1, 2):
+                    self.nvm["ims"] = num(1)
+                    self.log("ims %d" % num(1))
+                else:
+                    return self.err(cme=3)
+            elif k in ("urc/ri/ring", "urc/ri/smsincoming", "urc/ri/other", "risignaltype", "urc/delay", "apready", "urc/cache", "usbnet", "usbcfg", "nwscanmode", "volte_disable", "pcmclk"):
+                d = {"urc/ri/ring": '"pulse",120,1000,5000,"off",1', "urc/ri/smsincoming": '"pulse",120,1', "urc/ri/other": '"pulse",120,1', "risignaltype": '"respective"',
+                     "urc/delay": "0", "apready": "0,0,500"}
+                if len(a) == 1:
+                    lines.append('+QCFG: "%s",%s' % (k, self.nvm["qcfg"].get(k, d.get(k, "0"))))
+                else:
+                    self.nvm["qcfg"][k] = arg.split(",", 1)[1]
+            else:
+                return self.err(cme=3)
+        elif name == "+QLTS":                       # 6.8
+            if not self.nitz or self.stat not in (1, 5):
+                lines.append('+QLTS: ""')
+            else:
+                mode = num(0) if op == "=" else 0
+                t = self.fixed_clock + datetime.timedelta(seconds=int(self.now) if mode else 0)     # local, as +CCLK
+                if mode != 2:
+                    t -= datetime.timedelta(minutes=15 * self.tz)       # mode 0 and 1: GMT
+                lines.append('+QLTS: "%s%+03d,0"' % (t.strftime("%Y/%m/%d,%H:%M:%S"), self.tz))
+        elif name == "+QDAI":                       # 12.7: in force after a restart
+            if op == "?":
+                lines.append("+QDAI: %s" % self.nvm["qdai"])
+            else:
+                self.nvm["qdai"] = arg
+                self.log("qdai " + arg)
+        elif name == "+QSCLK":                      # 13.5
+            if op == "=":
+                self.qsclk = num(0)
+                self.log("qsclk %d" % self.qsclk)
+            else:
+                lines.append("+QSCLK: %d" % self.qsclk)
+        elif name == "+QSIMSTAT":                   # 5.11
+            if op == "=":
+                self.nvm["qsimstat"] = num(0)
+            else:
+                lines.append("+QSIMSTAT: %d,%d" % (self.nvm["qsimstat"], self.sim != "absent"))
+        elif name == "+QPOWD":                     # 13.1
+            return self.power_down()
+        elif name == "+QGMR":
+            lines.append("EG25GGBR07A08M2G_30.202.30.202")
+        elif name == "+QCCID":                      # 5.7
+            if self.sim == "absent":
+                return self.err(cme=10)
+            lines.append("+QCCID: 8901260000000000000F")
+        elif name == "+QNWINFO":                    # 6.9
+            lines.append('+QNWINFO: "FDD LTE","310260","LTE BAND 2",1123' if self.stat in (1, 5) else "+QNWINFO: No Service")
+        elif name == "+QSPN":
+            lines.append('+QSPN: "%s","%s","",0,"310260"' % (self.operator, self.operator))
+        elif name == "+QINISTAT":
+            lines.append("+QINISTAT: %d" % (7 if self.sms_ready else 1))
+        elif name in ("+QGPS", "+QGPSEND", "+QGPSCFG", "+QPCMV"):
+            if op == "?":
+                lines.append("%s: 0" % name)
+        elif name in self.vend:
+            if op == "=":
+                self.vend[name] = arg
+                self.log("vendor %s=%s" % (name, arg))
+            else:
+                lines.append("%s: %s" % (name, self.vend[name]))
+        else:
+            return self.err(cme=3)
+        return None
 
     def restart(self):
         self.log("restart")
         self.gen += 1
+        g = self.gen
         self.answer_due = 0.0
         self.calls = []
         self.entry = None
         self.buf = bytearray()
         self.reset_settings()
         self.powered = True
-        for b in self.p["banner"]:
+        self.full_said = False
+        boot = self.p.get("boot", 0.0)
+
+        def say(b):
+            if g != self.gen or not self.powered:
+                return
             if b == "+CPIN: READY" and self.sim != "ready":
-                continue
+                if self.sim == "absent" and self.profile_name == "quectel":
+                    self.urc("+CPIN: NOT INSERTED")
+                return
+            if "SMS DONE" in b:
+                if self.sim != "ready":
+                    return
+                self.sms_ready = True
             self.urc(b)
+
+        def up():
+            if g != self.gen:
+                return
+            self.booting = False
+            for b in self.p["banner"]:
+                if isinstance(b, tuple):
+                    self.at(b[0], lambda x=b[1]: say(x))
+                else:
+                    say(b)
+        if boot:
+            self.booting = True
+            self.at(boot, up)
+        else:
+            up()
 
     # ---- the lines beside RX and TX (Link, --lines)
     def line_change(self, c):
@@ -779,12 +1116,20 @@ class Modem:
                 ls = self.fmt_stored("+CMT", None, 0, pdu)
                 self.raw(("\r\n" + ls[0].replace('"REC UNREAD",', "") + "\r\n").encode("latin-1", "replace"))
             return
+        if len(self.store) >= self.store_cap:
+            # no room: the network keeps it and tries again (Quectel says so once: its manual 4.3)
+            if not self.full_said:
+                self.full_said = True
+                if self.profile_name == "quectel" and self.qind["smsfull"]:
+                    self.urc('+QIND: "smsfull","ME"')
+            self.at(1.0, lambda: self.deliver(pdu))
+            return
         i = 0
         while i in self.store:
             i += 1
         self.store[i] = [0, pdu]
-        if mt == 1:
-            self.urc('+CMTI: "SM",%d' % i)
+        if mt == 1 and (self.profile_name != "quectel" or self.qind["smsincoming"]):
+            self.urc('+CMTI: "%s",%d' % ("ME" if self.profile_name == "quectel" else "SM", i))
 
     def incoming_sms(self, sender, text, order=None, ref16=False):
         self.ref = (self.ref + 1) & 255
@@ -832,16 +1177,29 @@ class Modem:
         elif c == "on":
             self.restart()
         elif c == "sim":
+            was = self.sim
             self.sim = rest.strip()
+            if self.profile_name == "quectel" and self.nvm["qsimstat"] and (was == "absent") != (self.sim == "absent"):
+                self.urc("+QSIMSTAT: 1,%d" % (self.sim != "absent"))       # its manual 5.11, with the +CPIN line of its example
+                self.urc("+CPIN: READY" if self.sim == "ready" else "+CPIN: NOT READY")
             if self.sim != "ready":
                 self.set_reg(0)
             else:
                 self.set_reg(1)
+        elif c == "csreg":
+            cs0 = self.cs()
+            self.cs_stat = None if rest.strip() == "same" else int(rest)
+            if self.creg and self.cs() != cs0:
+                self.urc("+CREG: %d" % self.cs())
+        elif c == "nitz":
+            self.nitz = rest.strip() == "on"
+        elif c == "storecap":
+            self.store_cap = int(rest)
         elif c == "reg":
             a = rest.split(" ", 1)
             self.set_reg(int(a[0]), a[1] if len(a) > 1 else None)
         elif c == "signal":
-            self.csq = int(rest)
+            self.set_signal(int(rest))
         elif c == "battery":
             a = rest.split()
             self.batt = (int(a[0]), int(a[1]))

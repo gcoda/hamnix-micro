@@ -1,15 +1,21 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
-# Hamnix Micro -- phoned [-d DEVICE] [-s DIRECTORY] [-p POLL_MS] [-a]: the phone, a
+# Hamnix Micro -- phoned [-c FILE] [-d DEVICE] [-s DIRECTORY] [-p POLL_MS] [-a]: the phone, a
 # file server in user space as netd is the network's (docs/phone.md).
+# Its settings are /etc/phone.conf's (else the card's /sd/etc/phone.conf;
+# or FILE's) where there is one, then the options'.
 #
 # phoned owns the modem's serial line (DEVICE, /dev/eia2 if not given), runs
 # the AT state machine on it (lib/phone/at.ad), and serves, posted as
 # /srv/phone and mounted at /phone:
 #
-#   /phone/ctl        write: dial N, answer, hangup, power on|off, mute on|off,
-#                     speaker on|off, dtmf KEYS, ussd CODE, pin CODE; a write
-#                     that cannot be done fails with the reason.  read: that list
+#   /phone/ctl        write: dial N, answer, hangup, decline, mute on|off,
+#                     speaker on|off, volume N, dtmf KEYS, ussd CODE, pin CODE,
+#                     airplane on|off, power on|off, restart, volte on|off|auto,
+#                     profile NAME|auto; a write that cannot be done fails
+#                     with the reason.  read: that list
+#   /phone/at         write: any AT command; read: its answer (when the
+#                     event "at" has come)
 #   /phone/status     the modem, the SIM, registration, operator, signal,
 #                     VoLTE, battery: a "key value" line each
 #   /phone/call       the call now: state, number, dir, secs, mute, speaker
@@ -33,7 +39,7 @@
 # 9P request or semaphore release (250 ms at most: the timers' grain).
 
 from lib.thread import thr_start, semacquire, semrelease
-from lib.phone.at import at_init, at_rx, at_step, at_tx, at_txn, at_err, at_dial, at_answer, at_hangup, at_power, at_mute, at_speaker, at_dtmf, at_ussd, at_pin, at_sms_send, at_sms_busy, at_sms_done, at_status, at_call, at_call_state, at_call_number, at_poll_ms, at_concat_ms, at_vendor_audio, at_sms_first, at_sms_incomplete, at_send_err, at_ussd_text, at_unknown, at_resyncs, at_timeouts, ce_kind, ce_number, ce_secs, ce_began, AT_EV_STATUS, AT_EV_CALL, AT_EV_CALLEND, AT_EV_SMS_PART, AT_EV_SMS_END, AT_EV_SENT, AT_EV_SENDFAIL, AT_EV_USSD
+from lib.phone.at import at_init, at_rx, at_step, at_tx, at_txn, at_err, at_dial, at_answer, at_hangup, at_power, at_mute, at_speaker, at_dtmf, at_ussd, at_pin, at_sms_send, at_sms_busy, at_sms_done, at_status, at_call, at_call_state, at_call_number, at_poll_ms, at_concat_ms, at_vendor_audio, at_sms_first, at_sms_incomplete, at_send_err, at_ussd_text, at_unknown, at_resyncs, at_timeouts, ce_kind, ce_number, ce_secs, ce_began, AT_EV_STATUS, AT_EV_CALL, AT_EV_CALLEND, AT_EV_SMS_PART, AT_EV_SMS_END, AT_EV_SENT, AT_EV_SENDFAIL, AT_EV_USSD, at_decline, at_call_waiting, at_airplane, at_volume, at_restart, at_ims, at_profile, at_raw, at_raw_out, at_raw_n, at_time, at_want_time, at_sleep, at_urcport, at_vendor, at_idle, at_modem, AT_M_ABSENT, AT_M_READY, AT_EV_TIME, AT_EV_RAW, AT_EV_DOWN
 from lib.phone.pdu import pd_number, pd_text, pd_textn, pd_time, pdu_plan
 
 extern def sys_open(path: Ptr[uint8]) -> int32
@@ -66,6 +72,7 @@ Q_SMS: uint32 = 7
 Q_SCTL: uint32 = 8
 Q_SLOG: uint32 = 9
 Q_SEND: uint32 = 10
+Q_AT: uint32 = 11                   # (in the root, after sms)
 
 SMS_MAX: uint32 = 700               # a message written to send: its text, bytes of UTF-8
 OUTQ: uint32 = 8                    # messages that wait to be sent
@@ -75,6 +82,20 @@ EV_N: uint32 = 8                    # events kept for a reader that is behind
 EV_LEN: uint32 = 96
 
 dev: Array[64, uint8]
+lctl: Array[72, uint8]              # the line's ctl file: DEVICE + "ctl" (reset, power, dtr, flow)
+cf_flow: uint32 = 0
+cf_clock: uint32 = 1                # the system's clock is set from the network's time when it is not set
+cf_reset: uint32 = 1                # a modem that stops answering has its reset line pulsed
+cf_wake: uint32 = 100               # ms between DTR and the first byte for a modem that slept
+cf_baud: uint32 = 0
+dtr_off: uint32 = 0
+last_tx: uint64 = 0
+down_at: uint64 = 0                 # the supply is switched off then (the modem said POWERED DOWN)
+reset_at: uint64 = 0                # no reset pulse before then
+reset_gap: uint64 = 30000
+was_waiting: uint32 = 0
+conf: Array[512, uint8]
+conf_got: uint32 = 0                # a settings file was there
 dir: Array[64, uint8]
 sms_path: Array[80, uint8]
 call_path: Array[80, uint8]
@@ -104,7 +125,7 @@ pend_fi: Array[4, uint32]
 pend_cnt: Array[4, uint32]
 tb: Array[1024, uint8]              # a text or a directory being read
 tbn: uint32 = 0
-snap: Array[640, uint8]             # ... as it was at this fid's read at offset 0
+snap: Array[800, uint8]             # ... as it was at this fid's read at offset 0
 snapn: uint32 = 0
 snapfid: int32 = -1
 fb: Array[600, uint8]               # a piece of a file
@@ -239,6 +260,20 @@ def wall() -> uint64:
     return num(&t[0], &i[0])
 
 
+# A command for the line's ctl file (drivers/tty/lpuart_eia.ad): 0, or -1
+# where the line has no such file (the QEMU boards') or refuses.
+@noinline
+def line_cmd(c: Ptr[uint8]) -> int32:
+    fd: int32 = sys_open_mode(&lctl[0], 1)
+    if fd < 0:
+        return -1
+    r: int64 = sys_write(fd, c, cast[uint64](slen(c)))
+    sys_close(fd)
+    if r < 0:
+        return -1
+    return 0
+
+
 # ---- events ----------------------------------------------------------------------
 @noinline
 def event(a: Ptr[uint8], b: Ptr[uint8], c: Ptr[uint8]):
@@ -271,6 +306,23 @@ def notify(a: Ptr[uint8], b: Ptr[uint8], c: Ptr[uint8]):
     if fd < 0:
         return
     sys_write(fd, &m[0], cast[uint64](o[0]))
+    sys_close(fd)
+
+
+# The system's clock from the network's time, if it is not set.
+def clock_set():
+    if cf_clock == 0 or wall() != 0 or at_time == 0:
+        return
+    t: Array[24, uint8]
+    o: Array[1, uint32]
+    o[0] = 0
+    putu(&t[0], &o[0], 24, at_time, 1)
+    fd: int32 = sys_open_mode("/dev/time", 1)
+    if fd < 0:
+        return
+    if sys_write(fd, &t[0], cast[uint64](o[0])) > 0:
+        say("phoned: the clock is set from the network's time\n")
+        event("clock", "set", "")
     sys_close(fd)
 
 
@@ -741,14 +793,31 @@ def engine():
     while True:
         e: uint32 = at_step(now)
         if at_txn != 0:
+            if dtr_off != 0:
+                # the modem sleeps (AT+QSCLK=1 and DTR away): DTR, and a
+                # moment for it to wake, before the first byte
+                line_cmd("dtr on")
+                dtr_off = 0
+                sys_sleep_ms(cast[uint64](cf_wake))
             sys_write(mfd, &at_tx[0], cast[uint64](at_txn))
             at_txn = 0
+            last_tx = now
         if e == 0:
             return
         if e == AT_EV_STATUS:
             event("status", "", "")
         elif e == AT_EV_CALL:
+            wn: Ptr[uint8] = at_call_waiting()
+            if wn[0] != 0 and was_waiting == 0:
+                event("call", "waiting", wn)
+            was_waiting = cast[uint32](wn[0] != 0)
             event("call", at_call_state(), at_call_number())
+        elif e == AT_EV_TIME:
+            clock_set()
+        elif e == AT_EV_RAW:
+            event("at", "", "")
+        elif e == AT_EV_DOWN:
+            down_at = now + 1000            # (Quectel's manual 1.8: a second after POWERED DOWN)
         elif e == AT_EV_CALLEND:
             call_log()
         elif e == AT_EV_SMS_PART:
@@ -798,6 +867,8 @@ def fname(q: uint32) -> Ptr[uint8]:
         return "sms"
     if q == Q_SEND:
         return "send"
+    if q == Q_AT:
+        return "at"
     return "/"
 
 
@@ -877,7 +948,7 @@ def putstat(p: Ptr[uint8], q: uint32) -> uint32:
     ln: uint64 = 0
     if isdir(q) != 0:
         m = 0x8000016D                      # dr-xr-xr-x
-    elif q == Q_CTL:
+    elif q == Q_CTL or q == Q_AT:
         m = 0x1B6                           # rw-rw-rw-
     elif q == Q_SEND or q == Q_SCTL:
         m = 0x92                            # -w--w--w-
@@ -908,6 +979,8 @@ def walk1(w: uint32, nm: Ptr[uint8]) -> uint32:
             if same(nm, fname(q)) != 0:
                 return q
             q = q + 1
+        if same(nm, "at") != 0:
+            return Q_AT
     elif w == Q_SMS:
         q2: uint32 = Q_SCTL
         while q2 <= Q_SEND:
@@ -933,8 +1006,11 @@ def ftext(q: uint32):
     elif q == Q_CTL:
         o2: Array[1, uint32]
         o2[0] = 0
-        put(&tb[0], &o2[0], 600, "dial N | answer | hangup | power on|off | mute on|off | speaker on|off | dtmf KEYS | ussd CODE | pin CODE\n")
+        put(&tb[0], &o2[0], 600, "dial N | answer | hangup | decline | mute on|off | speaker on|off | volume 0..5 | dtmf KEYS | ussd CODE | pin CODE | airplane on|off | power on|off | restart | volte on|off|auto | profile NAME|auto\n")
         tbn = o2[0]
+    elif q == Q_AT:
+        tbn = at_raw_n
+        cpy(&tb[0], &at_raw_out[0], tbn)
 
 
 # An event for fid fi, if one waits: answered (1), or nothing yet (0).
@@ -954,6 +1030,12 @@ def ev_read(fi: uint32, tag: uint32, cnt: uint32) -> uint32:
     return 1
 
 
+@noinline
+def fail(why: Ptr[uint8]) -> int32:
+    cpy(&at_err[0], why, slen(why) + 1)
+    return -1
+
+
 def ctl_write(s: Ptr[uint8]) -> int32:
     a: Ptr[uint8] = s
     while a[0] != 0 and a[0] != 32:
@@ -961,7 +1043,7 @@ def ctl_write(s: Ptr[uint8]) -> int32:
     while a[0] == 32:
         a = &a[1]
     on: uint32 = cast[uint32](word(a, "on"))
-    if word(a, "on") == 0 and word(a, "off") == 0 and (word(s, "power") != 0 or word(s, "mute") != 0 or word(s, "speaker") != 0):
+    if word(a, "on") == 0 and word(a, "off") == 0 and (word(s, "power") != 0 or word(s, "mute") != 0 or word(s, "speaker") != 0 or word(s, "airplane") != 0):
         cpy(&at_err[0], "on or off", 10)
         return -1
     if word(s, "dial") != 0:
@@ -970,8 +1052,39 @@ def ctl_write(s: Ptr[uint8]) -> int32:
         return at_answer()
     if word(s, "hangup") != 0:
         return at_hangup()
+    if word(s, "decline") != 0:
+        return at_decline()
     if word(s, "power") != 0:
-        return at_power(on)
+        r: int32 = at_power(on)
+        if r == 1:
+            # it was powered down, or does not answer: its supply, and a
+            # pulse on its reset line (where the board has them)
+            down_at = 0
+            line_cmd("power on")
+            line_cmd("reset")
+            reset_at = now + reset_gap
+            r = 0
+        return r
+    if word(s, "airplane") != 0:
+        return at_airplane(on)
+    if word(s, "restart") != 0:
+        return at_restart()
+    if word(s, "volume") != 0:
+        vi: Array[1, uint32]
+        vi[0] = 0
+        if a[0] < 48 or a[0] > 57:
+            return fail("volume 0..5")
+        return at_volume(cast[uint32](num(a, &vi[0])))
+    if word(s, "volte") != 0:
+        if word(a, "on") != 0:
+            return at_ims(1)
+        if word(a, "off") != 0:
+            return at_ims(2)
+        if word(a, "auto") != 0:
+            return at_ims(0)
+        return fail("volte on|off|auto (then: restart)")
+    if word(s, "profile") != 0:
+        return at_profile(a)
     if word(s, "mute") != 0:
         return at_mute(on)
     if word(s, "speaker") != 0:
@@ -990,12 +1103,6 @@ def ctl_write(s: Ptr[uint8]) -> int32:
     if word(s, "pin") != 0:
         return at_pin(a)
     cpy(&at_err[0], "phone: unknown command", 23)
-    return -1
-
-
-@noinline
-def fail(why: Ptr[uint8]) -> int32:
-    cpy(&at_err[0], why, slen(why) + 1)
     return -1
 
 
@@ -1175,7 +1282,7 @@ def p9_req(m: Ptr[uint8], sz: uint32):
         if isdir(q) != 0 and mode != 0:
             r_err(tag, "is a directory")
             return
-        if mode != 0 and q != Q_CTL and q != Q_SEND and q != Q_SCTL:
+        if mode != 0 and q != Q_CTL and q != Q_SEND and q != Q_SCTL and q != Q_AT:
             r_err(tag, "permission denied")
             return
         if (mode == 0 or mode == 2) and (q == Q_SEND or q == Q_SCTL):
@@ -1226,6 +1333,7 @@ def p9_req(m: Ptr[uint8], sz: uint32):
                     while dq <= Q_SMS:
                         tbn = tbn + putstat(&tb[tbn], dq)
                         dq = dq + 1
+                    tbn = tbn + putstat(&tb[tbn], Q_AT)
                 else:
                     dq2: uint32 = Q_SCTL
                     while dq2 <= Q_SEND:
@@ -1233,7 +1341,7 @@ def p9_req(m: Ptr[uint8], sz: uint32):
                         dq2 = dq2 + 1
             else:
                 ftext(q)
-            if off == 0 and tbn <= 640:
+            if off == 0 and tbn <= 800:
                 cpy(&snap[0], &tb[0], tbn)
                 snapn = tbn
                 snapfid = fi
@@ -1269,6 +1377,8 @@ def p9_req(m: Ptr[uint8], sz: uint32):
             d[e2] = 0
             if q == Q_CTL:
                 r = ctl_write(d)
+            elif q == Q_AT:
+                r = at_raw(d)
             elif q == Q_SCTL:
                 r = sctl_write(d)
             else:
@@ -1332,15 +1442,107 @@ def path2(d: Ptr[uint8], a: Ptr[uint8], b: Ptr[uint8]):
 
 
 def usage() -> int32:
-    say("usage: phoned [-d DEVICE] [-s DIRECTORY] [-p POLL_MS] [-w PART_WAIT_MS] [-a]\n")
+    say("usage: phoned [-c FILE] [-d DEVICE] [-s DIRECTORY] [-p POLL_MS] [-w PART_WAIT_MS] [-a]\n")
     return 2
+
+
+def onoff(v: Ptr[uint8]) -> uint32:
+    return cast[uint32](word(v, "on"))
+
+
+# /etc/phone.conf (or -c FILE): "key value" lines, # comments.  0, or -1
+# with a line said that is not understood.
+def conf_load(path: Ptr[uint8]) -> int32:
+    fd: int32 = sys_open(path)
+    if fd < 0:
+        return 0
+    conf_got = 1
+    n: int64 = sys_read(fd, &conf[0], 511)
+    sys_close(fd)
+    if n <= 0:
+        return 0
+    conf[n] = 0
+    i: uint32 = 0
+    while conf[i] != 0:
+        while conf[i] == 32 or conf[i] == 9 or conf[i] == 10 or conf[i] == 13:
+            i = i + 1
+        k: Ptr[uint8] = &conf[i]
+        while conf[i] != 0 and conf[i] != 10:
+            i = i + 1
+        e: uint32 = i
+        if conf[i] == 10:
+            i = i + 1
+        while e > 0 and (conf[e - 1] == 32 or conf[e - 1] == 13 or conf[e - 1] == 9):
+            e = e - 1
+        conf[e] = 0
+        if k[0] == 0 or k[0] == 35:
+            continue
+        v: Ptr[uint8] = k
+        while v[0] != 0 and v[0] != 32:
+            v = &v[1]
+        while v[0] == 32:
+            v = &v[1]
+        j: Array[1, uint32]
+        j[0] = 0
+        if word(k, "device") != 0 and slen(v) < 63 and v[0] != 0:
+            cpy(&dev[0], v, slen(v) + 1)
+        elif word(k, "store") != 0 and slen(v) < 63 and v[0] != 0:
+            cpy(&dir[0], v, slen(v) + 1)
+        elif word(k, "vendor") != 0:
+            if word(v, "quectel") != 0:
+                at_vendor = 2
+            elif word(v, "simcom") != 0:
+                at_vendor = 1
+            elif word(v, "generic") != 0:
+                at_vendor = 3
+            else:
+                at_vendor = 0               # auto: as ATI says
+        elif word(k, "baud") != 0:
+            cf_baud = cast[uint32](num(v, &j[0]))
+        elif word(k, "flow") != 0:
+            cf_flow = onoff(v)
+        elif word(k, "sleep") != 0:
+            at_sleep = onoff(v)
+        elif word(k, "wake") != 0:
+            cf_wake = cast[uint32](num(v, &j[0]))
+        elif word(k, "audio") != 0:
+            at_vendor_audio = onoff(v)
+        elif word(k, "clock") != 0:
+            cf_clock = onoff(v)
+        elif word(k, "reset") != 0:
+            cf_reset = onoff(v)
+        elif word(k, "urcport") != 0 and slen(v) < 11:
+            cpy(&at_urcport[0], v, slen(v) + 1)
+        elif word(k, "poll") != 0:
+            at_poll_ms = cast[uint32](num(v, &j[0])) * 1000
+        elif word(k, "partwait") != 0:
+            at_concat_ms = cast[uint32](num(v, &j[0])) * 1000
+        else:
+            say("phoned: ")
+            say(path)
+            say(": not understood: ")
+            say(k)
+            say("\n")
+            return -1
+    return 0
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
     st: Array[128, uint8]
     cpy(&dev[0], "/dev/eia2", 10)
     dir[0] = 0
+    # the settings: -c FILE's if it is the first option, else /etc/phone.conf's
     ai: int32 = 1
+    cfile: Ptr[uint8] = "/etc/phone.conf"
+    if argc >= 3:
+        a0: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+        if a0[0] == 45 and a0[1] == 99 and a0[2] == 0:
+            cfile = cast[Ptr[uint8]](argv[2])
+            ai = 3
+    if conf_load(cfile) < 0:
+        return 2
+    if ai == 1 and conf_got == 0 and conf_load("/sd/etc/phone.conf") < 0:
+        return 2                            # (the card's: a board whose /etc is memory, as /sd/etc/runlevel)
     while ai < argc:
         a: Ptr[uint8] = cast[Ptr[uint8]](argv[ai])
         if a[0] == 45 and a[1] == 97 and a[2] == 0:     # -a
@@ -1371,6 +1573,23 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         say(&dev[0])
         say(" (the modem's serial line)\n")
         return 1
+    # the line's own settings, where it has a ctl file (the Teensy's)
+    path2(&lctl[0], &dev[0], "ctl")
+    if cf_baud != 0:
+        bl: Array[24, uint8]
+        bo: Array[1, uint32]
+        bo[0] = 0
+        put(&bl[0], &bo[0], 24, "baud ")
+        putu(&bl[0], &bo[0], 24, cast[uint64](cf_baud), 1)
+        if line_cmd(&bl[0]) < 0:
+            say("phoned: the line does not take that baud rate\n")
+    if cf_flow != 0 and line_cmd("flow on") < 0:
+        say("phoned: the line has no RTS/CTS: flow control stays off\n")
+    if at_sleep != 0 and line_cmd("dtr on") < 0:
+        say("phoned: the line has no DTR: the modem is not put to sleep\n")
+        at_sleep = 0
+    if cf_clock != 0 and wall() == 0:
+        at_want_time = 1
     if dir[0] == 0:
         if sys_stat_p9("/n/card", &st[0], 128) >= 41:
             cpy(&dir[0], "/n/card/phone", 14)
@@ -1408,6 +1627,26 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 pend_use[k] = 0
                 busy = 1
             k = k + 1
+        # the modem's lines: its supply off a second after it powered down;
+        # its reset line pulsed when it has stopped answering (every 30 s at
+        # first, then more and more rarely); DTR away when nothing has been
+        # asked of it for 5 s and nothing is to be for 5 more (with sleep on)
+        if down_at != 0 and now >= down_at:
+            down_at = 0
+            line_cmd("power off")
+        mst: uint32 = at_modem()
+        if mst == AT_M_READY:
+            reset_gap = 30000
+        elif mst == AT_M_ABSENT and cf_reset != 0 and now >= reset_at:
+            reset_at = now + reset_gap
+            if reset_gap < 600000:
+                reset_gap = reset_gap * 2
+            if line_cmd("reset") == 0:
+                say("phoned: the modem does not answer: its reset line was pulsed\n")
+                at_power(1)
+        if at_sleep != 0 and dtr_off == 0 and now - last_tx >= 5000 and at_idle(now) >= 5000:
+            if line_cmd("dtr off") == 0:
+                dtr_off = 1
         if busy == 0:
             sys_yield()
     return 0

@@ -18,9 +18,13 @@
 #                                 at least every 100 ms
 #   at_tx, at_txn                 bytes for the modem; the caller writes them
 #                                 and sets at_txn to 0 (after each at_step)
-#   at_dial(n) at_answer() at_hangup() at_power(on) at_mute(on)
-#   at_speaker(on) at_dtmf(c) at_ussd(code) at_pin(code)
+#   at_dial(n) at_answer() at_hangup() at_decline() at_power(on) at_mute(on)
+#   at_speaker(on) at_volume(n) at_dtmf(c) at_ussd(code) at_pin(code)
+#   at_airplane(on) at_restart() at_ims(mode) at_profile(name) at_raw(cmd)
 #                                 requests: 0, or -1 with the reason in at_err
+#                                 (at_power(1) may answer 1: the caller is to
+#                                 switch the modem's supply on and pulse its
+#                                 reset line)
 #   at_sms_send(number, text, n)  a message to send (the buffers stay the
 #                                 caller's until AT_EV_SENT or AT_EV_SENDFAIL);
 #                                 one at a time
@@ -44,8 +48,15 @@
 #     asked again every few seconds.
 #   * Bytes that are no text are dropped; a line nobody knows is counted
 #     (at_unknown) and ignored.
-#   * A call is followed with +CLCC once a second while there is one, so that
-#     no unsolicited line is needed to see it begin, connect and end.
+#   * What the calls are is asked of the list (+CLCC), and only of it: every
+#     second while there is a call, or, of a modem that reports a call's
+#     changes by itself (^DSCI, +QIND: "ccinfo", +CCWA), at each report and
+#     every ten seconds besides.  A second call that waits beside the call
+#     can be declined or taken in the first one's place; none is held.
+#   * Signal, registration, operator, battery and VoLTE are asked for in a
+#     round: after the set-up, whenever the registration changes (the modem
+#     says so: +CREG, +CEREG), and on a timer, 15 s, or 300 s of a modem
+#     that reports its signal by itself.
 #   * An incoming message is left in the modem's store until it is in the
 #     caller's hands: +CMTI names it, +CMGR reads it, the caller stores it
 #     (AT_EV_SMS_PART, AT_EV_SMS_END), +CMGD removes it.  The parts of a long
@@ -66,13 +77,17 @@ AT_EV_SMS_END: uint32 = 5           # the message is whole (at_sms_incomplete: p
 AT_EV_SENT: uint32 = 6              # the message given to at_sms_send was sent
 AT_EV_SENDFAIL: uint32 = 7          # ... was not: at_send_err says why
 AT_EV_USSD: uint32 = 8              # the network's answer to at_ussd: at_ussd_text
+AT_EV_TIME: uint32 = 9              # the network's time: at_time (seconds since 1970, UTC), at_time_tz (quarter hours)
+AT_EV_RAW: uint32 = 10              # the answer to at_raw: at_raw_out
+AT_EV_DOWN: uint32 = 11             # the modem has powered down (at_power(0)): its supply may be cut
 
 # ---- the modem
 AT_M_ABSENT: uint32 = 0             # no answer
 AT_M_SYNC: uint32 = 1               # looking for it
 AT_M_INIT: uint32 = 2               # setting it up
 AT_M_READY: uint32 = 3
-AT_M_OFF: uint32 = 4                # the radio off (power off)
+AT_M_OFF: uint32 = 4                # the radio off (power off, where the modem has no command to power down)
+AT_M_DOWN: uint32 = 5               # powered down (power off)
 
 # ---- a call
 AT_C_IDLE: uint32 = 0
@@ -80,11 +95,19 @@ AT_C_DIALING: uint32 = 1
 AT_C_ALERTING: uint32 = 2
 AT_C_RINGING: uint32 = 3
 AT_C_ACTIVE: uint32 = 4
+AT_C_HELD: uint32 = 5               # (by the network or the other side: this side never holds)
 
 # ---- times (ms); the tests shorten some
 AT_SYNC_GIVEUP: uint32 = 5
-at_poll_ms: uint32 = 15000          # signal, registration, operator, battery are asked this often
-at_clcc_ms: uint32 = 1000           # ... and the call list while there is a call
+at_poll_ms: uint32 = 0              # signal, registration, operator, battery, VoLTE are asked this often; 0: at_poll_fast_ms,
+at_poll_fast_ms: uint32 = 15000     # ... or at_poll_slow_ms where the modem reports the signal by itself (urc_status)
+at_poll_slow_ms: uint32 = 300000
+at_clcc_ms: uint32 = 1000           # the call list is asked this often while there is a call,
+at_clcc_slow_ms: uint32 = 10000     # ... or this often once the modem has reported that call by itself (c_urc)
+at_want_time: uint32 = 0            # 1: the network's time is asked for once registered (AT_EV_TIME)
+at_sleep: uint32 = 0                # 1: the modem's low power mode is turned on in the set-up (vq_init; the caller moves DTR)
+at_urcport: Array[12, uint8]        # Quectel: the port unsolicited lines are to come out of ("uart1" if not set)
+at_vendor: uint32 = 0               # the vendor, whatever ATI says: 1 SIMCom, 2 Quectel, 3 neither; 0: as ATI says
 at_concat_ms: uint32 = 300000       # a long message's missing parts are waited for this long
 at_timeout_ms: uint32 = 5000        # an ordinary command's answer
 at_vendor_audio: uint32 = 0         # 1: the vendor's audio commands are sent (vq_pcm_cmd, vq_speaker_cmd; phoned -a)
@@ -110,6 +133,13 @@ C_CMGD: uint32 = 16
 C_CMGL: uint32 = 17
 C_CMGS: uint32 = 18
 C_POWER: uint32 = 19
+C_CEREG: uint32 = 20
+C_TIME: uint32 = 21
+C_RAW: uint32 = 22
+C_CHLD: uint32 = 23
+C_DOWN: uint32 = 24
+C_AIR: uint32 = 25
+C_QUEUED: uint32 = 26               # a command of the queue mq (volume, VoLTE, the carrier profile, restart)
 
 # ---- final results
 R_OK: uint32 = 0
@@ -136,7 +166,26 @@ m_state: uint32 = 1
 m_vendor: uint32 = 0                # 0 unknown, 1 SIMCom, 2 Quectel
 m_model: Array[64, uint8]
 m_sim: uint32 = 0                   # 0 unknown, 1 ready, 2 absent, 3 pin
-m_reg: uint32 = 99                  # +CREG's stat; 99 unknown
+m_reg: uint32 = 99                  # registered or not, from the two below (_reg_eff); 99 unknown
+m_creg: uint32 = 99                 # +CREG's stat
+m_cereg: uint32 = 99                # +CEREG's stat (LTE: the one that counts where there is no 2G or 3G)
+m_air: uint32 = 0                   # airplane mode (AT+CFUN=4)
+m_profile: Array[40, uint8]         # Quectel: the carrier profile (MBN file) that is selected
+m_pcm: Array[32, uint8]             # Quectel: the digital audio interface as AT+QDAI? gives it
+m_full: uint32 = 0                  # the modem's message store is full
+urc_status: uint32 = 0              # the modem reports the signal by itself
+urc_call: uint32 = 0                # ... and a call's changes
+no_cereg: uint32 = 0
+no_time: uint32 = 0
+sms_init_bad: uint32 = 0            # a command of the SMS set-up was refused (the SIM's messages not ready yet)
+boot_t: uint64 = 0                  # when RDY came (0: never): the lines after it are the same start
+q_urcport: uint32 = 0               # Quectel: 1 when +QURCCFG named the port we listen on
+at_time: uint64 = 0
+at_time_tz: int32 = 0
+time_got: uint32 = 0
+time_at: uint64 = 0
+time_tries: uint32 = 0
+down_t: uint64 = 0
 m_oper: Array[32, uint8]
 m_csq: uint32 = 99
 m_batt_pct: int32 = -1
@@ -181,10 +230,6 @@ c_mute: uint32 = 0
 c_spk: uint32 = 0
 c_last: Array[32, uint8]            # how the last call ended
 clcc_at: uint64 = 0
-clcc_seen: uint32 = 0
-clcc_stat: uint32 = 0
-clcc_dir: uint32 = 0
-clcc_num: Array[32, uint8]
 want_hangup: uint32 = 0
 want_answer: uint32 = 0
 want_dial: uint32 = 0
@@ -192,6 +237,38 @@ want_power: int32 = -1
 want_mute: int32 = -1
 want_spk: int32 = -1
 want_pcm: int32 = -1
+want_air: int32 = -1
+want_down: uint32 = 0
+want_chld: int32 = -1               # AT+CHLD=<n> to send
+c_hung: uint32 = 0                  # the call was ended from here with AT+CHLD=1<n> (another waits)
+c_id: uint32 = 0                    # the call's number in the modem's list (0: not seen there yet)
+c_urc: uint32 = 0                   # the modem has reported this call by itself
+clcc_force: uint32 = 0              # the list is to be asked for although no call is known
+# a second call that waits while one is up
+w_on: uint32 = 0
+w_id: uint32 = 0
+w_num: Array[32, uint8]
+w_t0: uint64 = 0
+w_declined: uint32 = 0
+# the list as +CLCC gave it: voice calls only, three at most
+cl_n: uint32 = 0
+cl_id: Array[3, uint8]
+cl_dir: Array[3, uint8]
+cl_stat: Array[3, uint8]
+cl_num: Array[96, uint8]
+# a second line for the call log (the call that waited), given after the first
+ce2_on: uint32 = 0
+ce2_kind: uint32 = 0
+ce2_number: Array[32, uint8]
+ce2_began: uint64 = 0
+# commands that wait their turn, as text
+MQ_N: uint32 = 4
+MQ_LEN: uint32 = 64
+mq: Array[256, uint8]
+mq_n: uint32 = 0
+raw_q: Array[128, uint8]
+at_raw_out: Array[768, uint8]
+at_raw_n: uint32 = 0
 dtmf_q: Array[16, uint8]
 dtmf_n: uint32 = 0
 ussd_q: Array[40, uint8]
@@ -393,11 +470,15 @@ def _hash(s: Ptr[uint8]) -> uint32:
     return h
 
 
-# ---- the vendors' own commands (to be confirmed on the real module:
-# docs/phone.md, "What the real modem must confirm") --------------------------------
+# ---- the vendors' own commands: all of them are here (docs/phone.md 8 has
+# the manuals' sections; what the real module must confirm is listed there) -------
 # What ATI says names the vendor.
 def vq_detect():
     m_vendor = 0
+    if at_vendor != 0:
+        if at_vendor < 3:
+            m_vendor = at_vendor
+        return
     if _has(&m_model[0], "SIMCOM") != 0 or _has(&m_model[0], "SIM7") != 0:
         m_vendor = 1
     elif _has(&m_model[0], "Quectel") != 0 or _has(&m_model[0], "EG25") != 0 or _has(&m_model[0], "EC25") != 0:
@@ -407,9 +488,9 @@ def vq_detect():
 # The query for the IMS (VoLTE) registration, or 0; vq_ims_line() reads its answer.
 def vq_ims_cmd() -> Ptr[uint8]:
     if m_vendor == 1:
-        return "AT+CIREG?"                  # TS 27.007 8.71; SIMCom's manual lists it
+        return "AT+CIREG?"                  # TS 27.007 8.71; not in the SIM7600 manual at hand
     if m_vendor == 2:
-        return "AT+QCFG=\"ims\""
+        return "AT+QCFG=\"ims\""            # Quectel's QCFG manual: +QCFG: "ims",<setting>,<VoLTE capable now>
     return cast[Ptr[uint8]](0)
 
 
@@ -423,6 +504,92 @@ def vq_ims_line(s: Ptr[uint8]) -> uint32:
     return 0
 
 
+vq_buf: Array[48, uint8]
+
+
+def vq_urcport() -> Ptr[uint8]:
+    if at_urcport[0] == 0:
+        return "uart1"
+    return &at_urcport[0]
+
+
+# The vendor's part of the set-up, after the common one: command k's text,
+# "" for one that is not needed this time, 0 after the last.  Quectel (its
+# AT commands manual V2.0): which port unsolicited lines come out of is
+# asked (2.25; the setting is kept by the modem, so it is written only when
+# it is another), the signal and a full message store reported by
+# themselves (4.3: not kept, so said at every start), a call's changes
+# reported (7.23), the digital audio interface and the carrier profiles read
+# for /phone/status (12.7, 4.4.1), low power mode as the caller wants it
+# (13.5).  SIMCom: the signal reported when it changes (its manual 3.2.9).
+def vq_init(k: uint32) -> Ptr[uint8]:
+    if m_vendor == 2:
+        if k == 0:
+            q_urcport = 0
+            return "AT+QURCCFG=\"urcport\""
+        if k == 1:
+            if q_urcport != 0:
+                return ""
+            o: Array[1, uint32]
+            o[0] = 0
+            _put(&vq_buf[0], &o[0], 48, "AT+QURCCFG=\"urcport\",\"")
+            _put(&vq_buf[0], &o[0], 48, vq_urcport())
+            _put(&vq_buf[0], &o[0], 48, "\"")
+            return &vq_buf[0]
+        if k == 2:
+            return "AT+QINDCFG=\"csq\",1"
+        if k == 3:
+            return "AT+QINDCFG=\"smsfull\",1"
+        if k == 4:
+            return "AT^DSCI=1"
+        if k == 5:
+            m_pcm[0] = 0
+            return "AT+QDAI?"
+        if k == 6:
+            m_profile[0] = 0
+            return "AT+QMBNCFG=\"List\""
+        if k == 7:
+            if at_sleep != 0:
+                return "AT+QSCLK=1"
+            return "AT+QSCLK=0"
+    elif m_vendor == 1:
+        if k == 0:
+            return "AT+AUTOCSQ=1,1"
+    return cast[Ptr[uint8]](0)
+
+
+# ... command k got the result r.
+def vq_init_done(k: uint32, r: uint32):
+    if r != R_OK:
+        return
+    if m_vendor == 2:
+        if k == 2:
+            urc_status = 1
+        elif k == 4:
+            urc_call = 1
+    elif m_vendor == 1 and k == 0:
+        urc_status = 1
+
+
+# The network's time: Quectel's AT+QLTS=1 gives UTC as the network last
+# said it, counted on (its manual 6.8); the others' clock, which the
+# network sets where the modem lets it (AT+CCLK?, local time and zone).
+def vq_time_cmd() -> Ptr[uint8]:
+    if m_vendor == 2:
+        return "AT+QLTS=1"
+    return "AT+CCLK?"
+
+
+# The command that powers the module down, or 0 (Quectel's manual 13.1: OK,
+# then POWERED DOWN, within 65 s; SIMCom's 3.2.12).
+def vq_down_cmd() -> Ptr[uint8]:
+    if m_vendor == 2:
+        return "AT+QPOWD=1"
+    if m_vendor == 1:
+        return "AT+CPOF"
+    return cast[Ptr[uint8]](0)
+
+
 # Sent when a call connects (1) and when it has ended (0): SIMCom's switch
 # for PCM over its USB audio function (its USB audio application note;
 # whether the PCM pins want it too is to be tried).  0: nothing to send.
@@ -434,8 +601,9 @@ def vq_pcm_cmd(on: uint32) -> Ptr[uint8]:
     return cast[Ptr[uint8]](0)
 
 
-# The speaker (1) or the earpiece / headset (0) at the modem's own analogue
-# audio, where it has any.
+# The speaker (1) or the earpiece (0): which of the modem's own sets of echo
+# canceller and gains is used (Quectel's manual 12.6: 0 handset, 2 speaker;
+# SIMCom's audio application note).
 def vq_speaker_cmd(on: uint32) -> Ptr[uint8]:
     if m_vendor == 1:
         if on != 0:
@@ -443,9 +611,31 @@ def vq_speaker_cmd(on: uint32) -> Ptr[uint8]:
         return "AT+CSDVC=1"
     if m_vendor == 2:
         if on != 0:
-            return "AT+QAUDMOD=1"
+            return "AT+QAUDMOD=2"
         return "AT+QAUDMOD=0"
     return cast[Ptr[uint8]](0)
+
+
+# A lines of the vendor's own that says something: 1 when s was one.
+def vq_line(s: Ptr[uint8]) -> uint32:
+    if _pre(s, "+QURCCFG:") != 0:
+        t: Array[12, uint8]
+        _fld(s, 1, &t[0], 12)
+        q_urcport = _eq(&t[0], vq_urcport()) | _eq(&t[0], "all")
+        return 1
+    if _pre(s, "+QDAI:") != 0:
+        i: uint32 = 0
+        while s[i] != 0 and s[i] != 58:
+            i = i + 1
+        while s[i] == 58 or s[i] == 32:
+            i = i + 1
+        _cpy(&m_pcm[0], &s[i], 32)
+        return 1
+    if _pre(s, "+QMBNCFG:") != 0:
+        if _fnum(s, 2, 0) == 1:
+            _fld(s, 4, &m_profile[0], 40)
+        return 1
+    return 0
 
 
 # ---- sending ---------------------------------------------------------------------
@@ -533,6 +723,13 @@ def _call_end(why: Ptr[uint8]):
     c_ta = 0
     c_mute = 0
     c_spk = 0
+    c_id = 0
+    c_urc = 0
+    c_hung = 0
+    want_chld = -1
+    if w_on != 0:
+        clcc_force = 1                      # the call that waited: what became of it
+        clcc_at = at_now
     want_hangup = 0
     want_answer = 0
     want_dial = 0
@@ -554,31 +751,99 @@ def _call_begin(dir: uint32, num: Ptr[uint8], s: uint32):
     _call_set(s)
 
 
+def _clcc_ms() -> uint64:
+    if c_urc != 0:
+        return cast[uint64](at_clcc_slow_ms)
+    return cast[uint64](at_clcc_ms)
+
+
+# The call that waited is gone without having become the call: its line
+# for the log (missed, or declined).
+def _wait_end():
+    if w_on == 0:
+        return
+    ce2_on = 1
+    ce2_kind = 2
+    if w_declined != 0:
+        ce2_kind = 3
+    _cpy(&ce2_number[0], &w_num[0], 32)
+    ce2_began = w_t0
+    w_on = 0
+    w_id = 0
+    w_declined = 0
+    _ev(AT_EV_CALL)
+
+
+# The list of calls has come (cl_*: the voice calls).  One of them is the
+# call; one that waits beside it (+CLCC's state 5) is the waiting call.
 def _clcc_done():
-    if clcc_seen == 0:
+    m: int32 = -1
+    w: int32 = -1
+    i: uint32 = 0
+    while i < cl_n:
+        if cl_stat[i] == 5:
+            if w < 0:
+                w = cast[int32](i)
+        elif m < 0 or (cl_stat[i] == 0 and cl_stat[m] != 0):
+            m = cast[int32](i)
+        i = i + 1
+    if m < 0 and w >= 0:
+        m = w                               # nothing else is up: it is the call
+        w = -1
+    if m < 0:
+        _wait_end()
         if c_state == AT_C_IDLE:
             return
         if (c_state == AT_C_DIALING or c_state == AT_C_ALERTING) and at_now - c_t0 < 3000:
             return                          # the list may not have the new call yet
         if c_state == AT_C_RINGING:
             _call_end("missed")
+        elif c_hung != 0:
+            _call_end("hung up")
         else:
             _call_end("ended")
         return
+    st: uint32 = cast[uint32](cl_stat[m])
     s: uint32 = AT_C_ACTIVE
-    if clcc_stat == 2:
+    if st == 2:
         s = AT_C_DIALING
-    elif clcc_stat == 3:
+    elif st == 3:
         s = AT_C_ALERTING
-    elif clcc_stat == 4 or clcc_stat == 5:
+    elif st == 4 or st == 5:
         s = AT_C_RINGING
+    elif st == 1:
+        s = AT_C_HELD
+    id: uint32 = cast[uint32](cl_id[m])
+    num: Ptr[uint8] = &cl_num[cast[uint32](m) * 32]
+    if c_state != AT_C_IDLE and c_id != 0 and id != c_id:
+        # the call we had is gone, and another is in its place
+        if c_hung != 0:
+            _call_end("hung up")
+        else:
+            _call_end("ended")
+    if w_on != 0 and w_id == id:
+        w_on = 0                            # the call that waited is the call now
+        w_declined = 0
+        clcc_force = 0
     if c_state == AT_C_IDLE:
-        _call_begin(clcc_dir, &clcc_num[0], s)      # a call nobody told us of (at the start, a RING lost)
-        return
-    if c_num[0] == 0 and clcc_num[0] != 0:
-        _cpy(&c_num[0], &clcc_num[0], 32)
-        _ev(AT_EV_CALL)
-    _call_set(s)
+        _call_begin(cast[uint32](cl_dir[m]), num, s)       # a call nobody told us of, or the one that waited
+        c_id = id
+    else:
+        c_id = id
+        if c_num[0] == 0 and num[0] != 0:
+            _cpy(&c_num[0], num, 32)
+            _ev(AT_EV_CALL)
+        _call_set(s)
+    if w >= 0:
+        if w_on == 0 or w_id != cast[uint32](cl_id[w]):
+            w_on = 1
+            w_id = cast[uint32](cl_id[w])
+            _cpy(&w_num[0], &cl_num[cast[uint32](w) * 32], 32)
+            w_t0 = at_now
+            w_declined = 0
+            _ev(AT_EV_CALL)
+    elif w_on != 0:
+        _wait_end()
 
 
 # ---- messages coming in --------------------------------------------------------------
@@ -839,15 +1104,115 @@ def _out_go():
 
 
 # ---- a line from the modem ------------------------------------------------------------------
+# Registered or not, from +CREG and +CEREG: either saying "registered" is
+# enough (a network with LTE and nothing else, and a modem that makes its
+# calls over it, may never register for circuit-switched service).
+def _reg_eff() -> uint32:
+    a: uint32 = m_creg
+    b: uint32 = m_cereg
+    if a == 1 or b == 1:
+        return 1
+    if a == 5 or b == 5:
+        return 5
+    if a == 2 or b == 2:
+        return 2
+    if a == 3 or b == 3:
+        return 3
+    if a == 99:
+        return b
+    if b == 99:
+        return a
+    return 0
+
+
 @noinline
-def _reg_set(v: uint32):
+def _reg_upd():
+    v: uint32 = _reg_eff()
     if v != m_reg:
         m_reg = v
+        # the operator, the signal and VoLTE at once, or why there is no
+        # service (the SIM): from the first question (a round may be half way)
+        poll_at = at_now
+        poll_i = 0
         if v != 1 and v != 5:
             m_oper[0] = 0
         else:
-            poll_at = at_now                # the operator and the signal at once
+            time_tries = 0
+            time_at = at_now + 2000
         _ev(AT_EV_STATUS)
+
+
+# The messages of the SIM are ready (SMS DONE): if the set-up's SMS commands
+# were refused before, the set-up once more; else the store is listed.
+def _sms_ready():
+    if sms_init_bad != 0:
+        need_init = 1                       # (when the set-up that is on its way has ended)
+    need_list = 1
+
+
+# +QLTS: "2026/12/14,16:30:05-28,0" (UTC as asked) or +CCLK:
+# "26/12/14,09:30:00-28" (local time): six numbers, then the zone in quarter
+# hours.  A clock nobody set (a year before 2024, or an empty string) is no
+# time.
+def _time_line(s: Ptr[uint8]):
+    v: Array[6, uint32]
+    i: uint32 = 0
+    while s[i] != 0 and s[i] != 34:
+        i = i + 1
+    k: uint32 = 0
+    while k < 6:
+        while s[i] != 0 and (s[i] < 48 or s[i] > 57):
+            i = i + 1
+        if s[i] == 0:
+            return
+        n: uint32 = 0
+        while s[i] >= 48 and s[i] <= 57:
+            n = n * 10 + cast[uint32](s[i] - 48)
+            i = i + 1
+        v[k] = n
+        k = k + 1
+    tz: int32 = 0
+    if s[i] == 43 or s[i] == 45:
+        neg: uint32 = cast[uint32](s[i] == 45)
+        i = i + 1
+        while s[i] >= 48 and s[i] <= 57:
+            tz = tz * 10 + cast[int32](s[i] - 48)
+            i = i + 1
+        if neg != 0:
+            tz = 0 - tz
+    y: uint32 = v[0]
+    if y < 100:
+        y = y + 2000
+    if y < 2024 or y > 2099 or v[1] < 1 or v[1] > 12 or v[2] < 1 or v[2] > 31 or v[3] > 23 or v[4] > 59 or v[5] > 60:
+        return
+    # days since 1970-01-01 (the civil calendar's arithmetic)
+    mo: uint32 = v[1]
+    if mo <= 2:
+        y = y - 1
+        mo = mo + 9
+    else:
+        mo = mo - 3
+    era: uint32 = y / 400
+    yoe: uint32 = y - era * 400
+    doy: uint32 = (153 * mo + 2) / 5 + v[2] - 1
+    doe: uint32 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    days: uint64 = cast[uint64](era) * 146097 + cast[uint64](doe) - 719468
+    t: int64 = cast[int64](days * 86400 + cast[uint64](v[3] * 3600 + v[4] * 60 + v[5]))
+    if s[1] == 67:
+        t = t - cast[int64](tz) * 900       # +CCLK: local time
+    at_time = cast[uint64](t)
+    at_time_tz = tz
+    time_got = 1
+    _ev(AT_EV_TIME)
+
+
+@noinline
+def _raw_add(t: Ptr[uint8]):
+    o: Array[1, uint32]
+    o[0] = at_raw_n
+    _put(&at_raw_out[0], &o[0], 768, t)
+    _put(&at_raw_out[0], &o[0], 768, "\n")
+    at_raw_n = o[0]
 
 
 @noinline
@@ -871,6 +1236,10 @@ def _final(r: uint32):
                 _sim_set(2)
             elif m_sim == 0:
                 _sim_set(2)
+        if r != R_OK and (init_i == INIT_CMGF or init_i == INIT_CNMI):
+            sms_init_bad = 1
+        if init_i >= INIT_N:
+            vq_init_done(init_i - INIT_N, r)
         init_i = init_i + 1
     elif c == C_CPIN:
         if r != R_OK and cmd_err == 10:
@@ -881,10 +1250,48 @@ def _final(r: uint32):
     elif c == C_IMS:
         if r != R_OK:
             no_ims = 1
+    elif c == C_CEREG:
+        if r != R_OK:
+            no_cereg = 1
+    elif c == C_TIME:
+        if r != R_OK:
+            no_time = 1
+        elif time_got == 0:
+            time_tries = time_tries + 1     # the network has not said yet: asked again
+            time_at = at_now + 10000
+    elif c == C_CHLD:
+        clcc_force = 1
+        clcc_at = at_now
+    elif c == C_AIR:
+        if r == R_OK:
+            m_air = cast[uint32](want_air)
+            if m_air != 0:
+                _call_end("airplane mode")
+                m_creg = 0
+                m_cereg = 0
+                _reg_upd()
+            else:
+                poll_at = at_now
+            _ev(AT_EV_STATUS)
+        want_air = -1
+    elif c == C_DOWN:
+        want_down = 0
+        if r == R_OK:
+            _call_end("power off")
+            m_state = AT_M_DOWN
+            down_t = at_now
+            m_creg = 99
+            m_cereg = 99
+            m_reg = 0
+            m_oper[0] = 0
+            m_csq = 99
+            _ev(AT_EV_STATUS)
+    elif c == C_RAW:
+        _ev(AT_EV_RAW)
     elif c == C_CLCC:
         # (the next one this long after the answer, not after the question:
         # with a slow modem the list would otherwise be all that is asked)
-        clcc_at = at_now + cast[uint64](at_clcc_ms)
+        clcc_at = at_now + _clcc_ms()
         if r == R_OK:
             _clcc_done()
     elif c == C_DIAL:
@@ -933,6 +1340,9 @@ def _final(r: uint32):
             _in_pop()
     elif c == C_CMGD:
         _del_drop(del_cur)
+        if m_full != 0:
+            m_full = 0                      # a place is free again
+            _ev(AT_EV_STATUS)
     elif c == C_CMGL:
         if del_unsure != 0:
             # what the list did not show with the PDU we know is gone from
@@ -944,7 +1354,10 @@ def _final(r: uint32):
                     _del_drop(cast[uint32](del_q[k]))
                 k = k - 1
         elif r != R_OK and m_sim == 1:
-            need_list = 1
+            # refused (the SIM's messages are not ready yet): later, not at
+            # once and for ever; SMS DONE asks for it too
+            if relist_at == 0:
+                relist_at = at_now + 5000
     elif c == C_CMGS:
         if r == R_OK:
             if out_k >= out_parts:
@@ -961,6 +1374,8 @@ def _final(r: uint32):
             if want_power == 0:
                 m_state = AT_M_OFF
                 _call_end("power off")
+                m_creg = 99
+                m_cereg = 99
                 m_reg = 0
                 m_oper[0] = 0
                 m_csq = 99
@@ -973,6 +1388,8 @@ def _final(r: uint32):
 
 def _line():
     s: Ptr[uint8] = &ln[0]
+    if cmd == C_RAW:
+        _raw_add(s)                         # (and it is taken for what it is all the same)
     # a PDU that the line before announced
     if want_pdu != 0:
         hexok: uint32 = cast[uint32](lnn >= 2 * (pdu_len + 1) and lnn <= 2 * (pdu_len + 13) and (lnn & 1) == 0)
@@ -1053,11 +1470,28 @@ def _line():
                 _ev(AT_EV_CALL)
         return
     if _pre(s, "+CLCC:") != 0:
-        if _fnum(s, 3, 0) == 0 and clcc_seen == 0:
-            clcc_seen = 1
-            clcc_dir = cast[uint32](_fnum(s, 1, 0))
-            clcc_stat = cast[uint32](_fnum(s, 2, 0))
-            _fld(s, 5, &clcc_num[0], 32)
+        if cmd != C_CLCC:
+            clcc_force = 1                  # unsolicited, or late: the list is asked for
+            clcc_at = at_now
+        elif _fnum(s, 3, 0) == 0 and cl_n < 3:
+            # (a line whose mode is not 0 is no voice call: Quectel lists
+            # the LTE data connection as "+CLCC: 1,0,0,1,0,"",128")
+            cl_id[cl_n] = cast[uint8](_fnum(s, 0, 0))
+            cl_dir[cl_n] = cast[uint8](_fnum(s, 1, 0))
+            cl_stat[cl_n] = cast[uint8](_fnum(s, 2, 0))
+            _fld(s, 5, &cl_num[cl_n * 32], 32)
+            cl_n = cl_n + 1
+        return
+    if _pre(s, "^DSCI:") != 0 or _pre(s, "+QIND: \"ccinfo\"") != 0 or _pre(s, "+CCWA:") != 0:
+        # the modem says that a call changed (Quectel's manual 7.23, 4.3; a
+        # call that waits: TS 27.007 +CCWA): what the calls are now is asked
+        # of the list, which is the one place that says it for every modem
+        if s[0] == 94 and _fnum(s, 3, 0) != 0:
+            return                          # ^DSCI's type 1: the data connection, no call
+        clcc_force = 1
+        clcc_at = at_now
+        if c_state != AT_C_IDLE and s[1] != 67:
+            c_urc = 1
         return
     if _pre(s, "VOICE CALL: BEGIN") != 0:
         if c_state != AT_C_IDLE:
@@ -1108,10 +1542,59 @@ def _line():
         st: int32 = _fnum(s, 0, 99)
         if cmd == C_CREG and _fld(s, 1, &t[0], 8) != 0:
             st = _fnum(s, 1, 99)
-        _reg_set(cast[uint32](st))
+        m_creg = cast[uint32](st)
+        _reg_upd()
         return
-    if _pre(s, "+CEREG:") != 0 or _pre(s, "+CGREG:") != 0:
-        return                              # (which of the three says "registered" on LTE alone: docs/phone.md)
+    if _pre(s, "+CEREG:") != 0:
+        t3: Array[8, uint8]
+        st3: int32 = _fnum(s, 0, 99)
+        if cmd == C_CEREG and _fld(s, 1, &t3[0], 8) != 0:
+            st3 = _fnum(s, 1, 99)
+        if st3 == 4:
+            st3 = 99                        # "unknown"
+        m_cereg = cast[uint32](st3)
+        _reg_upd()
+        return
+    if _pre(s, "+CGREG:") != 0:
+        return
+    if _pre(s, "+QIND:") != 0:
+        if _has(s, "\"csq\"") != 0:
+            q2: uint32 = cast[uint32](_fnum(s, 1, 99))
+            if q2 != m_csq:
+                m_csq = q2
+                _ev(AT_EV_STATUS)
+        elif _has(s, "\"smsfull\"") != 0:
+            if m_full == 0:
+                m_full = 1
+                _ev(AT_EV_STATUS)
+            need_list = 1
+        elif _has(s, "SMS DONE") != 0:
+            _sms_ready()
+        return                              # (PB DONE, "act", ...: known, nothing to do)
+    if _eq(s, "SMS DONE") != 0:
+        _sms_ready()
+        return
+    if _eq(s, "+SMS FULL") != 0:
+        if m_full == 0:
+            m_full = 1
+            _ev(AT_EV_STATUS)
+        need_list = 1
+        return
+    if _pre(s, "+QSIMSTAT:") != 0:
+        # Quectel's manual 5.11: +QSIMSTAT: <enable>,<inserted>
+        ins: int32 = _fnum(s, 1, 2)
+        if ins == 0:
+            _sim_set(2)
+        elif ins == 1 and m_sim == 2:
+            poll_at = at_now                # +CPIN? says what it is now
+        return
+    if _pre(s, "+QLTS:") != 0 or _pre(s, "+CCLK:") != 0:
+        _time_line(s)
+        return
+    if _eq(s, "PB DONE") != 0 or _pre(s, "+QUSIM:") != 0 or _pre(s, "+USIM:") != 0 or _pre(s, "+CTZV:") != 0 or _pre(s, "+CTZE:") != 0 or _pre(s, "+CGEV:") != 0:
+        return
+    if vq_line(s) != 0:
+        return
     if _pre(s, "+CSQ:") != 0:
         q: uint32 = cast[uint32](_fnum(s, 0, 99))
         if q != m_csq:
@@ -1159,8 +1642,8 @@ def _line():
     if _pre(s, "+CPIN:") != 0:
         if _has(s, "READY") != 0 and _has(s, "NOT") == 0:
             _sim_set(1)
-        elif _has(s, "PIN") != 0 or _has(s, "PUK") != 0:
-            _sim_set(3)
+        elif _has(&s[6], "PIN") != 0 or _has(&s[6], "PUK") != 0:
+            _sim_set(3)                     # (after the colon: "+CPIN: NOT READY" names no PIN)
         else:
             _sim_set(2)
         return
@@ -1176,9 +1659,14 @@ def _line():
     if _eq(s, "RDY") != 0 or _pre(s, "+CFUN:") != 0:
         # the modem restarted: whatever was asked gets no answer, and the
         # set-up is gone
+        if s[0] == 43 and (cmd == C_RAW or (boot_t != 0 and at_now - boot_t < 20000)):
+            return                          # "+CFUN: 1" after RDY is the same start (Quectel's manual 15.6)
+        if s[0] == 82:
+            boot_t = at_now + 1
         if m_state != AT_M_OFF or s[0] == 82:
             _call_end("modem restarted")
-            if m_state == AT_M_OFF or m_state == AT_M_ABSENT:
+            m_air = 0
+            if m_state == AT_M_OFF or m_state == AT_M_ABSENT or m_state == AT_M_DOWN:
                 m_state = AT_M_SYNC
                 sync_tries = 0
             # what it was asked before it restarted is forgotten; only the
@@ -1187,6 +1675,11 @@ def _line():
             _resync(1000)
         return
     if _eq(s, "POWERED DOWN") != 0 or _eq(s, "NORMAL POWER DOWN") != 0:
+        if m_state == AT_M_DOWN:
+            if down_t != 0:
+                down_t = 0
+                _ev(AT_EV_DOWN)             # as asked: its supply may go
+            return
         _call_end("modem off")
         m_state = AT_M_ABSENT
         cmd = C_NONE
@@ -1219,6 +1712,11 @@ def _line():
 
 
 # ---- what to send next ------------------------------------------------------------------------
+INIT_CMGF: uint32 = 8
+INIT_CNMI: uint32 = 10
+INIT_N: uint32 = 12                 # the common commands; the vendor's follow (vq_init)
+
+
 def _init_cmd(i: uint32) -> Ptr[uint8]:
     if i == 0:
         return "ATE0"
@@ -1233,14 +1731,26 @@ def _init_cmd(i: uint32) -> Ptr[uint8]:
     if i == 5:
         return "AT+CREG=1"
     if i == 6:
-        return "AT+COPS=3,0"
+        return "AT+CEREG=1"
     if i == 7:
-        return "AT+CMGF=0"
+        return "AT+COPS=3,0"
     if i == 8:
-        return "AT+CPMS=\"ME\",\"ME\",\"ME\""
+        return "AT+CMGF=0"
     if i == 9:
+        return "AT+CPMS=\"ME\",\"ME\",\"ME\""
+    if i == 10:
         return "AT+CNMI=2,1,0,0,0"
-    return cast[Ptr[uint8]](0)
+    if i == 11:
+        return "AT+CCWA=1"                  # a call that waits is said (+CCWA); nothing is asked of the network
+    return vq_init(i - INIT_N)
+
+
+def _poll_ms() -> uint64:
+    if at_poll_ms != 0:
+        return cast[uint64](at_poll_ms)
+    if urc_status != 0:
+        return cast[uint64](at_poll_slow_ms)
+    return cast[uint64](at_poll_fast_ms)
 
 
 def _next():
@@ -1270,7 +1780,15 @@ def _next():
         return
     if m_state == AT_M_INIT:
         t: Ptr[uint8] = _init_cmd(init_i)
+        while t != cast[Ptr[uint8]](0) and t[0] == 0:
+            init_i = init_i + 1             # one that is not needed this time
+            t = _init_cmd(init_i)
         if t != cast[Ptr[uint8]](0):
+            if init_i == 0:
+                urc_status = 0
+                urc_call = 0
+                sms_init_bad = 0
+                no_cereg = 0
             if init_i == 2:
                 m_model[0] = 0
                 init_ati = 0
@@ -1281,13 +1799,15 @@ def _next():
         poll_i = 0
         need_list = 1
         clcc_at = at_now
-        clcc_seen = 0
+        cl_n = 0
         _send(C_CLCC, "AT+CLCC", at_timeout_ms)       # a call that is up already
         _ev(AT_EV_STATUS)
         return
     if m_state == AT_M_OFF:
         if want_power == 1:
             _send(C_POWER, "AT+CFUN=1", 15000)
+        return
+    if m_state == AT_M_DOWN:
         return
     # ready
     if need_init != 0:
@@ -1310,6 +1830,12 @@ def _next():
         if c_state == AT_C_RINGING:
             _send(C_ANSWER, "ATA", 20000)
             return
+    if want_chld >= 0:
+        v: uint32 = cast[uint32](want_chld)
+        want_chld = -1
+        if c_state != AT_C_IDLE:
+            _send_num(C_CHLD, "AT+CHLD=", v, at_timeout_ms)
+            return
     if want_dial != 0:
         want_dial = 0
         b: Array[48, uint8]
@@ -1319,6 +1845,15 @@ def _next():
         _put(&b[0], &o[0], 48, &c_num[0])
         _put(&b[0], &o[0], 48, ";")
         _send(C_DIAL, &b[0], 30000)
+        return
+    if want_down != 0:
+        _send(C_DOWN, vq_down_cmd(), at_timeout_ms)
+        return
+    if want_air >= 0:
+        if want_air != 0:
+            _send(C_AIR, "AT+CFUN=4", 15000)
+        else:
+            _send(C_AIR, "AT+CFUN=1", 15000)
         return
     if want_pcm >= 0:
         p: Ptr[uint8] = cast[Ptr[uint8]](0)
@@ -1348,6 +1883,11 @@ def _next():
         _cpy(&d[0], "AT+VTS=", 12)
         d[7] = dtmf_q[0]
         d[8] = 0
+        if m_vendor == 2:
+            d[7] = 34                       # Quectel's manual 12.4: the key as a string
+            d[8] = dtmf_q[0]
+            d[9] = 34
+            d[10] = 0
         k: uint32 = 1
         while k < dtmf_n:
             dtmf_q[k - 1] = dtmf_q[k]
@@ -1377,10 +1917,25 @@ def _next():
         ussd_q[0] = 0
         _send(C_MISC, &b3[0], at_timeout_ms)
         return
-    if c_state != AT_C_IDLE and at_now >= clcc_at:
-        clcc_at = at_now + cast[uint64](at_clcc_ms)
-        clcc_seen = 0
+    if (c_state != AT_C_IDLE or clcc_force != 0) and at_now >= clcc_at:
+        clcc_at = at_now + _clcc_ms()
+        clcc_force = 0
+        cl_n = 0
         _send(C_CLCC, "AT+CLCC", at_timeout_ms)
+        return
+    if mq_n != 0:
+        _send(C_QUEUED, &mq[0], 15000)
+        k4: uint32 = MQ_LEN
+        while k4 < MQ_N * MQ_LEN:
+            mq[k4 - MQ_LEN] = mq[k4]
+            k4 = k4 + 1
+        mq_n = mq_n - 1
+        return
+    if raw_q[0] != 0:
+        at_raw_n = 0
+        at_raw_out[0] = 0
+        _send(C_RAW, &raw_q[0], 10000)
+        raw_q[0] = 0
         return
     # messages: what is in the caller's hands is removed first
     if del_unsure != 0:
@@ -1421,32 +1976,39 @@ def _next():
     if out_on != 0:
         _out_go()
         return
+    if at_want_time != 0 and time_got == 0 and no_time == 0 and time_tries < 30 and (m_reg == 1 or m_reg == 5) and at_now >= time_at:
+        time_at = at_now + 10000
+        _send(C_TIME, vq_time_cmd(), at_timeout_ms)
+        return
     if at_now >= poll_at:
-        while poll_i < 6:
+        while poll_i < 7:
             pi: uint32 = poll_i
             poll_i = poll_i + 1
-            if pi == 0:
+            if pi == 0 and m_air == 0:
                 _send(C_CSQ, "AT+CSQ", at_timeout_ms)
                 return
             if pi == 1:
                 _send(C_CREG, "AT+CREG?", at_timeout_ms)
                 return
-            if pi == 2 and (m_reg == 1 or m_reg == 5):
+            if pi == 2 and no_cereg == 0:
+                _send(C_CEREG, "AT+CEREG?", at_timeout_ms)
+                return
+            if pi == 3 and (m_reg == 1 or m_reg == 5):
                 _send(C_COPS, "AT+COPS?", 30000)
                 return
-            if pi == 3 and no_cbc == 0:
+            if pi == 4 and no_cbc == 0:
                 _send(C_CBC, "AT+CBC", at_timeout_ms)
                 return
-            if pi == 4 and no_ims == 0:
+            if pi == 5 and no_ims == 0:
                 q: Ptr[uint8] = vq_ims_cmd()
                 if q != cast[Ptr[uint8]](0):
                     _send(C_IMS, q, at_timeout_ms)
                     return
-            if pi == 5 and m_sim != 1:
-                _send(C_CPIN, "AT+CPIN?", at_timeout_ms)
+            if pi == 6 and (m_sim != 1 or (m_reg != 1 and m_reg != 5)):
+                _send(C_CPIN, "AT+CPIN?", at_timeout_ms)    # (no service: is the SIM still there)
                 return
         poll_i = 0
-        poll_at = at_now + cast[uint64](at_poll_ms)
+        poll_at = at_now + _poll_ms()
 
 
 def _timeout():
@@ -1472,6 +2034,13 @@ def _timeout():
         _out_fail("no answer from the modem", 0)
     elif c == C_POWER:
         want_power = -1
+    elif c == C_AIR:
+        want_air = -1
+    elif c == C_DOWN:
+        want_down = 0
+    elif c == C_RAW:
+        _raw_add("(no answer)")
+        _ev(AT_EV_RAW)
     elif c == C_HANGUP or c == C_HANGUP2:
         want_hangup = 1                     # asked again when the line is back
     _resync(0)
@@ -1544,13 +2113,26 @@ def at_step(now: uint64) -> uint32:
                 _line()
             lnn = 0
             continue
+        if ce2_on != 0:
+            # the call that waited: its line for the log, after the other's
+            ce2_on = 0
+            ce_kind = ce2_kind
+            ce_secs = 0
+            ce_began = ce2_began
+            _cpy(&ce_number[0], &ce2_number[0], 32)
+            _ev(AT_EV_CALLEND)
+            continue
+        if m_state == AT_M_DOWN and down_t != 0 and now - down_t >= 65000:
+            down_t = 0                      # it never said POWERED DOWN: its time is over all the same
+            _ev(AT_EV_DOWN)
+            continue
         if cmd != C_NONE:
             if now - cmd_t0 >= cast[uint64](cmd_to):
                 _timeout()
                 continue
             return 0
         _next()
-        if ev_pend == 0:
+        if ev_pend == 0 and ce2_on == 0:
             return 0
 
 
@@ -1568,14 +2150,19 @@ def at_wait(now: uint64) -> uint32:
             t = sync_last + cast[uint64](at_timeout_ms)
     elif m_state == AT_M_ABSENT or m_state == AT_M_SYNC:
         t = sync_at
-    elif m_state == AT_M_INIT or need_init != 0 or want_hangup != 0 or want_answer != 0 or want_dial != 0 or want_power >= 0 or del_n != 0 or in_n != 0 or asm_on != 0 or out_on != 0 or want_mute >= 0 or want_spk >= 0 or want_pcm >= 0 or dtmf_n != 0 or ussd_q[0] != 0 or pin_q[0] != 0 or need_list != 0:
+    elif m_state == AT_M_DOWN:
+        if down_t != 0:
+            t = down_t + 65000
+    elif m_state == AT_M_INIT or need_init != 0 or want_hangup != 0 or want_answer != 0 or want_dial != 0 or want_power >= 0 or want_chld >= 0 or want_air >= 0 or want_down != 0 or mq_n != 0 or raw_q[0] != 0 or del_n != 0 or in_n != 0 or asm_on != 0 or out_on != 0 or want_mute >= 0 or want_spk >= 0 or want_pcm >= 0 or dtmf_n != 0 or ussd_q[0] != 0 or pin_q[0] != 0 or need_list != 0:
         t = now
     elif m_state == AT_M_READY:
         t = poll_at
         if relist_at != 0 and relist_at < t:
             t = relist_at
-        if c_state != AT_C_IDLE and clcc_at < t:
+        if (c_state != AT_C_IDLE or clcc_force != 0) and clcc_at < t:
             t = clcc_at
+        if at_want_time != 0 and time_got == 0 and no_time == 0 and time_tries < 30 and (m_reg == 1 or m_reg == 5) and time_at < t:
+            t = time_at
         i: uint32 = 0
         while i < PT_MAX:
             if pt_used[i] != 0 and pt_t[i] + cast[uint64](at_concat_ms) < t:
@@ -1586,6 +2173,19 @@ def at_wait(now: uint64) -> uint32:
     return cast[uint32](t - now)
 
 
+# How long the modem may be left alone (ms): 0 while a command is on its
+# way, a call is up or anything waits to be done; for a caller that lets
+# the modem sleep between times.
+def at_idle(now: uint64) -> uint32:
+    if cmd != C_NONE or c_state != AT_C_IDLE or m_state != AT_M_READY:
+        return 0
+    return at_wait(now)
+
+
+def at_modem() -> uint32:
+    return m_state
+
+
 @noinline
 def _fail(why: Ptr[uint8]) -> int32:
     _cpy(&at_err[0], why, 64)
@@ -1593,7 +2193,7 @@ def _fail(why: Ptr[uint8]) -> int32:
 
 
 def _usable() -> int32:
-    if m_state == AT_M_OFF:
+    if m_state == AT_M_OFF or m_state == AT_M_DOWN:
         return _fail("the modem is off (power on)")
     if m_state != AT_M_READY:
         return _fail("the modem is not ready")
@@ -1627,32 +2227,164 @@ def at_dial(n: Ptr[uint8]) -> int32:
     return 0
 
 
+# Take the call that rings; or, with a call up and another waiting, end the
+# one and take the other (AT+CHLD=1: this side holds no call).
 def at_answer() -> int32:
+    if w_on != 0 and c_state != AT_C_IDLE and c_state != AT_C_RINGING:
+        want_chld = 1
+        return 0
     if c_state != AT_C_RINGING:
         return _fail("no call is ringing")
     want_answer = 1
     return 0
 
 
+# End the call.  With another waiting, only the call that is up is ended
+# (AT+CHLD=1<its number in the list>): the other rings on.
 def at_hangup() -> int32:
     if c_state == AT_C_IDLE:
         return _fail("no call")
-    want_hangup = 1
     want_dial = 0
+    if w_on != 0 and c_id != 0 and c_state != AT_C_RINGING:
+        want_chld = cast[int32](10 + c_id)
+        c_hung = 1
+        return 0
+    want_hangup = 1
     return 0
 
 
+# Send away the call that waits (AT+CHLD=0), or the one that rings.
+def at_decline() -> int32:
+    if w_on != 0 and c_state != AT_C_IDLE:
+        want_chld = 0
+        w_declined = 1
+        return 0
+    if c_state == AT_C_RINGING:
+        return at_hangup()
+    return _fail("no call is ringing")
+
+
+# on: 1 when the caller should now switch the modem's supply on and pulse
+# its reset line (it was powered down, or does not answer); 0 when a
+# command does it.  off: the vendor's power-down command where there is one
+# (AT_EV_DOWN follows: then the supply may go), else the radio off.
 def at_power(on: uint32) -> int32:
     if on != 0:
-        if m_state == AT_M_ABSENT:
+        if m_state == AT_M_ABSENT or m_state == AT_M_DOWN:
             sync_tries = 0
-            sync_at = at_now
+            sync_at = at_now + 300
+            sync_ok = 0
+            sync_out = 0
+            down_t = 0
             m_state = AT_M_SYNC
+            _ev(AT_EV_STATUS)
+            return 1
         want_power = 1
         return 0
     if m_state != AT_M_READY and m_state != AT_M_OFF:
         return _fail("the modem is not ready")
+    if m_state == AT_M_READY and vq_down_cmd() != cast[Ptr[uint8]](0):
+        want_down = 1
+        return 0
     want_power = 0
+    return 0
+
+
+# Airplane mode: the radio off and on (AT+CFUN=4, =1), the modem and its SIM awake.
+def at_airplane(on: uint32) -> int32:
+    if _usable() < 0:
+        return -1
+    want_air = cast[int32](on)
+    return 0
+
+
+def _mq_room(n: uint32) -> int32:
+    if _usable() < 0:
+        return -1
+    if mq_n + n > MQ_N:
+        return _fail("too many commands at once")
+    return 0
+
+
+@noinline
+def _mq_put(a: Ptr[uint8], b: Ptr[uint8], c: Ptr[uint8]):
+    o: Array[1, uint32]
+    o[0] = 0
+    d: Ptr[uint8] = &mq[mq_n * MQ_LEN]
+    _put(d, &o[0], MQ_LEN, a)
+    _put(d, &o[0], MQ_LEN, b)
+    _put(d, &o[0], MQ_LEN, c)
+    mq_n = mq_n + 1
+
+
+# The loudness of the other side at the modem, 0..5 (AT+CLVL).
+def at_volume(n: uint32) -> int32:
+    if n > 5:
+        return _fail("volume 0..5")
+    if _mq_room(1) < 0:
+        return -1
+    t: Array[2, uint8]
+    t[0] = cast[uint8](48 + n)
+    t[1] = 0
+    _mq_put("AT+CLVL=", &t[0], "")
+    return 0
+
+
+# The modem restarts (AT+CFUN=1,1): it says RDY and is set up again.
+def at_restart() -> int32:
+    if _mq_room(1) < 0:
+        return -1
+    _mq_put("AT+CFUN=1,1", "", "")
+    return 0
+
+
+# VoLTE: 1 on, 2 off, 0 as the carrier profile says (Quectel's
+# AT+QCFG="ims",<n>: kept by the modem, in force after its restart).
+def at_ims(mode: uint32) -> int32:
+    if m_vendor != 2:
+        return _fail("this modem has no such setting")
+    if _mq_room(1) < 0:
+        return -1
+    t: Array[2, uint8]
+    t[0] = cast[uint8](48 + mode)
+    t[1] = 0
+    _mq_put("AT+QCFG=\"ims\",", &t[0], "")
+    no_ims = 0
+    return 0
+
+
+# The carrier profile (Quectel's MBN files, AT+QMBNCFG): "auto" lets the
+# modem choose by the SIM; a name selects that one.  In force after the
+# modem's restart.
+def at_profile(name: Ptr[uint8]) -> int32:
+    if m_vendor != 2:
+        return _fail("this modem has no carrier profiles")
+    n: uint32 = _len(name)
+    if n == 0 or n > 38 or _has(name, "\"") != 0:
+        return _fail("not a profile's name")
+    if _eq(name, "auto") != 0:
+        if _mq_room(1) < 0:
+            return -1
+        _mq_put("AT+QMBNCFG=\"AutoSel\",1", "", "")
+        return 0
+    if _mq_room(3) < 0:
+        return -1
+    _mq_put("AT+QMBNCFG=\"AutoSel\",0", "", "")
+    _mq_put("AT+QMBNCFG=\"Deactivate\"", "", "")
+    _mq_put("AT+QMBNCFG=\"Select\",\"", name, "\"")
+    return 0
+
+
+# Any AT command, its answer in at_raw_out when AT_EV_RAW comes: for the
+# first days with a new modem.  One at a time.
+def at_raw(c: Ptr[uint8]) -> int32:
+    if _usable() < 0:
+        return -1
+    if (c[0] != 65 and c[0] != 97) or (c[1] != 84 and c[1] != 116) or _len(c) > 120:
+        return _fail("an AT command, 120 characters at most")
+    if raw_q[0] != 0 or cmd == C_RAW:
+        return _fail("the last one has no answer yet")
+    _cpy(&raw_q[0], c, 128)
     return 0
 
 
@@ -1755,7 +2487,7 @@ def at_status(b: Ptr[uint8], cap: uint32) -> uint32:
     _put(b, &o[0], cap, "modem ")
     if m_state == AT_M_READY:
         _put(b, &o[0], cap, "ready")
-    elif m_state == AT_M_OFF:
+    elif m_state == AT_M_OFF or m_state == AT_M_DOWN:
         _put(b, &o[0], cap, "off")
     elif m_state == AT_M_ABSENT:
         _put(b, &o[0], cap, "absent")
@@ -1821,6 +2553,27 @@ def at_status(b: Ptr[uint8], cap: uint32) -> uint32:
             _put(b, &o[0], cap, " mV")
         else:
             _put(b, &o[0], cap, "-")
+    _put(b, &o[0], cap, "\nairplane ")
+    if m_air != 0:
+        _put(b, &o[0], cap, "on")
+    else:
+        _put(b, &o[0], cap, "off")
+    _put(b, &o[0], cap, "\nstore ")
+    if m_full != 0:
+        _put(b, &o[0], cap, "full")
+    else:
+        _put(b, &o[0], cap, "ok")
+    if m_vendor == 2:
+        _put(b, &o[0], cap, "\nprofile ")
+        if m_profile[0] != 0:
+            _put(b, &o[0], cap, &m_profile[0])
+        else:
+            _put(b, &o[0], cap, "-")
+        _put(b, &o[0], cap, "\npcm ")
+        if m_pcm[0] != 0:
+            _put(b, &o[0], cap, &m_pcm[0])
+        else:
+            _put(b, &o[0], cap, "-")
     _put(b, &o[0], cap, "\n")
     return o[0]
 
@@ -1834,7 +2587,18 @@ def at_call_state() -> Ptr[uint8]:
         return "ringing"
     if c_state == AT_C_ACTIVE:
         return "active"
+    if c_state == AT_C_HELD:
+        return "held"
     return "idle"
+
+
+# The number of the call that waits beside the call ("-": withheld), or "" when none does.
+def at_call_waiting() -> Ptr[uint8]:
+    if w_on == 0:
+        return ""
+    if w_num[0] == 0:
+        return "-"
+    return &w_num[0]
 
 
 def at_call_number() -> Ptr[uint8]:
@@ -1872,6 +2636,12 @@ def at_call(b: Ptr[uint8], cap: uint32, now: uint64) -> uint32:
             _put(b, &o[0], cap, "on")
         else:
             _put(b, &o[0], cap, "off")
+        if w_on != 0:
+            _put(b, &o[0], cap, "\nwaiting ")
+            if w_num[0] != 0:
+                _put(b, &o[0], cap, &w_num[0])
+            else:
+                _put(b, &o[0], cap, "-")
     elif c_last[0] != 0:
         _put(b, &o[0], cap, "\nlast ")
         _put(b, &o[0], cap, &c_last[0])
