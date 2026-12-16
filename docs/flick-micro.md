@@ -698,17 +698,23 @@ without `-a` (since 2026-12-12); there is no switch to show them:
   round button with a chevron, as in Audiobooks and Messages (section 1a),
   and the menu button shows that it is pressed.
 
-**The editor** edits one file at a time. Its toolbar holds the file's name
-(yellow, with a `*`, while there are unsaved changes; a message for a few
-moments after an action) and five buttons: Paste, Sel (a selection begins at
-the cursor, for the arrow keys), Find, `#` (line numbers), Save; while text
-is selected Copy, Cut, Paste, All, Done.
+**The editor** edits one file at a time. Its toolbar, 40 pixels tall,
+holds the file's name (yellow, with a `*`, while there are unsaved
+changes), under it the text's size in bytes (a message for a few moments
+after an action), and five buttons of 38 x 32 pixels: Paste, Sel (a
+selection begins at the cursor, for the arrow keys), Find, `#` (line
+numbers), Save; while text is selected Copy, Cut, Paste, All, Done. (Until
+2026-12-16 the toolbar was 28 pixels and its buttons 32 x 22, 34 x 28 to
+the touch: small for a finger. The taller one costs a row of text: 32 rows
+without the keyboard and 17 with it, from 33 and 18. Emulator only.) The buttons are at
+x 124 + 39 i, a pixel apart, and a touch anywhere in the toolbar right of
+x 122 is the nearest one's. The find bar's rows are 28 pixels as before.
 
 - **Text**: the terminal's 6 x 13 font, wrapped at a word (52 columns, 47
   with line numbers), tabs to the next multiple of 4, a CR before LF not
   shown. A **gap buffer** in flick's heap (below), at most **16 KB** of
   text (`ED_MAX`; what flick's 64 KB block leaves): a larger file opens
-  read-only with its first 16 KB and says so ("too big: 16 of 43 KB", the
+  read-only with its first 16 KB and says so ("first 16 of 43 KB", the
   title then "(ro)"); typing past the limit says "full". Files without write permission (`/bin`, `/proc`) open
   read-only.
 - **Touch**: a tap places the cursor; drag scrolls by whole rows, a fling
@@ -727,13 +733,17 @@ is selected Copy, Cut, Paste, All, Done.
   Next selects the next match (ignoring case, wrapping round); Repl opens a
   second field: Repl replaces the match and finds the next, All replaces
   every one.
-- **The toolbar's text** (2026-12-15): the name has 23 characters left of
-  the buttons and ends in "..." when it is longer (" (ro)" still shows; the
-  name used to be copied whole into a buffer of 64 bytes, which a longer
-  one overran). A message of up to 23 characters takes the name's place; a
-  longer one ("unsaved changes: save or close first", an error with the
-  kernel's string) is shown whole in a strip over the window's last row
-  for as long as it shows.
+- **The toolbar's text** (2026-12-15; two lines since 2026-12-16): the
+  name has 19 characters left of the buttons and ends in "..." when it is
+  longer (" (ro)" still shows; the name used to be copied whole into a
+  buffer of 64 bytes, which a longer one overran). Under it, in grey, the
+  text's size ("6 B": the bytes a save would write, counted as you type;
+  one more op that differs at each key: a key's press and lift together
+  sent 7,700 to 7,900 pixels where they sent 7,300 to 7,400 before).
+  A message of up to 19 characters takes the size's place (the name
+  stays); a longer one ("unsaved changes: save or close first", an error
+  with the kernel's string) is shown whole in a strip over the window's
+  last row for as long as it shows.
 - **Saving**: Save (or Ctrl+S) writes the whole text (create and truncate;
   a device's `ctl` file is written without being created, so editing
   `/dev/power/ctl` and saving sends it a command). A buffer with no name
@@ -1017,9 +1027,10 @@ the editor's title, messages and "Save as"; a terminal of 34 rows of 26
 colour runs with and without the keyboard.
 
 Looked at and left (proposals, with mock pictures, in the handoff of
-2026-12-15): the editor's toolbar buttons are 34 x 28 pixels, under what a
-finger wants; every terminal started posts a notification; the battery is
-a fixed icon and the bar has no signal mark. Not tried, for want of a way
+2026-12-15): every terminal started posts a notification; the battery is
+a fixed icon and the bar has no signal mark. One more of them was built on
+2026-12-16 (David's word): the editor's toolbar of 40 pixels with buttons
+of 38 x 32 (section 6d). Not tried, for want of a way
 in the emulator: the card pulled out while Files or Music is open.
 
 ## 7. Testing in the emulator

@@ -3,8 +3,10 @@
 # Hamnix Micro -- flick's text editor: one file at a time, in a gap buffer
 # in flick's heap (lib/flick/fheap.ad).
 #
-#   the window (320 x 460):   a toolbar (the file's name, * when it has
-#                             unsaved changes, and five buttons: Paste, Sel,
+#   the window (320 x 460):   a toolbar of 40 pixels (the file's name, *
+#                             when it has unsaved changes, in 19 characters,
+#                             under it the text's size or a short message,
+#                             and five buttons of 38 x 32: Paste, Sel,
 #                             Find, # (line numbers), Save; while text is
 #                             selected: Copy, Cut, Paste, All, Done), the
 #                             find bar when it is open, then the text: the
@@ -40,7 +42,7 @@
 # only the rows it changed and the cursor (docs/flick-micro.md, section 6d,
 # has the numbers).
 
-from lib.flick.sb import op_fill, op_filla, op_rfill, op_text, op_textn, op_textc, op_textm, sb_ell, put_u, put_s, slen, sb_sc
+from lib.flick.sb import schars, op_fill, op_filla, op_rfill, op_text, op_textn, op_textc, op_textm, sb_ell, put_u, put_s, slen, sb_sc
 from lib.flick.fheap import fh_ed_want, fh_ptr, FH_ED, clip_set, clip_text, clip_n, CLIP_TEXT
 
 extern def sys_open(path: Ptr[char]) -> int32
@@ -66,9 +68,10 @@ EC_SEL: uint32 = 0x24406a
 EC_BOX: uint32 = 0x24243a
 
 ED_MAX: uint32 = 16384              # the most text the editor holds (flick's block: 72 KB at most, GROW_flick)
-ED_TB: int32 = 28                   # the toolbar; the find bar is as tall
+ED_TB: int32 = 40                   # the toolbar (28 until 2026-12-16: its buttons were 32 x 22, too small for a finger)
+ED_FB: int32 = 28                   # a row of the find bar
 ED_LH: int32 = 13                   # a row of text
-ED_TITLE: uint32 = 23               # characters of the title or a message left of the toolbar's buttons (x 6..144; the first button at 152)
+ED_TITLE: uint32 = 19               # characters of the title, and of the size or a message under it, left of the toolbar's buttons (x 6..120; the first button at 124)
 ED_ROWS: uint32 = 40                # rows the tables below have room for
 ED_TAP: int32 = 14
 ED_LONG: uint64 = 500
@@ -96,7 +99,7 @@ ed_want_close: uint32 = 0           # the close prompt was answered: flick close
 ed_saves: uint32 = 0
 
 # the rows shown (_layout)
-ed_nrows: uint32 = 33               # rows of text that fit now
+ed_nrows: uint32 = 32               # rows of text that fit now
 ed_nr: uint32 = 0                   # rows there are (the text may end sooner)
 # (these tables and the find, replace and Save-as fields are in the heap,
 # in front of the text: ED_HDR bytes; _bind)
@@ -104,7 +107,7 @@ ed_rs: Ptr[uint32] = cast[Ptr[uint32]](0)   # row starts
 ed_re: Ptr[uint32] = cast[Ptr[uint32]](0)   # row ends (the newline, or where it wraps)
 ed_rx: Ptr[uint32] = cast[Ptr[uint32]](0)   # the next row's start (> length: none)
 ed_rl: Ptr[uint32] = cast[Ptr[uint32]](0)   # the line number when the row starts a line, else 0
-ed_ty: int32 = 28                   # the text's top in the window
+ed_ty: int32 = 40                   # the text's top in the window
 
 # find and replace
 ed_find: uint32 = 0                 # 0 closed, 1 find, 2 find and replace
@@ -691,7 +694,7 @@ def ed_open(path: Ptr[uint8]) -> int32:
         t: Array[64, uint8]
         o: Array[1, uint32]
         o[0] = 0
-        put_s(&t[0], &o[0], "too big: ")           # (the title then says "(ro)")
+        put_s(&t[0], &o[0], "first ")              # (the title then says "(ro)"; 19 characters fit under it)
         put_u(&t[0], &o[0], cast[uint64](n / 1024), 1)
         put_s(&t[0], &o[0], " of ")
         put_u(&t[0], &o[0], cast[uint64](size / 1024), 1)
@@ -852,9 +855,9 @@ def _replace_all():
 
 
 # ---- drawing ------------------------------------------------------------------------
-# The toolbar's buttons: 5 of 32 x 22 from x 152.
+# The toolbar's buttons: 5 of 38 x 32 from x 124, a pixel between them.
 def _btn_x(i: int32) -> int32:
-    return 152 + i * 34
+    return 124 + i * 39
 
 
 def _btn_label(i: int32) -> Ptr[uint8]:
@@ -899,7 +902,7 @@ def _btn_tap(i: int32):
         _paste()
     elif i == 1:
         ed_anc = cast[int32](ed_cur)    # a selection begins at the cursor: arrows and taps extend it
-        _msg("tap or arrows select", "", 0)
+        _msg("tap, arrows: select", "", 0)
     elif i == 2:
         if ed_find == 0:
             ed_find = 1
@@ -970,7 +973,7 @@ def _find_btn(row: uint32, i: int32) -> int32:
 
 def _draw_find(x0: int32, y0: int32):
     y: int32 = y0 + ED_TB
-    op_fill(x0, y, 320, ED_TB, EC_BAR)
+    op_fill(x0, y, 320, ED_FB, EC_BAR)
     op_text(x0 + 4, y + 8, "Find", EC_DIM)
     _field(x0 + 34, y + 3, 176, &ed_fq[0], ed_fqn, cast[uint32](ed_field == 0))
     op_rfill(x0 + 214, y + 3, 48, 22, 5, EC_SURF)
@@ -980,8 +983,8 @@ def _draw_find(x0: int32, y0: int32):
         op_textc(x0 + 266, 48, y + 8, "Repl", EC_WHITE)
         return
     op_textc(x0 + 266, 48, y + 8, "Close", EC_WHITE)
-    y = y + ED_TB
-    op_fill(x0, y, 320, ED_TB, EC_BAR)
+    y = y + ED_FB
+    op_fill(x0, y, 320, ED_FB, EC_BAR)
     op_text(x0 + 4, y + 8, "With", EC_DIM)
     _field(x0 + 34, y + 3, 176, &ed_rq[0], ed_rqn, cast[uint32](ed_field == 1))
     op_rfill(x0 + 214, y + 3, 48, 22, 5, EC_SURF)
@@ -1032,19 +1035,25 @@ def _draw_ask(x0: int32, y0: int32):
 # focus 0: a card's preview (no cursor).
 def ed_draw(x0: int32, y0: int32, focus: uint32, h: int32):
     t: Array[64, uint8]
-    # the toolbar: always 1 + 1 + 5 x 2 ops
+    # the toolbar: always 1 + 2 + 5 x 2 ops.  The name on its first line;
+    # under it a message that fits there, else the text's size in bytes
     op_fill(x0, y0, 320, ED_TB, EC_BAR)
-    if ed_msg[0] != 0 and slen(&ed_msg[0]) <= ED_TITLE:
+    _title(&t[0], ED_TITLE, 64)
+    tc: uint32 = EC_WHITE
+    if ed_mod != 0:
+        tc = 0xfacc15
+    op_textm(x0 + 6, y0 + 7, &t[0], ED_TITLE, tc)
+    if ed_msg[0] != 0 and schars(&ed_msg[0]) <= ED_TITLE:
         mc: uint32 = EC_DIM
         if ed_msg_err != 0:
             mc = EC_ACC
-        op_textm(x0 + 6, y0 + 8, &ed_msg[0], ED_TITLE, mc)
+        op_text(x0 + 6, y0 + 21, &ed_msg[0], mc)
     else:
-        _title(&t[0], ED_TITLE, 64)
-        tc: uint32 = EC_WHITE
-        if ed_mod != 0:
-            tc = 0xfacc15
-        op_textm(x0 + 6, y0 + 8, &t[0], ED_TITLE, tc)
+        so: Array[1, uint32]
+        so[0] = 0
+        put_u(&t[0], &so[0], cast[uint64](ed_len()), 1)
+        put_s(&t[0], &so[0], " B")
+        op_text(x0 + 6, y0 + 21, &t[0], EC_DIM)
     i: int32 = 0
     while i < 5:
         c: uint32 = EC_SURF
@@ -1052,13 +1061,13 @@ def ed_draw(x0: int32, y0: int32, focus: uint32, h: int32):
             c = 0x34344a
         elif ed_anc >= 0 and i == 4:
             c = 0x24406a
-        op_rfill(x0 + _btn_x(i), y0 + 3, 32, 22, 5, c)
-        op_textc(x0 + _btn_x(i), 32, y0 + 8, _btn_label(i), EC_WHITE)
+        op_rfill(x0 + _btn_x(i), y0 + 4, 38, 32, 6, c)
+        op_textc(x0 + _btn_x(i), 38, y0 + 14, _btn_label(i), EC_WHITE)
         i = i + 1
     ed_ty = ED_TB
     if ed_find != 0:
         _draw_find(x0, y0)
-        ed_ty = ED_TB * cast[int32](1 + ed_find)
+        ed_ty = ED_TB + ED_FB * cast[int32](ed_find)
     rows: int32 = (h - ed_ty) / ED_LH
     if rows < 1:
         rows = 1
@@ -1158,7 +1167,7 @@ def ed_draw(x0: int32, y0: int32, focus: uint32, h: int32):
         r = r + 1
     # a message too long for the toolbar: a strip over the window's last
     # row for as long as it shows (always two ops)
-    if ed_msg[0] != 0 and slen(&ed_msg[0]) > ED_TITLE and sb_sc == 0:
+    if ed_msg[0] != 0 and schars(&ed_msg[0]) > ED_TITLE and sb_sc == 0:
         sc: uint32 = EC_BOX
         if ed_msg_err != 0:
             sc = 0x3a1a24
@@ -1250,16 +1259,16 @@ def _hit(x: int32, y: int32) -> int32:
                 i = i + 1
         return -1
     if y < ED_TB:
-        if x >= 148:
-            k: int32 = (x - 150) / 34
+        if x >= 122:
+            k: int32 = (x - 123) / 39
             if k > 4:
                 k = 4
             if k < 0:
                 k = 0
             return k
         return -1
-    if ed_find != 0 and y < ED_TB * cast[int32](1 + ed_find):
-        row: int32 = (y - ED_TB) / ED_TB
+    if ed_find != 0 and y < ED_TB + ED_FB * cast[int32](ed_find):
+        row: int32 = (y - ED_TB) / ED_FB
         if x < 212:
             return 20 + row
         if x < 264:

@@ -210,12 +210,18 @@ def main(fdir, font, shell):
         check(meta == '6 B  2026-12-12 14:30', f'Files: the date is the zone\'s time, as the bar\'s clock ("{meta}"; it was UTC, 20:30)')
     f = need('po-editor-title')
     if f:
-        t = K.read_cells(f, 6, 28, 24, BAR)
-        check(t == 'a-very-long-file-nam...', f'the editor: a long name in the toolbar ends in "..." a character short of the first button ("{t}")')
+        t = K.read_cells(f, 6, 27, 19, BAR)
+        t2 = K.read_cells(f, 6, 41, 19, BAR)
+        check(t == 'a-very-long-file...' and t2 == '6 B' and K.text_at(f, 6, 41, '6 B', DIM),
+              f'the editor: a long name in the toolbar ends in "..." at 19 characters, 4 pixels short of the first button, and under it is the size ("{t}", "{t2}")')
+        check(all(f.at(x, y) == BAR for x in range(120, 124) for y in range(20, 60)) and f.at(124, 40) == SURF and f.at(317, 40) == SURF
+              and f.at(143, 24) == SURF and f.at(143, 55) == SURF and f.at(143, 23) == BAR and f.at(143, 56) == BAR and f.at(160, 60) == BG,
+              'the editor: the toolbar is 40 pixels, its buttons 38 x 32 from x 124 to 317 (they were 32 x 22: small for a finger)')
     f = need('po-editor-sel')
     if f:
-        t = K.read_cells(f, 6, 28, 24, BAR)
-        check(t == 'tap or arrows select', f'the editor: Sel\'s message is whole ("{t}"; it was "selecting: tap or use th")')
+        t = K.read_cells(f, 6, 41, 19, BAR)
+        check(t == 'tap, arrows: select' and K.read_cells(f, 6, 27, 19, BAR) == '*a-very-long-fil...',
+              f'the editor: Sel\'s message is whole, under the name ("{t}"; it was "selecting: tap or use th")')
     f = need('po-editor-strip')
     if f:
         t = K.read_cells(f, 10, 263, 50, K.c565(0x3a1a24))

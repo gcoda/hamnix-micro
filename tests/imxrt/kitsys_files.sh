@@ -15,13 +15,15 @@
 # tile (54, 276); in Files the back button (22, 42), the menu button
 # (298, 42), entry k at y 84 + 40 k, menu item i at y 137 + 36 i, a dialog's
 # Cancel (94, 177) and OK (226, 177); the editor's toolbar buttons at
-# x 168 + 34 i, y 34, its text rows at y 54 + 13 r, column c at x 4 + 6 c;
+# x 143 + 39 i, y 40 (38 x 32 in a toolbar of 40 pixels since 2026-12-16),
+# its text rows at y 66 + 13 r, column c at x 4 + 6 c, the find bar's rows
+# at y 74 and 102;
 # its close prompt's Save, Discard, Cancel at (72 | 160 | 248, 177).
 # (the rows of /: bin dev etc fd home mnt proc sd srv tmp; mnt since the
 # plumber is bound at /mnt/plumb, 2026-12-08)
 frow() { echo $((84 + $1 * 40)); }
 fmenu() { echo $((137 + $1 * 36)); }
-etb() { echo $((168 + $1 * 34)); }
+etb() { echo $((143 + $1 * 39)); }
 fpress() { touch_ down "$1" "$2"; touch_ wait 700; touch_ up; }  # a long press at (X, Y)
 olayer=0; ocaps=0                       # the keyboard comes up afresh, on the letters
 
@@ -71,7 +73,7 @@ touch_ up
 sh 'sleep 1'
 pix ed-key-up
 frame editor-typed
-touch_ tap "$(etb 4)" 34                # Save
+touch_ tap "$(etb 4)" 40                # Save
 frame editor-saved
 sh 'cat /sd/note.txt; echo; echo note-end'
 touch_ swipe 160 2 160 200              # closed (nothing unsaved): home
@@ -151,23 +153,23 @@ otype 'edit /sd/music/note.md'          # the editor from the terminal
 okey enter
 sh 'sleep 2'
 frame editor-from-term
-fpress 16 54                            # a long press on "hello": selected
+fpress 16 66                            # a long press on "hello": selected
 frame editor-select
-touch_ tap "$(etb 0)" 34                # Copy
-touch_ tap 300 67                       # the end of the second row
-touch_ tap "$(etb 0)" 34                # Paste
+touch_ tap "$(etb 0)" 40                # Copy
+touch_ tap 300 79                       # the end of the second row
+touch_ tap "$(etb 0)" 40                # Paste
 frame editor-paste
-touch_ tap "$(etb 3)" 34                # line numbers
-touch_ tap "$(etb 2)" 34                # Find
+touch_ tap "$(etb 3)" 40                # line numbers
+touch_ tap "$(etb 2)" 40                # Find
 olayer=0
 otype 'second'
 okey enter                              # Enter in the find field: the match selected
 sh 'sleep 1'
 frame editor-find
-touch_ tap 290 62                       # Repl: the replacement's field
+touch_ tap 290 74                       # Repl: the replacement's field
 olayer=0
 otype '2nd'
-touch_ tap 238 90                       # its Repl: the match replaced (and the next looked for)
+touch_ tap 238 102                      # its Repl: the match replaced (and the next looked for)
 sh 'sleep 1'
 frame editor-replace
 okey esc                                # the find bar closed

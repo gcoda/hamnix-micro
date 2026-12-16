@@ -13,13 +13,13 @@
 # chapter list from y 80, rows of 40, the player's Chapters (86, 401) and
 # play (160, 288); the notifications' cards from y 32 (94 under the
 # now-playing card), 62 apart, "Clear all" (160, 427); the calculator's keys
-# at x 46 + 76 c, y 166 + 68 r; the editor's toolbar buttons at x 168 + 34 i,
-# y 34.
+# at x 46 + 76 c, y 166 + 68 r; the editor's toolbar buttons at x 143 + 39 i,
+# y 40.
 pix() { sh "echo measure $1"; sh 'cat /dev/draw/ctl'; }
 # to PHASE ms into a second of the system's clock (a guest-side sleep)
 phase() { echo "t = int(open(\"/dev/ticks\").read()) ; w = $((1000 + $1)) - t % 1000 ; s = str(w // 1000) + \".\" + str(1000 + w % 1000)[1:] ; sleep \$s"; }
 twosec() { sh "$(phase 500) ; echo frame $1 > /dev/model/panel; echo measure $1; cat /dev/draw/ctl; sleep 2; echo frame $1-2 > /dev/model/panel; echo measure $1-2; cat /dev/draw/ctl"; }
-etb() { echo $((168 + $1 * 34)); }
+etb() { echo $((143 + $1 * 39)); }
 
 # the zone and the clock (20:30:10 UTC on 2026-12-12: 14:30 US Central); a
 # library of nine books (eight files and a folder of twelve chapters, each
@@ -160,7 +160,7 @@ touch_ tap 160 84                       # the long-named file: the editor
 sh 'sleep 1'
 frame po-editor-title
 touch_ tap 20 341                       # q typed: unsaved
-touch_ tap "$(etb 1)" 34                # Sel: its message whole
+touch_ tap "$(etb 1)" 40                # Sel: its message whole
 frame po-editor-sel
 touch_ tap 20 303                       # esc
 # another file sent to the editor while this one is unsaved: a message
@@ -172,7 +172,7 @@ touch_ tap 160 177                      # Discard
 touch_ tap 160 268                      # Editor's tile: a new buffer
 sh 'sleep 1'
 touch_ tap 20 341                       # q
-touch_ tap "$(etb 4)" 34                # Save: "Save as", two buttons
+touch_ tap "$(etb 4)" 40                # Save: "Save as", two buttons
 sh 'sleep 1'
 frame po-editor-saveas
 touch_ tap 248 177                      # Cancel

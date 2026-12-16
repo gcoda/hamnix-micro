@@ -57,16 +57,27 @@ def ink_cells(f, x, y, n, ink):
     return s.rstrip()
 
 
-def erows(f, n, y0=48, x=1):
+def erows(f, n, y0=60, x=1):
     return [ink_cells(f, x, y0 + 13 * r, 52 if x == 1 else 47, ETXT) for r in range(n)]
 
 
+# The editor's toolbar (40 pixels since 2026-12-16: y 20..59): the name at
+# (6, 27), under it at (6, 41) the text's size or a short message; five
+# buttons of 38 x 32 from x 124, 39 apart, their labels at y 34.
 def etitle(f, s, col=TXT):
-    return K.text_at(f, 6, 28, s, col)
+    return K.text_at(f, 6, 27, s, col)
+
+
+def eline2(f):
+    return K.read_cells(f, 6, 41, 19, BAR2)
 
 
 def ebtn(f, labels):
-    return all(K.text_at(f, K.textc_x(152 + i * 34, 32, l), 28, l, TXT) for i, l in enumerate(labels))
+    return (all(K.text_at(f, K.textc_x(124 + i * 39, 38, l), 34, l, TXT) for i, l in enumerate(labels))
+            and all(f.at(x, 40) != BAR2 for i in range(5) for x in (124 + i * 39, 161 + i * 39))
+            and all(f.at(143 + i * 39, y) != BAR2 for i in range(5) for y in (24, 55))
+            and all(f.at(x, y) == BAR2 for x in range(124, 320) for y in (23, 56))
+            and all(f.at(x, 40) == BAR2 for x in (123, 162, 201, 240, 279, 318)))
 
 
 def main(fdir, font, shell):
@@ -141,15 +152,17 @@ def main(fdir, font, shell):
     f = need('editor-new')
     if f:
         check(K.title(f, 'Editor') and etitle(f, 'note.txt') and K.kb_shown(f) and ebtn(f, BTN_N),
-              'editor: New file "note.txt": made and opened in the editor, the keyboard up, the toolbar Paste Sel Find # Save')
+              'editor: New file "note.txt": made and opened in the editor, the keyboard up, the toolbar Paste Sel Find # Save: five buttons of 38 x 32 in its 40 pixels')
+        check(eline2(f) == '0 B' and K.text_at(f, 6, 41, '0 B', DIM), f'editor: under the name the text\'s size: an empty file, "0 B" ("{eline2(f)}")')
     f = need('editor-typed')
     if f:
         r = erows(f, 3)
         check(r[:2] == ['hello flick', 'second line'] and r[2] == '', f'editor: text typed on the on-screen keyboard ({r[:3]})')
         check(etitle(f, '*note.txt', YEL), 'editor: the unsaved-changes marker: "*note.txt" in yellow')
+        check(eline2(f) == '23 B' and K.text_at(f, 6, 41, '23 B', DIM), f'editor: under the name the text\'s size, counted as it is typed ("{eline2(f)}")')
     f = need('editor-saved')
     if f:
-        check(K.text_at(f, 6, 28, 'saved, 23 bytes', DIM) and etitle(f, 'saved', DIM), 'editor: Save: "saved, 23 bytes"')
+        check(K.text_at(f, 6, 41, 'saved, 23 bytes', DIM) and etitle(f, 'note.txt'), 'editor: Save: "saved, 23 bytes" under the name, which has lost its marker')
     check(before('note-end', 2) == ['hello flick', 'second line'], f'editor: the file on the card holds the text ({before("note-end", 2)})')
     f = need('files-saved')
     if f:
@@ -214,22 +227,22 @@ def main(fdir, font, shell):
         check(etitle(f, 'note.md') and erows(f, 2) == ['hello flick', 'second line'], 'editor: `edit /sd/music/note.md` typed in the terminal opens it in the editor')
     f = need('editor-select')
     if f:
-        check(ebtn(f, BTN_S) and f.at(2, 48) == SEL and f.at(40, 48) != SEL, 'editor: a long press on "hello": the word selected, the toolbar Copy Cut Paste All Done')
+        check(ebtn(f, BTN_S) and f.at(2, 60) == SEL and f.at(40, 60) != SEL, 'editor: a long press on "hello": the word selected, the toolbar Copy Cut Paste All Done')
     f = need('editor-paste')
     if f:
         r = erows(f, 2)
         check(r == ['hello flick', 'second linehello'] and etitle(f, '*note.md', YEL), f'editor: Copy, a tap at the end, Paste ({r})')
     f = need('editor-find')
     if f:
-        check(K.text_at(f, 4, 56, 'Find', DIM) and K.text_at(f, 39, 56, 'second', TXT), 'editor: the find bar, "second" typed')
-        ln = [ink_cells(f, 1, 76 + 13 * r, 4, LNUM) for r in range(2)]
-        rows = erows(f, 2, y0=76, x=31)
+        check(K.text_at(f, 4, 68, 'Find', DIM) and K.text_at(f, 39, 68, 'second', TXT), 'editor: the find bar, "second" typed')
+        ln = [ink_cells(f, 1, 88 + 13 * r, 4, LNUM) for r in range(2)]
+        rows = erows(f, 2, y0=88, x=31)
         check(ln == ['   1', '   2'] and rows == ['hello flick', 'second linehello'], f'editor: line numbers on, the text beside them ({ln}, {rows})')
-        check(f.at(32, 89) == SEL and f.at(70, 89) != SEL, 'editor: Enter in the find field: "second" selected')
+        check(f.at(32, 101) == SEL and f.at(70, 101) != SEL, 'editor: Enter in the find field: "second" selected')
     f = need('editor-replace')
     if f:
-        rows = erows(f, 2, y0=104, x=31)
-        check(K.text_at(f, 4, 84, 'With', DIM) and K.text_at(f, 39, 84, '2nd', TXT) and rows == ['hello flick', '2nd linehello'],
+        rows = erows(f, 2, y0=116, x=31)
+        check(K.text_at(f, 4, 96, 'With', DIM) and K.text_at(f, 39, 96, '2nd', TXT) and rows == ['hello flick', '2nd linehello'],
               f'editor: Repl, "2nd" typed in its field, Repl: "second" replaced ({rows})')
     f = need('editor-ask')
     if f:
@@ -241,8 +254,8 @@ def main(fdir, font, shell):
     check(before('disc-end', 2) == ['hello flick', 'second line'], 'editor: discarded: the file as it was')
     f = need('editor-big')
     if f:
-        m = K.read_cells(f, 6, 28, 24, BAR2)
-        check(m == 'too big: 16 of 43 KB', f'editor: a file larger than it holds (part1.raw, 43 KB): its first 16 KB, read-only, said so ("{m}")')
+        m = eline2(f)
+        check(m == 'first 16 of 43 KB' and etitle(f, 'part1.raw (ro)'), f'editor: a file larger than it holds (part1.raw, 43 KB): its first 16 KB, read-only, said so ("{m}")')
     f = need('terminal-paste')
     if f:
         L = K.term_lines(f, 20)
@@ -253,10 +266,10 @@ def main(fdir, font, shell):
     h = need('editor-arrow')
     if f and g and h:
         a, b, c = erows(f, 18), erows(g, 18), erows(h, 18)
-        x0 = 31 if f.at(1, 48) == LNUM or any(f.at(x, y) == LNUM for x in range(1, 25) for y in range(48, 61)) else 1
+        x0 = 31 if f.at(1, 60) == LNUM or any(f.at(x, y) == LNUM for x in range(1, 25) for y in range(60, 73)) else 1
         check(a[0].strip().startswith('MemTotal:') and b[0].strip() != '' and b[0] != a[0] and b != a,
               f'editor: a drag (and its fling) scrolls the text ("{a[0].strip()}" -> "{b[0].strip()}")')
-        check(c[0] == a[1] and h.at(x0, 49) == PRI, f'editor: the down arrow moves the cursor to the second line: the view follows it back, the cursor on its top row ("{c[0].strip()}")')
+        check(c[0] == a[1] and h.at(x0, 61) == PRI, f'editor: the down arrow moves the cursor to the second line: the view follows it back, the cursor on its top row ("{c[0].strip()}")')
     # memory: flick's block (the MEM-KB column of ps) at home, with Files, with the editor
     def flick_kb(marker):
         for l in after(marker, 16):
