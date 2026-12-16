@@ -201,22 +201,26 @@ def main():
     until("mkdir /phone ; mount /srv/phone /phone ; cat /phone/status", lambda o: "modem ready" in o)
     until("grep -c . /phone/sms/log", lambda o: not link.modem.store and not link.modem.q, 120)
     time.sleep(2)
-    o = [l.replace("_", " ") for l in sh("cat /phone/sms/log | tr ' ' '_'", 180)]
+    # The log is read from the card, not at the console.  (phoned used to
+    # say "the clock is set from the network's time" there, and once did in
+    # the middle of a line of `cat`: make test-m4, 2026-12-15: a line of the
+    # log looked cut in two, and was whole.  It says so as an event now.)
+    final = os.path.join(W, "final.img")
+    stopped = T.stop(r, final)
+    raw = subprocess.run(["mtype", "-i", final, "::home/phone/sms.log"], capture_output=True).stdout.decode("utf-8", "replace") if stopped else ""
+    o = raw.split("\n")
     got = [l for l in o if LINE.match(l)]
     texts = [l.split(" ", 4)[4] for l in got if l[7] != "d"]
     missing = [t for t in sent if t not in texts]
     twice = len(texts) - len(set(texts))
-    junk = [l for l in o if l and not LINE.match(l) and not l.startswith("phoned:")]     # (what phoned says at the console is no line of the log)
+    junk = [l for l in o if l and not LINE.match(l)]
     if junk or missing:
         print("[biglog]   no lines: %r; missing: %r" % ([j[:60] for j in junk[:3]], [m[:40] for m in missing[:4]]), flush=True)
-    check(not missing and not link.modem.store, "after the last start the modem's store is empty and every one of the %d messages is in the log (%d missing; %d there twice, which a cut between keeping and removing allows)"
+    check(stopped and not missing and not link.modem.store, "after the last start the modem's store is empty and every one of the %d messages is in the log on the card (%d missing; %d there twice, which a cut between keeping and removing allows)"
           % (len(sent), len(missing), twice))
-    check(not junk and all(l[7] in "urd" for l in got), "... the log has only whole lines; a line the cut left unfinished was closed and marked deleted (%d such)" % sum(1 for l in got if l[7] == "d"))
+    check(not junk and raw.endswith("\n") and all(l[7] in "urd" for l in got), "... the log has only whole lines; a line the cut left unfinished was closed and marked deleted (%d such)" % sum(1 for l in got if l[7] == "d"))
     ids = [int(l[:6]) for l in got]
     check(ids == sorted(ids) and len(set(ids)) == len(ids), "... the IDs go up, none twice")
-    r.tr.write(b"halt\r")
-    r.tr.read_until(b"[hmicro] exit status 0", 30)
-    r.tr.proc.kill()
     link.stop()
     print("[biglog] %d failed" % fails, flush=True)
     return 1 if fails else 0

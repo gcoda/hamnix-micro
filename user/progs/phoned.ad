@@ -347,8 +347,7 @@ def clock_set():
     if fd < 0:
         return
     if sys_write(fd, &t[0], cast[uint64](o[0])) > 0:
-        say("phoned: the clock is set from the network's time\n")
-        event("clock", "set", "")
+        event("clock", "set", "")           # (said as an event, not at the console: a line there lands in whatever is being printed)
     sys_close(fd)
 
 
