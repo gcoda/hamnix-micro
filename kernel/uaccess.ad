@@ -64,9 +64,15 @@ def ustrn(addr: uint64, max: uint64) -> uint32:
     return 2
 
 
+ustr_long: uint32 = 0               # the last string ustr refused was the caller's, but longer than 255 bytes
+
+
 # A NUL-terminated string of at most 255 bytes (a path, a name), readable
 # by the caller.
 def ustr(addr: uint64) -> uint32:
-    if ustrn(addr, 255) == 1:
+    r: uint32 = ustrn(addr, 255)
+    if r == 1:
         return 1
+    if r == 2:
+        ustr_long = 1                   # (the refusal says so: kernel/syscall.ad _bad)
     return 0

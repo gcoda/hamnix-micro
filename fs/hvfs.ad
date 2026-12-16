@@ -3358,11 +3358,22 @@ MODE_FLASH_DIR_OLD: uint32 = 0x1ED  # ... a directory: rwxr-xr-x
 # Encode a 9P2000 stat record, the format of Hamnix's SYS_STAT_P9:
 #   size[2] type[2] dev[4] qid.type[1] qid.vers[4] qid.path[8] mode[4]
 #   atime[4] mtime[4] length[8] name[s] uid[s] gid[s] muid[s]
-# Returns the bytes written, or ERANGE when nbuf is too small.
+# Returns the bytes written, or ERANGE when nbuf is too small.  A name that
+# does not fit a buffer of 67 bytes or more is cut to what fits, and the
+# record is whole otherwise: who asks with a small buffer wants the kind,
+# the mode or the length, which come before the name (until 2026-12-16 the
+# stat was refused, and to the callers with 128 or 192 bytes -- cat's "is
+# a directory", the plumber, Files, the editor's "does it exist" -- a file
+# whose name had more than 61 or 125 bytes was not there).  A buffer of
+# 512 bytes holds every name.
 def _stat_encode(buf: Ptr[uint8], nbuf: uint64, name: Ptr[uint8], qtype: uint32, qpath: uint64, mode: uint32, mtime: uint32, length: uint64) -> int64:
-    total: uint32 = 41 + 2 + _slen(name) + 3 * 8
+    nlen: uint32 = _slen(name)
+    total: uint32 = 41 + 2 + nlen + 3 * 8
     if cast[uint64](total) > nbuf:
-        return cast[int64](_err(ERANGE, "stat buffer too small"))
+        if nbuf < 67:
+            return cast[int64](_err(ERANGE, "stat buffer too small"))
+        nlen = cast[uint32](nbuf) - 67
+        total = cast[uint32](nbuf)
     _put16(buf, 0, total - 2)
     _put16(buf, 2, 0)
     _put32(buf, 4, 0)
@@ -3375,7 +3386,12 @@ def _stat_encode(buf: Ptr[uint8], nbuf: uint64, name: Ptr[uint8], qtype: uint32,
     _put32(buf, 29, mtime)
     _put32(buf, 33, cast[uint32](length))
     _put32(buf, 37, cast[uint32](length >> 32))
-    off: uint32 = _putstr(buf, 41, name)
+    _put16(buf, 41, nlen)
+    ni: uint32 = 0
+    while ni < nlen:
+        buf[43 + ni] = name[ni]
+        ni = ni + 1
+    off: uint32 = 43 + nlen
     # uid, gid, muid: the file's owner (stat_uid, which the caller set;
     # the host owner when it did not), whose group is the owner alone
     un: Ptr[uint8] = user_name(stat_uid)

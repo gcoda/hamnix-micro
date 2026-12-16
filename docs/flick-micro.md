@@ -1058,7 +1058,14 @@ characters of two bytes; nine books and
 twelve chapters scrolled and tapped at the end; Files' long name and date;
 the editor's title, messages and "Save as"; a terminal of 34 rows of 26
 colour runs with and without the keyboard; six notifications sent with no
-time between them while Music is paused, none lost (2026-12-16).
+time between them while Music is paused, none lost; a sound file with a
+name of 75 bytes copied to the card, plumbed and played, then in Music's
+list (2026-12-16, emulator only: Music kept a path in 64 bytes until then
+and left a file with a longer one out of its list, and read only the first
+511 bytes of the folder's listing; the paths lie one after the other in
+the same memory now (976 bytes of paths), a name may have 255 bytes,
+sixteen files as before, and when the names do not fit a notification
+says that not all files are listed; flick's memory is what it was).
 
 Looked at and left (proposals, with mock pictures, in the handoff of
 2026-12-15): every terminal started posts a notification. Two more of them

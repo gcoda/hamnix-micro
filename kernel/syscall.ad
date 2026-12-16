@@ -21,7 +21,7 @@
 
 from kernel.user import user_is_owner, user_may_proc
 from kernel.sched.core import Thread, thr, current_thread, sched_current, sched_now, sched_now_us, thread_create, thread_exit, thread_exit_proc, thread_intr_clear, thread_errstr, thread_join, thread_yield, thread_sleep, thread_by_tid, set_current_errstr, thread_killed, thread_dying, thread_poll_wait, note_notify, note_noted, note_at_sysret, thread_park_if_stopped, tty_fg_pgid, KILL_EXIT_CODE, TF_USER, TF_PROC, T_UNUSED, PF_TOLD_NOSPACE, PF_TOLD_NOPROC
-from kernel.uaccess import uok, ustr
+from kernel.uaccess import uok, ustr, ustr_long
 from kernel.ktrace import trace_n, trace_sys
 from kernel.thr import thr_create, thr_join, sys_semacquire, sys_semrelease, sys_tsemacquire, sys_threadint, sys_thr_detach
 from kernel.proc import proc_sys_spawn, proc_exec, proc_rfork, proc_waitpid, proc_waitpid_jc, proc_release_held
@@ -127,7 +127,13 @@ def _not_owner(why: Ptr[uint8]) -> int64:
     return -1
 
 
+# A path or a name of more than 255 bytes is refused as that (until
+# 2026-12-16 as "bad address": `cat` of a name of 260 characters).
 def _bad() -> int64:
+    if ustr_long != 0:
+        ustr_long = 0
+        set_current_errstr("path too long (255 bytes at most)")
+        return -36                      # ENAMETOOLONG
     sys_bad_ptr = sys_bad_ptr + 1
     set_current_errstr("bad address")
     return cast[int64](EFAULT)

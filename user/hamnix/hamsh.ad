@@ -7709,16 +7709,26 @@ def builtin_source(argc: int32) -> int32:
 #              also at the name /fd/2.
 
 
+redir_long: int32 = 0               # the last redirection's path did not fit (255 bytes): out is "", the open fails
+
+
 def _node_to_path(node: int32, out: Ptr[uint8], cap: uint64):
     # Evaluate a redirect-target node to its string form and copy it
-    # NUL-terminated into `out`.
+    # NUL-terminated into `out`.  A path that does not fit is not cut
+    # (until 2026-12-16 it was: `echo x > /n/card/NAME` with a name of 250
+    # characters made a file of the path's first 255 bytes, status 0):
+    # out is the empty name, which no open takes, and redir_long says why.
     tv: int32 = eval_word(node)
     tp: Ptr[uint8] = v_render_str_only(tv)
     ci: uint64 = 0
+    redir_long = 0
     while tp[ci] != 0 and ci + 1 < cap:
         out[ci] = tp[ci]
         ci = ci + 1
     out[ci] = 0
+    if tp[ci] != 0:
+        redir_long = 1
+        out[0] = 0
 
 
 def _redir_kind(fslot: int32, file_kind: int32) -> int32:
@@ -7780,6 +7790,9 @@ def _wire_redirects(cmdnode: int32, pid: int32):
 def _redirect_try(node: int32, mode: int32, what: Ptr[uint8]) -> int32:
     fp: Array[256, uint8]
     _node_to_path(node, &fp[0], 256)
+    if redir_long != 0:
+        write_cstr1("hamsh: cannot open the redirection's file: path too long (255 bytes at most)\n")
+        return 1
     fslot: int32 = sys_openchan(cast[Ptr[char]](&fp[0]), mode)
     if fslot >= 0:
         return 0
@@ -7958,7 +7971,9 @@ def _wire_redirects_self(cmdnode: int32, ctx: Ptr[int32]) -> int32:
     if nd_b[nu] != 0:
         rfd: int32 = _open_redirect_target_read(nd_b[nu])
         if rfd < 0:
-            if _redir_denied() != 0:
+            if redir_long != 0:
+                errstr_set("redirect: cannot open input file: path too long (255 bytes at most)")
+            elif _redir_denied() != 0:
                 errstr_set("redirect: cannot open input file: permission denied")
             else:
                 errstr_set("redirect: cannot open input file")
@@ -7979,7 +7994,10 @@ def _wire_redirects_self(cmdnode: int32, ctx: Ptr[int32]) -> int32:
             # a new name in a union without a -c member: say so (Plan 9's
             # rule, 2026-12-11); every other refusal reads as before
             errstr_pull_kernel()
-            if errstr_buf[0] == 109 and errstr_buf[8] == 100 and errstr_buf[18] == 102:
+            if redir_long != 0 or (errstr_buf[0] == 112 and errstr_buf[1] == 97 and errstr_buf[5] == 116 and errstr_buf[6] == 111 and errstr_buf[9] == 108):
+                # ("path too long": the shell's own 255 bytes, or the kernel's word for a path it cannot hold)
+                errstr_set("redirect: cannot open output file: path too long (255 bytes at most)")
+            elif errstr_buf[0] == 109 and errstr_buf[8] == 100 and errstr_buf[18] == 102:
                 errstr_set("redirect: cannot open output file: mounted directory forbids creation (union has no -c member)")
             elif cstr_eq(&errstr_buf[0], cast[Ptr[uint8]]("permission denied")) != 0:
                 errstr_set("redirect: cannot open output file: permission denied")

@@ -178,6 +178,17 @@ def main(fdir, font, shell):
     else:
         check(False, 'notifications: the counters of po-notes-sec are missing')
 
+    # ---- a sound file with a name of 75 bytes
+    check(re.search(r'^longname-cp 0\s*$', txt, re.M) is not None and re.search(r'^longname-plumb 0\s*$', txt, re.M) is not None,
+          'a sound file with a name of 75 bytes: cp to the card and plumb, status 0 each')
+    f = need('po-longname-play')
+    if f:
+        check(K.text_at(f, 100, 50, 'Zz a song who...', TXT, 2), 'Music: the plumbed file with the long name plays, its name cut with "..." on the card (Music kept paths of 63 bytes: "cannot play that file")')
+    f = need('po-longname-list')
+    if f:
+        got = [K.read_cells(f, 44, 334 + 40 * i, 44, BG).rstrip() for i in range(3)] + [K.read_cells(f, 44, 334 + 40 * 3, 44, SURF).rstrip()]   # (the last row is the chosen one: lit)
+        check('Zz a song whose name goes on and on to ...' in got, f'Music: opened again, the file with the long name is in its list ({got}); it was left out, and nothing said so')
+
     # ---- Audiobooks
     f = need('po-books')
     if f:

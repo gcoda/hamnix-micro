@@ -1667,6 +1667,12 @@ python3 -I tests/hmfs/card_session.py $B $MACHINE > $B/hmfs-card.txt 2>&1; hcrc=
 grep -v ' ok: ' $B/hmfs-card.txt | sed 's/^/[test] /'
 nhc="$(grep -c '^\[hmfs\] ok: ' $B/hmfs-card.txt)"
 [ $hcrc -eq 0 ] && ok "hmfs: the card's /n/card in the running system: $nhc checks" || bad "hmfs: the card's /n/card: status $hcrc ($B/hmfs-card.txt)"
+# Long names through the shell's tools on the RAM file system, the card's
+# FAT and the card's hmfs: made whole, or refused aloud; never a cut name
+# (tests/shell/names_test.py).
+python3 -I tests/shell/names_test.py $B $MACHINE > $B/names.txt 2>&1; nmrc=$?
+grep -v ' ok: ' $B/names.txt | sed 's/^/[test] /'
+[ $nmrc -eq 0 ] && ok "names: long names on /tmp, /sd and /n/card: $(grep -c '^\[names\] ok: ' $B/names.txt) checks" || bad "names: long names: status $nmrc ($B/names.txt)"
 # The shell, 9P and tools/norfs.py, with the chip's content carried from
 # one emulator run to the next (tests/flash/session.py).
 python3 -I tests/flash/session.py $B $MACHINE > $B/flash-session.txt 2>&1; frc=$?

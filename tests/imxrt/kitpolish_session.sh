@@ -218,4 +218,22 @@ sh 'echo - 3900 - > /dev/model/battery; echo po-batt-unk; cat /dev/battery; slee
 frame po-batt-unk
 sh 'echo none > /dev/model/battery; echo po-batt-gone; cat /dev/battery; sleep 6'
 frame po-batt-gone
+
+# ---- a sound file whose name has 75 bytes (2026-12-16): copied onto the
+# card, plumbed (Music plays it: its name, cut, on the card), and when it
+# has ended Music opened again: it is in the list, the last row.  Until
+# then Music kept a path in 64 bytes and left a longer one out of its list
+# without a word (and `plumb` said there was no such file: its stat buffer
+# of 128 bytes was too small for the name)
+key f1
+sh 'cp /sd/music/low-8bit.wav "/sd/music/Zz a song whose name goes on and on to seventy-four characters, it does.wav"; echo longname-cp $status; plumb "/sd/music/Zz a song whose name goes on and on to seventy-four characters, it does.wav"; echo longname-plumb $status; sleep 0.4; echo frame po-longname-play > /dev/model/panel'
+sh 'sleep 2'                            # (0.6 s long: it has ended)
+touch_ swipe 160 2 160 200              # Music closed
+key f1
+touch_ tap 160 166                      # ... and opened: the list is read again
+sh 'sleep 1'
+touch_ swipe 160 440 160 300 4 20       # flung to its end
+sh 'sleep 1'
+frame po-longname-list
+touch_ swipe 160 2 160 200
 sh 'echo po-end; ps; cat /proc/meminfo'

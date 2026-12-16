@@ -3074,6 +3074,36 @@ that earlier image and has not been typed again with 0.7.
 
 These follow from the design above; the README has the full list.
 
+* **How long a name may be.** A path is 255 bytes at most, the whole of
+  it, as it is typed (a few bytes less where a mount point's name is
+  shorter than what it stands for: in practice a directory and a name of
+  248 bytes together always work). A name, one part of a path, is 255
+  bytes in the RAM file system, 255 characters on the card's FAT, 255
+  bytes in hmfs (`/n/card`, a flash made with `mkflashfs -t hmfs`), 63 in
+  norfs (the flash's default). Past either limit every tool and the
+  shell's redirections end with a status that is not 0 and say "too
+  long"; nothing is made, no file of a cut name either
+  (`tests/shell/names_test.py`: cp, `>`, touch, mkdir and mv with names of
+  74 to 300 bytes on `/tmp`, `/sd` and `/n/card`; emulator only). Until
+  2026-12-16 a redirection to a path of more than 255 bytes made a file
+  of the path's first 255 bytes and ended with status 0; a name of more
+  than 255 bytes was refused as "bad address"; `cat` of a directory whose
+  name had more than 125 bytes printed nothing, and the plumber, Files and
+  the editor took a file whose name had more than 61 bytes for one that is
+  not there (their stat buffers of 128 and 192 bytes: the kernel now cuts
+  the name in a stat record that does not fit, from 67 bytes on, and the
+  kind, mode and length are always there; 512 bytes hold every name);
+  `grep` with a pattern of 60 characters ran out of its stack (the matcher
+  called itself three deep for every character; a text now costs none);
+  flick's Music left a file whose name had more than 53 bytes out of its
+  list, and read only the first 511 bytes of the folder's listing (it
+  lists names of 255 bytes now, sixteen files and 976 bytes of paths in all, and
+  says so in a notification when files are left out). Still so: a
+  directory's listing is at most 8 KB of names (`VFS_DIRBUF`; what does not
+  fit is left out of `ls`, about 400 names of 20 bytes), and Audiobooks
+  leaves a book whose name has 40 bytes or more, and a chapter file whose
+  name has 48 or more, out of its lists (not fixed: its resume file keeps
+  the name in that room).
 * **`rfork` is vfork.** Anything where a Unix shell forks and keeps
   running shell code works only as far as that allows.
 * **A process's memory is one block**, fixed at start (unless it moves

@@ -474,8 +474,14 @@ def rx_repeat_parse() -> int32:
     return a
 
 
+# A run of pieces: a chain of NT_CONCAT nodes leaning to the right, a(b(c
+# d)), which rx_m walks in a loop.  (Hamnix Micro, 2026-12-16: it leaned to
+# the left, ((a b) c) d, and the matcher went three calls deeper for every
+# character of the pattern: `grep` with a pattern of 60 characters ran out
+# of its 8 KB of stack and was ended.)
 def rx_concat() -> int32:
     acc: int32 = -1
+    last: int32 = -1                         # the chain's last NT_CONCAT node
     while True:
         c: int32 = rx_cur()
         if c < 0:
@@ -489,8 +495,15 @@ def rx_concat() -> int32:
             return acc
         if acc < 0:
             acc = node
-        else:
+        elif last < 0:
             acc = rx_mk_concat(acc, node)
+            last = acc
+        else:
+            c2: int32 = rx_mk_concat(rx_nb[last], node)
+            if rx_err == 1:
+                return acc
+            rx_nb[last] = c2
+            last = c2
     if acc < 0:
         acc = rx_node(NT_EMPTY)
     return acc
@@ -553,35 +566,62 @@ def rx_cont(ti: uint64) -> int64:
     return r
 
 
-# Match node `nidx` at ti, then the pending continuation. Returns the
-# overall end position on success, or -1.
-def rx_m(nidx: int32, ti: uint64) -> int64:
+# A node that takes one position or none (a character, '.', a class, an
+# anchor, the empty string) at ti: the position after it, or -1.
+def rx_step(nidx: int32, ti: uint64) -> int64:
     t: int32 = rx_ntype[nidx]
     if t == NT_CHAR:
         if ti < rx_tlen and rx_cheq(rx_text[ti], rx_nch[nidx]) == 1:
-            return rx_cont(ti + 1)
+            return cast[int64](ti + 1)
         return -1
     if t == NT_ANY:
         if ti < rx_tlen and rx_text[ti] != 10:
-            return rx_cont(ti + 1)
+            return cast[int64](ti + 1)
         return -1
     if t == NT_CLASS:
         if ti < rx_tlen:
             base: uint64 = cast[uint64](rx_ncls_of[nidx]) * 256
             if rx_cls[base + cast[uint64](rx_text[ti])] != 0:
-                return rx_cont(ti + 1)
+                return cast[int64](ti + 1)
         return -1
     if t == NT_ASTART:
         if ti == 0:
-            return rx_cont(ti)
+            return cast[int64](ti)
         return -1
     if t == NT_AEND:
         if ti == rx_tlen:
-            return rx_cont(ti)
+            return cast[int64](ti)
         return -1
-    if t == NT_EMPTY:
-        return rx_cont(ti)
+    return cast[int64](ti)                   # NT_EMPTY
+
+
+def rx_simple(nidx: int32) -> int32:
+    t: int32 = rx_ntype[nidx]
+    if t <= NT_AEND or t == NT_EMPTY:
+        return 1
+    return 0
+
+
+# Match node `nidx` at ti, then the pending continuation. Returns the
+# overall end position on success, or -1.
+def rx_m(nidx: int32, ti: uint64) -> int64:
+    # a chain of simple pieces (a literal text is one) in a loop: no call,
+    # no continuation pushed, for each of them
+    while rx_ntype[nidx] == NT_CONCAT and rx_simple(rx_na[nidx]) == 1:
+        e: int64 = rx_step(rx_na[nidx], ti)
+        if e < 0:
+            return -1
+        ti = cast[uint64](e)
+        nidx = rx_nb[nidx]
+    t: int32 = rx_ntype[nidx]
+    if rx_simple(nidx) == 1:
+        e2: int64 = rx_step(nidx, ti)
+        if e2 < 0:
+            return -1
+        return rx_cont(cast[uint64](e2))
     if t == NT_CONCAT:
+        if contdepth >= RX_CONT_MAX:
+            return -1                        # (deeper than the continuation stack: no match)
         rx_contstk[contdepth] = rx_nb[nidx]
         contdepth = contdepth + 1
         r: int64 = rx_m(rx_na[nidx], ti)

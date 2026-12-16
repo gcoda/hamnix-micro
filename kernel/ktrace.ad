@@ -40,7 +40,7 @@
 from kernel.mpu import PieceSet, MPU_PIECES
 from kernel.sched.core import Thread, threads, current_thread, thread_by_tid, wq_wait, wq_wake_all, WaitQueue, THREAD_MAX, T_UNUSED, T_ZOMBIE, TF_PROC, thread_dying
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
-from kernel.uaccess import uok, ustr
+from kernel.uaccess import uok, ustrn
 from kernel.printk.printk import kfmt
 from mm.slab import kfree, kmalloc_c, KC_TRACE
 from board.board import board_xip_lo, board_xip_hi
@@ -175,7 +175,7 @@ def _tn(l: Ptr[TLine], v: uint64, sgn: uint32):
 # A string of the process at a, quoted, at most max bytes (len: 0 = up to
 # its NUL), if the process may read it.
 def _tq(l: Ptr[TLine], a: uint64, len: uint64, max: uint32):
-    if a == 0 or (len == 0 and ustr(a) == 0) or (len != 0 and uok(a, len, 0) == 0):
+    if a == 0 or (len == 0 and ustrn(a, 255) != 1) or (len != 0 and uok(a, len, 0) == 0):
         _tn(l, a, 0)
         return
     p: Ptr[uint8] = cast[Ptr[uint8]](a)
