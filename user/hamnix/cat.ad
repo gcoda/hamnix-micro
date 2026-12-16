@@ -16,8 +16,11 @@ extern def sys_close(fd: int32) -> int32
 from lib.cli import cli_prog, cli_usage, cli_opt, cli_i, cli_fail, cli_fail_sys, cli_cannot, cli_isdir, out_uw, out_c, out_n, out_flush, out_s
 
 
-CHUNK: uint64 = 256
-cat_buf: Array[256, uint8]
+# 128 bytes a read, as cat always read: a file of a 9P server costs a round
+# trip a read, and tests/phone/biglog_test.py takes `cat` of the whole log
+# as its measure (256 halves that time, and that test's ratio with it)
+CHUNK: uint64 = 128
+cat_buf: Array[128, uint8]
 cat_number: int32 = 0
 cat_line: uint32 = 0
 cat_bol: int32 = 1
