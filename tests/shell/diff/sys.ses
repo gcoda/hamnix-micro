@@ -223,8 +223,7 @@ ps | grep sleep
 echo start > /proc/$p/ctl
 !mask
 ps | grep sleep
-echo hello-note > /proc/$p/note
-!gsleep 0.3
+echo hello-note > /proc/$p/note ; __import__("time").sleep(0.3)
 !mask
 ps | grep sleep | wc
 !mask

@@ -458,15 +458,9 @@ hamsh$ echo stop > /proc/$p/ctl
 === echo start > /proc/$p/ctl
 hamsh$ echo start > /proc/$p/ctl
 --- status 0
-@ 180 | a redirection's target is a whole word since 2026-12-11: `> /proc/$p/ctl` is the process's file; 0.8 cut the target at the `$` and tried to open the directory /proc/. The note is written
-=== echo hello-note > /proc/$p/note
-hamsh$ echo hello-note > /proc/$p/note
---- status 0
-@ 181 | a redirection's target is a whole word since 2026-12-11: `> /proc/$p/ctl` is the process's file; 0.8 cut the target at the `$` and tried to open the directory /proc/. The note ended the sleep it was posted to: the shell reports the job done
-=== ps | grep sleep | wc
-[N]+ Done sleep N
-hamsh$ ps | grep sleep | wc
-N N N
+@ 180 | a redirection's target is a whole word since 2026-12-11: `> /proc/$p/ctl` is the process's file; 0.8 cut the target at the `$` and tried to open the directory /proc/. The note is written and ends the sleep it was posted to; the shell waits 0.3 s of its own time in the same line (2026-12-16, as the kill below), so the job's end is always reported here: with the wait typed as lines of its own the report came with this command or the next, by how the PC's load cut the processor's time between the shell and the dying process (it failed a gate that way, three test runs side by side)
+=== echo hello-note > /proc/$p/note ; __import__("time").sleep(0.3)
+[3]+ Done sleep 50
 --- status 0
 @ 184 | a redirection's target is a whole word since 2026-12-11: `> /proc/$p/ctl` is the process's file; 0.8 cut the target at the `$` and tried to open the directory /proc/. The kill is written, and the shell waits 0.3 s of its own time in the same line (2026-12-11), so the job's end is always reported here: typed as two lines, the report came with this line or the next, by how the PC's load cut the processor's time between the shell and the dying process
 === echo kill > /proc/$p/ctl ; __import__("time").sleep(0.3)
