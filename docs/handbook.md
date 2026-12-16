@@ -2059,7 +2059,10 @@ test` and `make test-m4`, section 8c). Emulator only.
   long lines that began alike became one); `od -c` (and `-A n -t x1`,
   which is what it prints); `tee -a` and several files (`tee -a f` wrote
   a file named `-a`); `seq FIRST STEP LAST`, negative numbers, `-s`, `-w`
-  (`seq 1 2 7` printed 1 2); `echo -n`; `ps` prints the table alone and
+  (`seq 1 2 7` printed 1 2); `sort` is a merge sort (8 bytes a line more;
+  the insertion sort it was needed n*n/2 compares for an input in the
+  wrong order: `sort -rn` of 20,000 sorted numbers did not come back in
+  two minutes); `echo -n`; `ps` prints the table alone and
   takes `aux`, `-ef` (every process is always shown); `free` has a `used`
   column, `-m` and `-h`; `kill -TERM|-INT|-HUP|-KILL|-0 PID|%JOB...`,
   `kill -l`, and `kill 99999` says `no such process`; `wait PID` for

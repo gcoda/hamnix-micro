@@ -423,15 +423,65 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         idx_len[li] = cast[uint32](in_total - start)
         li = li + 1
 
-    # 4. Stable insertion sort (swap only on a strict ordering, so equal
-    #    keys keep input order). n^2/2 compares; the lines' places in the table move, not the lines.
-    kk: uint64 = 1
-    while kk < line_ct:
-        j: uint64 = kk
-        while j > 0 and sort_cmp(j - 1, j) > 0:
-            swap_lines(j - 1, j)
-            j = j - 1
-        kk = kk + 1
+    # 4. Sort, stable (equal keys keep the input's order).  A merge sort
+    #    from the table into a second one and back, 8 bytes a line more
+    #    (2026-12-15): n log n compares whatever the input's order.  Until
+    #    then an insertion sort, n*n/2 compares for an input in the wrong
+    #    order: `sort -rn` of 20,000 sorted numbers did not come back in
+    #    two minutes.  Without memory for the second table it is still
+    #    the insertion sort.
+    if line_ct > 16 and heap_need(tab + line_ct * 16 + 8) != 0:
+        idx_off = cast[Ptr[uint32]](cast[uint64](in_buf) + tab)
+        idx_len = cast[Ptr[uint32]](cast[uint64](in_buf) + tab + line_ct * 4)
+        t_off: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](in_buf) + tab + line_ct * 8)
+        t_len: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](in_buf) + tab + line_ct * 12)
+        width: uint64 = 1
+        while width < line_ct:
+            lo: uint64 = 0
+            w: uint64 = 0
+            while lo < line_ct:
+                mid: uint64 = lo + width
+                if mid > line_ct:
+                    mid = line_ct
+                hi: uint64 = lo + 2 * width
+                if hi > line_ct:
+                    hi = line_ct
+                ma: uint64 = lo
+                mc: uint64 = mid
+                while ma < mid or mc < hi:
+                    take_a: int32 = 0
+                    if mc >= hi:
+                        take_a = 1
+                    elif ma < mid and sort_cmp(ma, mc) <= 0:
+                        take_a = 1
+                    if take_a != 0:
+                        t_off[w] = idx_off[ma]
+                        t_len[w] = idx_len[ma]
+                        ma = ma + 1
+                    else:
+                        t_off[w] = idx_off[mc]
+                        t_len[w] = idx_len[mc]
+                        mc = mc + 1
+                    w = w + 1
+                lo = hi
+            # the table just written is the one to read next
+            so: Ptr[uint32] = idx_off
+            sl: Ptr[uint32] = idx_len
+            idx_off = t_off
+            idx_len = t_len
+            t_off = so
+            t_len = sl
+            width = width * 2
+    else:
+        idx_off = cast[Ptr[uint32]](cast[uint64](in_buf) + tab)
+        idx_len = cast[Ptr[uint32]](cast[uint64](in_buf) + tab + line_ct * 4)
+        kk: uint64 = 1
+        while kk < line_ct:
+            j: uint64 = kk
+            while j > 0 and sort_cmp(j - 1, j) > 0:
+                swap_lines(j - 1, j)
+                j = j - 1
+            kk = kk + 1
 
     # 5. Emit. With -u, drop a line whose KEY equals the previously
     #    emitted line's key (reverse ignored for equality).

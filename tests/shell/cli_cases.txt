@@ -348,6 +348,24 @@ $ sort f | uniq -c
 = 2 a
 = 1 b
 = 1 c
+# an input in the wrong order (an insertion sort: this did not come back
+# in two minutes), and the order of equal keys kept
+$ seq 1 20000 > big ; sort -rn big | head -2
+= 20000
+= 19999
+$ sort -rn big | sort -n | cmp - big ; rm big
+? 0
+$ printf '1 b\n1 a\n0 c\n2 z\n' | sort -n
+= 0 c
+= 1 b
+= 1 a
+= 2 z
+$ printf 'b\na\nc\na\nB\n' | sort -u
+> 4
+= B
+$ seq 1 17 | sort -r | head -2
+= 9
+= 8
 # a long line is a line (uniq cut it at 1023 bytes: two lines that began alike became one)
 $ x = 'a' * 1500 ; y = x + 'b' ; echo $x > long ; echo $y >> long ; uniq long | wc
 = 2 2 3003
