@@ -47,6 +47,32 @@ def check(cond, msg):
         fails += 1
 
 
+def who_in(d):
+    """The processes (this user's: the others' are not readable) whose directory or an open file is in d: "NAME(PID) ..."."""
+    out = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        links = [os.path.join("/proc", pid, "cwd")]
+        try:
+            links += [os.path.join("/proc", pid, "fd", f) for f in os.listdir(os.path.join("/proc", pid, "fd"))]
+        except OSError:
+            continue
+        for l in links:
+            try:
+                t = os.readlink(l)
+            except OSError:
+                continue
+            if t == d or t.startswith(d + "/"):
+                try:
+                    name = open(os.path.join("/proc", pid, "comm")).read().strip()
+                except OSError:
+                    name = "?"
+                out.append("%s(%s)" % (name, pid))
+                break
+    return " ".join(out)
+
+
 def fake_sys(base, ports):
     """A made-up /sys/class/tty: {name: interface string or None}."""
     subprocess.run(["rm", "-rf", base])
@@ -167,8 +193,32 @@ def main(argv):
                       "a read that the device never answers (/dev/eia1) is given up after %.1f s (%s), flushed, and the mount goes on" % (dt, err))
             else:
                 check(False, "no /dev/eia1 on this board to wait on")
+            # `fusermount3 -u DIR`, as a user types it.  Now and then the kernel refuses it ("Device or
+            # resource busy"): 2 of 382 runs of this test beside a gate's other work, 2 full runs of the
+            # tests (2026-12-14, 2026-12-15), never in 208 runs with only busy loops beside.  Until
+            # 2026-12-15 that failed the check below, which is about the tool: DIR stayed mounted and the
+            # tool went on serving it, as it should.  What holds DIR for that moment is NOT known.  This
+            # test has closed its files and its children have ended; when the refusal was caught again
+            # with this loop in place (1 of 204 runs, taken at the second try) no process of this user
+            # had its directory or an open file in DIR (who_in).  What is left: a process that is only
+            # looking a name up in DIR, or the kernel's own end of a file just closed (its RELEASE goes to
+            # the tool after close() has returned, one request at a time over the serial line; the last
+            # file was closed a moment ago, and the read before it held every request up for 5 s).  A
+            # user tries again, and so does this, every half second for 20 s, saying so.
             t2 = time.time()
-            ur = subprocess.run([hmfuse.fusermount(), "-u", mnt], capture_output=True, text=True)
+            tries = 0
+            seen = ""
+            while True:
+                tries += 1
+                ur = subprocess.run([hmfuse.fusermount(), "-u", mnt], capture_output=True, text=True)
+                if ur.returncode == 0 or "busy" not in (ur.stderr + ur.stdout) or time.time() - t2 > 20:
+                    break
+                if tries == 1:
+                    seen = who_in(mnt)
+                time.sleep(0.5)
+            if tries > 1:
+                print("[pcmount] (fusermount3 -u DIR was refused %d time%s, DIR busy, before it was taken; seen in DIR at the first refusal: %s)"
+                      % (tries - 1, "" if tries == 2 else "s", seen or "no process's directory or open file"), flush=True)
             try:
                 rc = p.wait(timeout=40)
             except subprocess.TimeoutExpired:
@@ -177,12 +227,10 @@ def main(argv):
             ok = rc == 0 and not still
             check(ok, "fusermount3 -u DIR: the tool gives the console back and ends with status 0; nothing is mounted")
             if not ok:
-                # what was seen, for whoever meets this again: it has failed in two full runs of the tests on a
-                # busy PC (2026-12-14, 2026-12-15; nothing of the tool's was in its log either time) and in 1 of
-                # 16 runs side by side while a gate ran, and in none of 170 other runs, loaded or not
+                # what was seen, for whoever meets this again
                 log.flush()
-                print("[pcmount]   fusermount3 -u: status %d, %r; the tool: %s after %.1f s; DIR %s; the tool's output: %r"
-                      % (ur.returncode, (ur.stderr or ur.stdout).strip(), "still running (killed)" if rc is None else "status %d" % rc,
+                print("[pcmount]   fusermount3 -u (%d tries): status %d, %r; the tool: %s after %.1f s; DIR %s; the tool's output: %r"
+                      % (tries, ur.returncode, (ur.stderr or ur.stdout).strip(), "still running (killed)" if rc is None else "status %d" % rc,
                          time.time() - t2, "still mounted" if still else "not mounted",
                          open(os.path.join(work, "mount.log")).read()[-600:]), flush=True)
         finally:
