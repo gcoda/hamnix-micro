@@ -1296,7 +1296,12 @@ def p9c_stat(n: uint32, fid: uint32, buf: Ptr[uint8], nbuf: uint64) -> int64:
         if r < 9 or sl + 9 > cast[uint32](r) or sl < 43:
             got = cast[int64](P9C_EIO)
         elif cast[uint64](sl) > nbuf:
-            got = -34
+            # a buffer too short for the record: its beginning is there
+            # (dcap bytes), whose first two say how long all of it is
+            # (fs/hvfs.ad _stat_encode: Plan 9's rule, and a little more)
+            got = cast[int64](nbuf)
+            if nbuf < 2:
+                got = -34
         else:
             got = cast[int64](sl)
     _op_end(c, ti, r, sent)

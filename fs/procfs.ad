@@ -56,6 +56,7 @@
 # opened (fs/hvfs.ad keeps it like a directory listing).
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from fs.dirsink import DirSink, ds_lines, ds_num
 from kernel.mpu import PieceSet, MPU_PIECES
 from kernel.sched.core import Thread, threads, current_thread, sched_now, sched_kill_pid, sched_note_pid, sched_stop_pid, sched_hang_pid, PF_PARKED, thread_kstack_used, proc_ustack_used, sched_switches, handler_stack_used, handler_stack_size, boot_stack_used, reap_kstack_max, proc_ustack_max, proc_ustack_max_name, KSTACK_DEFAULT, STACK_GUARD, THREAD_MAX, T_UNUSED, T_READY, T_RUNNING, T_BLOCKED, T_ZOMBIE, TF_PROC, TF_USER, TF_THREAD
 from mm.slab import kheap, uheap, km_reserve, km_data_refused, xheap, xheap_on, ext_ram_bytes, kc_fast, kc_ext, kc_live, kc_peak, kc_name, kc_policy, KC_N, KP_BULK, KP_ANY, km_water, km_ext_ctx, km_ext_bad, km_spill, km_bulk_fast, km_xreserve
@@ -892,19 +893,15 @@ def proc_render(which: uint32, buf: Ptr[uint8], cap: uint64) -> uint64:
 
 
 # The listing of /proc itself.
-def proc_listdir(buf: Ptr[uint8], cap: uint64) -> uint64:
-    pb: PBuf
-    pb.p = buf
-    pb.n = 0
-    pb.cap = cap
-    pb_s(&pb, "version\nuptime\ntasks\nmeminfo\nmounts\nrealtime\npower\nscreen\nkeys\nconsole\nstacks\nsvc\nblocks\n9p\n")
+def proc_listdir(s: Ptr[DirSink]):
+    if ds_lines(s, "version\nuptime\ntasks\nmeminfo\nmounts\nrealtime\npower\nscreen\nkeys\nconsole\nstacks\nsvc\nblocks\n9p\n") == 0:
+        return
     i: uint32 = 0
     while i < THREAD_MAX:
         if threads[i].state != T_UNUSED and (threads[i].flags & (TF_PROC | TF_THREAD)) == TF_PROC:
-            pb_u(&pb, cast[uint64](threads[i].tid), 0, 32)
-            pb_c(&pb, 10)
+            if ds_num(s, cast[uint64](threads[i].tid)) == 0:
+                return
         i = i + 1
-    return pb.n
 
 
 def _has(msg: Ptr[uint8], n: uint64, word: Ptr[uint8]) -> uint32:

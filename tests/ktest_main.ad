@@ -3053,6 +3053,140 @@ def nsu_thread(arg: uint64) -> int64:
     return 0
 
 
+# A directory with more names than the kernel holds at once (a window of
+# VFS_DIRBUF bytes, fs/hvfs.ad; 2026-12-16: the listing ended there before).
+# bd_name(i): "a-name-long-enough-for-the-window-NNN".
+bd_nm: Array[64, uint8]
+
+
+def bd_name(dir: Ptr[uint8], i: uint32) -> Ptr[uint8]:
+    o: uint32 = 0
+    while dir[o] != 0:
+        bd_nm[o] = dir[o]
+        o = o + 1
+    t: Ptr[uint8] = "/a-name-long-enough-for-the-window-"
+    k: uint32 = 0
+    while t[k] != 0:
+        bd_nm[o + k] = t[k]
+        k = k + 1
+    o = o + k
+    bd_nm[o] = cast[uint8](48 + i / 100)
+    bd_nm[o + 1] = cast[uint8](48 + (i / 10) % 10)
+    bd_nm[o + 2] = cast[uint8](48 + i % 10)
+    bd_nm[o + 3] = 0
+    return &bd_nm[0]
+
+
+# Read the rest of an open directory, `piece` bytes at a time: the lines
+# counted into *cnt, the numbers their names end with summed into *sum.  0
+# when every line is a name of bd_name's form.
+bd_carry: uint32 = 0
+bd_last3: Array[4, uint32]
+
+
+def bd_drain(fd: int32, piece: uint64, limit: uint64, cnt: Ptr[uint32], sum: Ptr[uint32]) -> uint32:
+    bad: uint32 = 0
+    got: uint64 = 0
+    while limit == 0 or got < limit:
+        n: int64 = vfs_read(fd, &ns_io[0], piece, 0)
+        if n <= 0:
+            break
+        got = got + cast[uint64](n)
+        i: int64 = 0
+        while i < n:
+            c: uint8 = ns_io[i]
+            if c == 10:
+                if bd_carry != 37:
+                    bad = bad + 1
+                cnt[0] = cnt[0] + 1
+                sum[0] = sum[0] + (bd_last3[0] - 48) * 100 + (bd_last3[1] - 48) * 10 + (bd_last3[2] - 48)
+                bd_carry = 0
+            else:
+                bd_last3[0] = bd_last3[1]
+                bd_last3[1] = bd_last3[2]
+                bd_last3[2] = cast[uint32](c)
+                bd_carry = bd_carry + 1
+            i = i + 1
+    return bad
+
+
+def bd_thread(arg: uint64) -> int64:
+    me: Ptr[Thread] = current_thread()
+    vfs_ns_split(me, 0)
+    vfs_mkdir("/tmp/bd")
+    vfs_mkdir("/tmp/bd2")
+    i: uint32 = 0
+    made: uint32 = 0
+    while i < 300:
+        if ns_put(bd_name("/tmp/bd", i), "") == 0:
+            made = made + 1
+        i = i + 1
+    # 300 names of 37 bytes: 11400 bytes of listing, VFS_DIRBUF is 8192
+    cnt: uint32 = 0
+    sum: uint32 = 0
+    fd: int32 = vfs_open("/tmp/bd", OREAD)
+    bd_carry = 0
+    bad: uint32 = bd_drain(fd, 100, 0, &cnt, &sum)
+    check(cast[uint32](made == 300 and fd >= 0 and bad == 0 and cnt == 300 and sum == 44850), "directory: 300 names (11400 bytes, more than one window of 8192): all of them read, each once, 100 bytes at a time")
+    c2: uint32 = 0
+    s2: uint32 = 0
+    end: int64 = vfs_lseek(fd, 0, 2)
+    back: int64 = vfs_lseek(fd, 0, 0)
+    bd_carry = 0
+    bad = bd_drain(fd, 511, 0, &c2, &s2)
+    check(cast[uint32](end == -29 and back == 0 and bad == 0 and c2 == 300 and s2 == 44850), "directory: lseek to its start reads it again, whole; its end cannot be sought (no length is known)")
+    vfs_close(fd)
+    # an entry that goes while the directory is read: the others each once
+    fd = vfs_open("/tmp/bd", OREAD)
+    c2 = 0
+    s2 = 0
+    bd_carry = 0
+    bad = bd_drain(fd, 380, 3800, &c2, &s2)
+    vfs_unlink(bd_name("/tmp/bd", 0))
+    vfs_unlink(bd_name("/tmp/bd", 299))
+    bad = bad + bd_drain(fd, 380, 0, &c2, &s2)
+    vfs_close(fd)
+    check(cast[uint32](bad == 0 and c2 == 299 and s2 == 44850 - 299), "directory: a name removed behind the reader and one before it: every other name is still read once")
+    # a union: the names of the second member that the first has are left out, across windows
+    i = 290
+    while i < 310:
+        ns_put(bd_name("/tmp/bd2", i), "")
+        i = i + 1
+    ok: uint32 = cast[uint32](vfs_bind("/tmp/bd", "/tmp/bd2", MAFTER) == 0)
+    fd = vfs_open("/tmp/bd", OREAD)
+    c2 = 0
+    s2 = 0
+    bd_carry = 0
+    bad = bd_drain(fd, 200, 0, &c2, &s2)
+    vfs_close(fd)
+    # 1..298 of the first, then 299 and 300..309 of the second (0 and 299 are gone from the first)
+    check(cast[uint32](ok != 0 and bad == 0 and c2 == 309 and s2 == 44850 + 3045), "directory: a union of two directories, read in windows: a name both have is listed once")
+    vfs_unmount(cast[Ptr[uint8]](0), "/tmp/bd")
+    i = 0
+    while i < 310:
+        vfs_unlink(bd_name("/tmp/bd", i))
+        vfs_unlink(bd_name("/tmp/bd2", i))
+        i = i + 1
+    # stat with a buffer too short for the record: its beginning, and the
+    # first two bytes say how long all of it is (Plan 9's rule, and more)
+    ns_put(bd_name("/tmp/bd", 7), "twelve bytes")
+    whole: int64 = vfs_stat(bd_name("/tmp/bd", 7), &ns_io[0], 511)
+    sz: uint32 = cast[uint32](ns_io[0]) | (cast[uint32](ns_io[1]) << 8)
+    ok = cast[uint32](whole == 43 + 37 + 24 and cast[int64](sz) + 2 == whole and ns_io[33] == 12 and ns_io[41] == 37 and ns_io[43] == 97)
+    ns_io[0] = 0
+    ns_io[1] = 0
+    ns_io[2] = 0x55
+    two: int64 = vfs_stat(bd_name("/tmp/bd", 7), &ns_io[0], 2)
+    ok = ok & cast[uint32](two == 2 and (cast[uint32](ns_io[0]) | (cast[uint32](ns_io[1]) << 8)) == sz and ns_io[2] == 0x55)
+    ns_io[64] = 0x55
+    part: int64 = vfs_stat(bd_name("/tmp/bd", 7), &ns_io[0], 64)
+    ok = ok & cast[uint32](part == 64 and (cast[uint32](ns_io[0]) | (cast[uint32](ns_io[1]) << 8)) == sz and ns_io[33] == 12 and ns_io[41] == 37 and ns_io[43] == 97 and ns_io[63] == 111 and ns_io[64] == 0x55)
+    check(cast[uint32](ok != 0 and vfs_stat(bd_name("/tmp/bd", 7), &ns_io[0], 1) == -34), "stat with a short buffer: 2 bytes get the whole record's size (Plan 9); 64 get its first 64, the length and the name's length right, nothing written behind; 1 byte is refused")
+    vfs_unlink(bd_name("/tmp/bd", 7))
+    check(cast[uint32](vfs_unlink("/tmp/bd") == 0 and vfs_unlink("/tmp/bd2") == 0), "directory: emptied and removed")
+    return 0
+
+
 def test_ns():
     printk0("-- 17. namespaces: per-process mount tables, bind, union directories\n")
     nul: Ptr[uint8] = cast[Ptr[uint8]](0)
@@ -3066,6 +3200,8 @@ def test_ns():
     join(ht[0].tid)
     ut: Ptr[Thread] = thread_create("nsu", cast[uint64](&nsu_thread), 0, 2, 8192, 0)
     join(ut[0].tid)
+    bt: Ptr[Thread] = thread_create("bd", cast[uint64](&bd_thread), 0, 2, 8192, 0)
+    join(bt[0].tid)
     check(cast[uint32](ns_tabs_live == tabs0), "ns: a group's table is freed with its last thread")
     code: int64 = run_prog("/bin/ptest", "ns", nul, nul)
     printk1("   ptest ns -> %d\n", cast[uint64](code))

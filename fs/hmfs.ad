@@ -31,6 +31,7 @@
 from drivers.flash.flash import flash_read, flash_prog, flash_erase, fl_sector, fl_present
 from mm.slab import kfree, kmalloc_data, kmalloc_c, KC_FS
 from kernel.rt import rt_memcpy, rt_memset
+from fs.dirsink import DirSink, ds_put, ds_count
 
 HM_MAGIC: uint32 = 0x53464D48       # "HMFS"
 HM_VERSION: uint32 = 1
@@ -931,12 +932,18 @@ def _dset(v: Ptr[HmVol], d: Ptr[uint8], pos: uint32, ino: uint32, typ: uint32) -
 
 
 # Call: for each entry of directory d.  Used by list and the empty test:
-# mode 0 counts entries (1 at the first), mode 1 appends "NAME\n" to buf.
-def _dscan(v: Ptr[HmVol], d: Ptr[uint8], mode: uint32, buf: Ptr[uint8], cap: uint32, off: Ptr[uint32]) -> int32:
+# mode 0 counts entries (1 at the first), mode 1 gives the names to the
+# sink, from the entry at offset s.cur of the directory on (an offset
+# stays an entry's own when others are deleted; a block is always read
+# from its start, since a record's length may have changed).
+def _dscan(v: Ptr[HmVol], d: Ptr[uint8], mode: uint32, s: Ptr[DirSink]) -> int32:
     p: Array[8, uint8]
     eh: Array[8, uint8]
+    nm: Array[256, uint8]
     nb: uint32 = _g32(d, 8) >> v[0].bshift
     bi: uint32 = 0
+    if mode != 0:
+        bi = cast[uint32](s[0].cur >> v[0].bshift)
     while bi < nb:
         rc: int32 = _t_get(v, _top(d), HM_K, _ih(d), bi, &p[0])
         if rc < 0:
@@ -956,14 +963,17 @@ def _dscan(v: Ptr[HmVol], d: Ptr[uint8], mode: uint32, buf: Ptr[uint8], cap: uin
                 if _g32(&eh[0], 0) != 0:
                     if mode == 0:
                         return 1
-                    nl: uint32 = cast[uint32](eh[6])
-                    if off[0] + nl + 1 <= cap:
-                        if _rd(v, a + cast[uint64](o) + 8, _at(buf, off[0]), nl) < 0:
+                    here: uint64 = (cast[uint64](bi) << v[0].bshift) + cast[uint64](o)
+                    if here >= s[0].cur:
+                        nl: uint32 = cast[uint32](eh[6])
+                        if _rd(v, a + cast[uint64](o) + 8, &nm[0], nl) < 0:
                             return HM_EIO
-                        buf[off[0] + nl] = 10
-                        off[0] = off[0] + nl + 1
+                        if ds_put(s, &nm[0], cast[uint64](nl), here + cast[uint64](rl)) == 0:
+                            return 0
                 o = o + rl
         bi = bi + 1
+        if mode != 0 and s[0].cur < (cast[uint64](bi) << v[0].bshift):
+            s[0].cur = cast[uint64](bi) << v[0].bshift
     return 0
 
 
@@ -1769,23 +1779,35 @@ def hm_stat(v: Ptr[HmVol], path: Ptr[uint8], st: Ptr[HmStat]) -> int32:
     return 1
 
 
-# Append the names in directory `path` to buf[0..off) as "NAME\n" lines.
-# The new length (unchanged if `path` is not a directory).
-def hm_list(v: Ptr[HmVol], path: Ptr[uint8], buf: Ptr[uint8], cap: uint32, off: uint32) -> uint32:
+# The names in directory `path` into the sink (nothing if `path` is not a
+# directory).
+def hm_list_s(v: Ptr[HmVol], path: Ptr[uint8], s: Ptr[DirSink]):
     m: Array[128, uint8]
     ino: uint32 = 0
     dir: uint32 = 0
     lo: uint32 = 0
     ll: uint32 = 0
     if v[0].mounted == 0:
-        return off
+        return
     if _walkp(v, path, &ino, &dir, &lo, &ll) != 1:
-        return off
+        return
     if _iget(v, &v[0].c, ino, &m[0]) < 0 or m[0] != HT_DIR:
-        return off
-    o: uint32 = off
-    _dscan(v, &m[0], 1, buf, cap, &o)
-    return o
+        return
+    _dscan(v, &m[0], 1, s)
+
+
+# ... appended to buf[0..off) as "NAME\n" lines, as many as fit; the new
+# length.  (The tests'; the kernel reads a directory in pieces.)
+def hm_list(v: Ptr[HmVol], path: Ptr[uint8], buf: Ptr[uint8], cap: uint32, off: uint32) -> uint32:
+    s: DirSink
+    s.buf = buf
+    s.cap = cast[uint64](cap)
+    s.n = cast[uint64](off)
+    s.cur = 0
+    s.idx = 0
+    s.full = 0
+    hm_list_s(v, path, &s)
+    return cast[uint32](s.n)
 
 
 # Make a file or directory at path[lo..lo+ll) in directory `dir`; its inode.
@@ -1895,7 +1917,7 @@ def hm_unlink(v: Ptr[HmVol], path: Ptr[uint8]) -> int32:
         return rc
     if m[0] == HT_DIR:
         o: uint32 = 0
-        e: int32 = _dscan(v, &m[0], 0, cast[Ptr[uint8]](0), 0, &o)
+        e: int32 = _dscan(v, &m[0], 0, cast[Ptr[DirSink]](0))
         if e < 0:
             return e
         if e != 0:
@@ -1966,7 +1988,7 @@ def hm_rename(v: Ptr[HmVol], a: Ptr[uint8], b: Ptr[uint8]) -> int32:
             return HM_EISDIR
         if mb[0] == HT_DIR:
             o: uint32 = 0
-            e: int32 = _dscan(v, &mb[0], 0, cast[Ptr[uint8]](0), 0, &o)
+            e: int32 = _dscan(v, &mb[0], 0, cast[Ptr[DirSink]](0))
             if e < 0:
                 return e
             if e != 0:

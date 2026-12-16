@@ -83,6 +83,16 @@ a1
 a2
 b1
 --- status 0
+@ 92 | a redirection that cannot be opened says the kernel's reason, whatever it is (2026-12-16: only three reasons were passed on, the rest ended as "cannot open output file")
+=== echo x > /nonexistent/dir/file
+hamsh$ echo x > /nonexistent/dir/file
+echo: redirect: cannot open output file: directory does not exist
+--- status 1
+@ 94 | a redirection that cannot be opened says the kernel's reason, whatever it is (2026-12-16: only three reasons were passed on, the rest ended as "cannot open output file")
+=== echo x > /bin/readonly
+hamsh$ echo x > /bin/readonly
+echo: redirect: cannot open output file: file does not exist
+--- status 1
 @ 97 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. /bin has plumb since the plumber (2026-12-08). sntp since 2026-12-12 (the clock from a time server). Since 2026-12-12 also chmod and usertest (users and permissions, docs/users.md). Since 2026-12-12 also hget, httpd and sftpd (docs/net.md 2b). Since 2026-12-13 also mkhmfs and fsck (docs/fs.md). Since 2026-12-13 also adderc (Adder compiled on the device, docs/onboard-compiler.md). Since 2026-12-14 also phoned, phone and sms (the phone, docs/phone.md).
 === ls /bin | grep -v flash | wc
 hamsh$ ls /bin | grep -v flash | wc

@@ -33,6 +33,7 @@
 # fs/procfs.ad).  Here a record is 136 bytes of kernel heap while it is
 # published, eight at most, and the mailbox is four requests.
 
+from fs.dirsink import DirSink, ds_lines, ds_count, ds_len
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import sched_now, set_current_errstr
 from mm.slab import kfree, kmalloc_c, KC_SMALL
@@ -226,19 +227,15 @@ def svc_render(which: uint32, buf: Ptr[uint8], cap: uint64) -> uint64:
 
 
 # The listing of /proc/svc.
-def svc_listdir(buf: Ptr[uint8], cap: uint64) -> uint64:
-    sb: SBuf
-    sb.p = buf
-    sb.n = 0
-    sb.cap = cap
-    _s(&sb, "ctl\n")
+def svc_listdir(s: Ptr[DirSink]):
+    if ds_lines(s, "ctl\n") == 0:
+        return
     i: uint32 = 0
     while i < SVCP_MAX:
         if svcp[i] != 0:
-            _s(&sb, &_rec(i)[0].name[0])
-            _c(&sb, 10)
+            if ds_count(s, &_rec(i)[0].name[0], ds_len(&_rec(i)[0].name[0])) == 0:
+                return
         i = i + 1
-    return sb.n
 
 
 def _enqueue(verb: int32, name: Ptr[uint8]) -> int32:

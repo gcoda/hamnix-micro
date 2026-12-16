@@ -1673,6 +1673,16 @@ nhc="$(grep -c '^\[hmfs\] ok: ' $B/hmfs-card.txt)"
 python3 -I tests/shell/names_test.py $B $MACHINE > $B/names.txt 2>&1; nmrc=$?
 grep -v ' ok: ' $B/names.txt | sed 's/^/[test] /'
 [ $nmrc -eq 0 ] && ok "names: long names on /tmp, /sd and /n/card: $(grep -c '^\[names\] ok: ' $B/names.txt) checks" || bad "names: long names: status $nmrc ($B/names.txt)"
+# A directory of 900 and 1000 files on the same three: listed whole by ls,
+# the shell, cp -r, rm -r, a 9P mount and a union (tests/shell/bigdir_test.py).
+python3 -I tests/shell/bigdir_test.py $B $MACHINE > $B/bigdir.txt 2>&1; bdrc=$?
+grep -v ' ok: ' $B/bigdir.txt | sed 's/^/[test] /'
+[ $bdrc -eq 0 ] && ok "bigdir: directories of 900 and 1000 files on /tmp, /sd and /n/card: $(grep -c '^\[bigdir\] ok: ' $B/bigdir.txt) checks" || bad "bigdir: large directories: status $bdrc ($B/bigdir.txt)"
+# What took less than it was given and said nothing: a builtin's output in
+# a pipeline, a redirection's reason, export, a long glob (tests/shell/silent_test.py).
+python3 -I tests/shell/silent_test.py $B $MACHINE > $B/silent.txt 2>&1; slrc=$?
+grep -v ' ok: ' $B/silent.txt | sed 's/^/[test] /'
+[ $slrc -eq 0 ] && ok "silent: nothing dropped without a word: $(grep -c '^\[silent\] ok: ' $B/silent.txt) checks" || bad "silent: status $slrc ($B/silent.txt)"
 # The shell, 9P and tools/norfs.py, with the chip's content carried from
 # one emulator run to the next (tests/flash/session.py).
 python3 -I tests/flash/session.py $B $MACHINE > $B/flash-session.txt 2>&1; frc=$?

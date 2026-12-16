@@ -38,7 +38,6 @@ extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_close(fd: int32) -> int32
 extern def sys_mkdir(path: Ptr[char]) -> int32
 extern def sys_stat_p9(path: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64) -> int64
-from lib.p9 import p9_listdir
 
 
 # CP_BUF (one read or write) and CP_LIST_CAP (a directory's names, per level
@@ -194,83 +193,115 @@ def path_is_dir(path: Ptr[char]) -> int32:
     return 0
 
 
+# What was not copied, and why: "cp: PATH: WHY".
+def not_copied(path: Ptr[uint8], why: Ptr[uint8]):
+    write_str(2, "cp: ")
+    write_str(2, path)
+    write_str(2, why)
+    write_str(2, "\n")
+
+
 # Depth-first walker. `src_path` and `dst_path` are pre-loaded by
-# the caller (initial mkdir already done). Walks one level of
-# src_path's directory listing and recurses. Returns 0 on success,
-# -1 on any unrecoverable error.
+# the caller (initial mkdir already done). Walks src_path's directory
+# and recurses.  Returns 0, or -1 when something was not copied (said).
+#
+# Hamnix Micro, 2026-12-16: nothing is left out without a word.  The
+# directory is read as a stream, CP_LIST_CAP bytes of the level's slice at
+# a time (its first 1024 names' worth was copied until then, and the rest
+# left out with status 0); a path longer than 255 bytes, a directory below
+# the eighth level, a directory that cannot be made or read and a file that
+# cannot be copied are each said, and the status is then 1.
 def walk(src_len: uint64, dst_len: uint64, depth: int32) -> int32:
     if depth >= MAX_DEPTH:
-        write_str(2, "cp: max recursion depth reached, skipping ")
-        write_str(2, &src_path[0])
-        write_str(2, "\n")
-        return 0
+        not_copied(&src_path[0], ": not copied: more than 8 directories deep")
+        return -1
     lv: uint64 = hmicro_heap((cast[uint64](depth) + 1) * CP_LIST_CAP)
     if lv == 0:
-        write_str(2, "cp: out of memory at ")
-        write_str(2, &src_path[0])
-        write_str(2, "\n")
+        not_copied(&src_path[0], ": not copied: out of memory")
         return -1
     lbuf: Ptr[uint8] = cast[Ptr[uint8]](lv + cast[uint64](depth) * CP_LIST_CAP)
-    n: int64 = p9_listdir(cast[Ptr[char]](&src_path[0]),
-                          lbuf, CP_LIST_CAP)
-    if n < 0:
-        # Source isn't readable as a directory anymore — odd, but
-        # treat as "nothing to copy" rather than a hard fail; the
-        # initial mkdir already happened.
-        return 0
-    nu: uint64 = cast[uint64](n)
-    i: uint64 = 0
-    while i < nu:
-        j: uint64 = i
-        while j < nu and lbuf[j] != 10:
-            j = j + 1
-        ent_len: uint64 = j - i
-        skip: int32 = 0
-        if ent_len == 0:
-            skip = 1
-        if ent_len == 1 and lbuf[i] == 46:
-            skip = 1                                # "."
-        if ent_len == 2 and lbuf[i] == 46 and lbuf[i + 1] == 46:
-            skip = 1                                # ".."
-        if skip == 0:
-            new_src_len: uint64 = path_append(
-                &src_path[0], src_len,
-                cast[Ptr[uint8]](
-                    cast[uint64](lbuf) + i),
-                ent_len)
-            new_dst_len: uint64 = path_append(
-                &dst_path[0], dst_len,
-                cast[Ptr[uint8]](
-                    cast[uint64](lbuf) + i),
-                ent_len)
-            if new_src_len != 0 and new_dst_len != 0:
-                # Probe: dir-or-file dispatch.
-                if path_is_dir(
-                        cast[Ptr[char]](&src_path[0])) != 0:
+    fd: int32 = sys_open(cast[Ptr[char]](&src_path[0]))
+    if fd < 0:
+        write_str(2, "cp: cannot read directory ")
+        write_str(2, &src_path[0])
+        write_str(2, ": ")
+        write_str(2, cli_reason())
+        write_str(2, "\n")
+        return -1
+    bad: int32 = 0
+    have: uint64 = 0
+    while True:
+        n: int64 = sys_read(fd, cast[Ptr[uint8]](cast[uint64](lbuf) + have), CP_LIST_CAP - have)
+        if n < 0:
+            not_copied(&src_path[0], ": the directory cannot be read to its end")
+            bad = -1
+        if n <= 0:
+            break
+        nu: uint64 = have + cast[uint64](n)
+        i: uint64 = 0
+        while i < nu:
+            j: uint64 = i
+            while j < nu and lbuf[j] != 10:
+                j = j + 1
+            if j == nu:
+                break                               # an unfinished name: the next read ends it
+            ent_len: uint64 = j - i
+            skip: int32 = 0
+            if ent_len == 0:
+                skip = 1
+            if ent_len == 1 and lbuf[i] == 46:
+                skip = 1                            # "."
+            if ent_len == 2 and lbuf[i] == 46 and lbuf[i + 1] == 46:
+                skip = 1                            # ".."
+            if skip == 0:
+                new_src_len: uint64 = path_append(&src_path[0], src_len, cast[Ptr[uint8]](cast[uint64](lbuf) + i), ent_len)
+                new_dst_len: uint64 = path_append(&dst_path[0], dst_len, cast[Ptr[uint8]](cast[uint64](lbuf) + i), ent_len)
+                if new_src_len == 0 or new_dst_len == 0:
+                    lbuf[j] = 0
+                    write_str(2, "cp: ")
+                    if new_src_len == 0:
+                        write_str(2, &src_path[0])
+                    else:
+                        write_str(2, &dst_path[0])
+                    write_str(2, "/")
+                    write_str(2, cast[Ptr[uint8]](cast[uint64](lbuf) + i))
+                    write_str(2, ": not copied: the path is longer than 255 bytes\n")
+                    lbuf[j] = 10
+                    bad = -1
+                elif path_is_dir(cast[Ptr[char]](&src_path[0])) != 0:
                     # Create the matching dir at the destination.
-                    rc: int32 = sys_mkdir(
-                        cast[Ptr[char]](&dst_path[0]))
                     # -17 (EEXIST) is benign — the dir already
-                    # existed (e.g. user re-ran cp -r); other
-                    # negatives mean we can't recurse there.
+                    # existed (e.g. user re-ran cp -r).
+                    rc: int32 = sys_mkdir(cast[Ptr[char]](&dst_path[0]))
                     if rc == 0 or rc == -17:
-                        walk(new_src_len, new_dst_len, depth + 1)
+                        if walk(new_src_len, new_dst_len, depth + 1) != 0:
+                            bad = -1
                         # (the heap may have moved when the level below
                         # made it longer: user/rt/rt.ad hmicro_heap)
                         lbuf = cast[Ptr[uint8]](hmicro_heap((cast[uint64](depth) + 1) * CP_LIST_CAP) + cast[uint64](depth) * CP_LIST_CAP)
                     else:
                         write_str(2, "cp: cannot mkdir ")
                         write_str(2, &dst_path[0])
+                        write_str(2, ": ")
+                        write_str(2, cli_reason())
                         write_str(2, "\n")
-                else:
-                    copy_file(
-                        cast[Ptr[char]](&src_path[0]),
-                        cast[Ptr[char]](&dst_path[0]))
-            # Prune the appended segment back off before next sibling.
-            src_path[src_len] = 0
-            dst_path[dst_len] = 0
-        i = j + 1
-    return 0
+                        bad = -1
+                elif copy_file(cast[Ptr[char]](&src_path[0]), cast[Ptr[char]](&dst_path[0])) != 0:
+                    bad = -1
+                # Prune the appended segment back off before next sibling.
+                src_path[src_len] = 0
+                dst_path[dst_len] = 0
+            i = j + 1
+        # the unfinished name to the front
+        have = 0
+        while i < nu:
+            lbuf[have] = lbuf[i]
+            have = have + 1
+            i = i + 1
+        if have == CP_LIST_CAP:
+            have = 0                                # (cannot be: no name is that long)
+    sys_close(fd)
+    return bad
 
 
 # Find the basename of `s` (everything after the last '/'). Returns
@@ -421,9 +452,12 @@ def cp_one(src: Ptr[char], dst: Ptr[char], recursive: int32) -> int32:
     if rc != 0 and rc != -17:
         write_str(2, "cp: cannot mkdir ")
         write_str(2, &dst_path[0])
+        write_str(2, ": ")
+        write_str(2, cli_reason())
         write_str(2, "\n")
         return 1
-    walk(src_len, dst_len, 0)
+    if walk(src_len, dst_len, 0) != 0:
+        return 1
     return 0
 
 

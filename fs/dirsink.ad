@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- a directory's listing in pieces (2026-12-16).
+#
+# A directory that is open is read as text, a "NAME\n" line for each entry.
+# The kernel does not hold the whole listing (it held 8 KB of it, and a
+# directory with more names was cut short without a word): it holds one
+# WINDOW of it, and makes the next one when the reader gets there
+# (fs/hvfs.ad, _dir_fill).  A DirSink is what a file system fills a window
+# through:
+#
+#   cur    where the lister starts, and, when it returns, where the next
+#          window starts.  What the number means is the lister's own affair:
+#          a slot of the RAM file system's table, a directory entry's index
+#          on a FAT volume, an offset in an hmfs directory, or simply how
+#          many entries were given (ds_count).  0 is the start.
+#   full   set when an entry did not fit: there is more.
+#
+# Only whole lines are written.  A window has room for the longest name
+# (512 bytes at least, a name 255), so a lister always moves.
+from kernel.rt import rt_memcpy
+
+
+class DirSink:
+    buf: Ptr[uint8]
+    cap: uint64
+    n: uint64                       # bytes of buf in use
+    cur: uint64
+    idx: uint64                     # ds_count: entries seen in this call
+    full: uint32
+
+
+# One name, by a lister with a position of its own: `next` is where the
+# listing goes on after this entry.  1: taken.  0: no room (stop; the entry
+# is the first of the next window).
+def ds_put(s: Ptr[DirSink], name: Ptr[uint8], l: uint64, next: uint64) -> uint32:
+    if s[0].n + l + 1 > s[0].cap:
+        s[0].full = 1
+        return 0
+    rt_memcpy(cast[uint64](s[0].buf) + s[0].n, cast[uint64](name), l)
+    s[0].buf[s[0].n + l] = 10
+    s[0].n = s[0].n + l + 1
+    s[0].cur = next
+    return 1
+
+
+# One name, by a lister that counts: the first `cur` entries are passed
+# over.  1: go on.  0: no room (stop).
+def ds_count(s: Ptr[DirSink], name: Ptr[uint8], l: uint64) -> uint32:
+    if s[0].idx < s[0].cur:
+        s[0].idx = s[0].idx + 1
+        return 1
+    if ds_put(s, name, l, s[0].idx + 1) == 0:
+        return 0
+    s[0].idx = s[0].idx + 1
+    return 1
+
+
+def ds_len(name: Ptr[uint8]) -> uint64:
+    l: uint64 = 0
+    while name[l] != 0:
+        l = l + 1
+    return l
+
+
+# Every line of a text ("a\nb\n"), counted.  1: go on.  0: no room.
+def ds_lines(s: Ptr[DirSink], text: Ptr[uint8]) -> uint32:
+    i: uint64 = 0
+    while text[i] != 0:
+        l: uint64 = 0
+        while text[i + l] != 0 and text[i + l] != 10:
+            l = l + 1
+        if ds_count(s, cast[Ptr[uint8]](cast[uint64](text) + i), l) == 0:
+            return 0
+        i = i + l
+        if text[i] == 10:
+            i = i + 1
+    return 1
+
+
+# A decimal number as a name, counted.
+def ds_num(s: Ptr[DirSink], v: uint64) -> uint32:
+    d: Array[24, uint8]
+    n: uint32 = 24
+    if v == 0:
+        n = n - 1
+        d[n] = 48
+    while v != 0:
+        n = n - 1
+        d[n] = cast[uint8](48 + v % 10)
+        v = v / 10
+    return ds_count(s, &d[n], cast[uint64](24 - n))

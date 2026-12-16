@@ -54,7 +54,7 @@ status 0
 --- status 0
 === echo builtin > /nonexistent/dir/f
 hamsh$ echo builtin > /nonexistent/dir/f
-echo: redirect: cannot open output file
+echo: redirect: cannot open output file: directory does not exist
 --- status 1
 === echo status $status
 hamsh$ echo status $status

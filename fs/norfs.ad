@@ -39,6 +39,7 @@
 from drivers.flash.flash import flash_read, flash_prog, flash_erase, flash_sync, fl_present, fl_size, fl_sector
 from mm.slab import kfree, kmalloc_data, kmalloc_c, KC_FS
 from kernel.rt import rt_memcpy, rt_memset
+from fs.dirsink import DirSink, ds_count
 
 NF_MAGIC: uint32 = 0x53464E48       # "HNFS"
 NF_VERSION: uint32 = 1
@@ -1193,28 +1194,44 @@ def nf_stat(path: Ptr[uint8], r: Ptr[NfRec]) -> int32:
     return k
 
 
-# Append the names in directory `path` to buf[0..off) as "NAME\n" lines.
-# The new length (unchanged if `path` is not a directory).
-def nf_list(path: Ptr[uint8], buf: Ptr[uint8], cap: uint32, off: uint32) -> uint32:
+# The names in directory `path` into the sink (nothing if `path` is not a
+# directory).  The records are counted: the first s.cur of the directory are
+# passed over (a record has no place of its own that lasts; the log moves).
+def nf_list_s(path: Ptr[uint8], s: Ptr[DirSink]):
     r: NfRec
+    nm: Array[64, uint8]
     pid: uint32 = 0
     lo: uint32 = 0
     ll: uint32 = 0
     if nf_mounted == 0:
-        return off
+        return
     k: int32 = _walk(path, &r, &pid, &lo, &ll)
     dir: uint32 = 1
     if k == 1 and r.typ == T_DIR:
         dir = r.id
     elif k != 2:
-        return off
+        return
     _it_init(&r, NF_NONE)
     while _it_next(&r) != 0:
-        if r.live == 0xFF and r.typ != T_SUPER and r.parent == dir and off + r.nlen + 1 <= cap:
-            _rd(_addr(&r) + NF_RH, _at(cast[uint64](buf), off), r.nlen)
-            buf[off + r.nlen] = 10
-            off = off + r.nlen + 1
-    return off
+        if r.live == 0xFF and r.typ != T_SUPER and r.parent == dir and r.nlen <= 64:
+            if s[0].idx >= s[0].cur:
+                _rd(_addr(&r) + NF_RH, &nm[0], r.nlen)
+            if ds_count(s, &nm[0], cast[uint64](r.nlen)) == 0:
+                return
+
+
+# ... appended to buf[0..off) as "NAME\n" lines, as many as fit; the new
+# length.  (The tests'; the kernel reads a directory in pieces.)
+def nf_list(path: Ptr[uint8], buf: Ptr[uint8], cap: uint32, off: uint32) -> uint32:
+    s: DirSink
+    s.buf = buf
+    s.cap = cast[uint64](cap)
+    s.n = cast[uint64](off)
+    s.cur = 0
+    s.idx = 0
+    s.full = 0
+    nf_list_s(path, &s)
+    return cast[uint32](s.n)
 
 
 def _free_blocks(addr: uint32, nlen: uint32, plen: uint32):

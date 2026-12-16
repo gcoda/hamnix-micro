@@ -3090,20 +3090,122 @@ These follow from the design above; the README has the full list.
   than 255 bytes was refused as "bad address"; `cat` of a directory whose
   name had more than 125 bytes printed nothing, and the plumber, Files and
   the editor took a file whose name had more than 61 bytes for one that is
-  not there (their stat buffers of 128 and 192 bytes: the kernel now cuts
-  the name in a stat record that does not fit, from 67 bytes on, and the
-  kind, mode and length are always there; 512 bytes hold every name);
+  not there (their stat buffers of 128 and 192 bytes: see "A stat buffer
+  too short", below);
   `grep` with a pattern of 60 characters ran out of its stack (the matcher
   called itself three deep for every character; a text now costs none);
   flick's Music left a file whose name had more than 53 bytes out of its
   list, and read only the first 511 bytes of the folder's listing (it
   lists names of 255 bytes now, sixteen files and 976 bytes of paths in all, and
-  says so in a notification when files are left out). Still so: a
-  directory's listing is at most 8 KB of names (`VFS_DIRBUF`; what does not
-  fit is left out of `ls`, about 400 names of 20 bytes), and Audiobooks
-  leaves a book whose name has 40 bytes or more, and a chapter file whose
-  name has 48 or more, out of its lists (not fixed: its resume file keeps
-  the name in that room).
+  says so in a notification when files are left out; later that day it
+  lists every file, and Audiobooks' names are whole:
+  [`flick-micro.md`](flick-micro.md), sections 6b and 6c).
+* **A stat buffer too short for the record** gets the record's beginning,
+  as much as it holds, and the call returns that many bytes; the first two
+  bytes say the size of the whole record less themselves, as always. So
+  `size + 2` greater than what the call returned means "not whole", and
+  asking again with `size + 2` bytes gets all of it. That is Plan 9's rule
+  and a little more: Plan 9's stat(2) returns the two bytes alone ("the
+  return value will be BIT16SZ and the two bytes returned will contain
+  the initial count field of the returned data; retrying with nedir equal
+  to that value plus BIT16SZ should succeed"), and a buffer of two bytes
+  gets exactly that here. The more is for the callers that want the kind,
+  the mode or the length and ask with 128 or 192 bytes (`cat`'s "is a
+  directory", the plumber, Files, the editor): those fields are in the
+  first 41 bytes. Nothing returned is other than the record says: the
+  name's length at byte 41 is the whole name's, of which the buffer may
+  hold a part. The same for a file of the kernel's own file systems and
+  for one on a 9P mount (`fs/hvfs.ad` `_stat_encode`, `fs/p9c.ad`
+  `p9c_stat`), since 2026-12-16; emulator only, and over 9P checked only
+  with whole records (`ls -l` of long names on a mount): the kernel tests
+  try 1, 2, 64 and 511 bytes on the RAM file system. For a few hours
+  before, the kernel's own file systems cut the name and wrote a record
+  that looked whole (a caller could not tell), and a 9P mount refused the
+  stat; before that all refused, and a file with a long name was "not
+  there" to those callers. 512 bytes hold every record; `exportfs` asks
+  with 400 (43 bytes, a name of 255, three user names).
+* **What is said, not cut** (the sweep of 2026-12-16, emulator only;
+  `tests/shell/silent_test.py`). Each of these took less than it was given
+  and ended with status 0:
+  a builtin as a stage of a pipeline (`echo $big | wc`, `printf`, any
+  other) runs before its reader does and cannot wait for it (`rfork` is
+  vfork), so the pipe's 4096 bytes are all it can write: what came after
+  was dropped. Now `echo` and `printf` say "pipe full: a builtin in a
+  pipeline writes 4096 bytes at most", every other builtin "hamsh: output
+  lost:" and that, and the stage's status is 1 (the pipeline's is its last
+  stage's, as ever). Write it to a file, or use a program (`cat file |`).
+  A redirection that cannot be opened says the kernel's reason whatever it
+  is ("redirect: cannot open output file: flash: name too long (63
+  characters)", "... directory does not exist", "... is a directory");
+  three reasons were passed on and the rest ended as "cannot open output
+  file". `export` of a thirty-third variable, or of a name of more than 31
+  or a value of more than 191 bytes, is refused aloud with status 1 (the
+  variable was not set, or was set cut). A glob whose last part has more
+  than 127 bytes is refused ("command NOT run"; it was cut and matched
+  other files). `cp -r`, `exportfs` and `mtpd`: under "How large a
+  directory may be". In flick: Music and Audiobooks (their sections),
+  Files' whole names and its "path too long", the editor's refusal of a
+  path of more than 127 bytes.
+  Limits that are still there, each with what happens: a command has 256
+  words on the Teensy (2048 in QEMU; "argv: too many arguments ... command
+  NOT run"); a word made of several parts 1023 bytes, a line 2047 (both
+  refused aloud); the history keeps the last 48 lines or 4 KB (older ones
+  go, by design); flick keeps the last 6 notifications, 71 characters each
+  (a longer one ends in "..."; a seventh pushes the oldest out) and 6
+  terminals ("6 terminals are open"); the editor 16 KB of text (a longer
+  file is opened read-only with a message); Audiobooks 12 books and 48
+  files (said); Files 64 entries (said: "and N more"); `mtpd` 96 files
+  (said on its error output); `exportfs` a path of 127 bytes (a longer
+  one is an error to the client; an entry with such a path is left out of
+  a directory read, and that is silent); the plumber's ports 8 messages
+  (the ninth send fails aloud). Known and not fixed: a shell function as
+  a stage of a pipeline (`f | wc`) hangs the shell when the function
+  writes more than the pipe holds (it did before this sweep too; found, not looked into).
+* **How large a directory may be.** As large as its file system lets it
+  be: a directory is listed whole whatever its size (since 2026-12-16;
+  emulator only). An open directory is read as text, a line for each
+  name; the kernel holds one window of that text (`VFS_DIRBUF`, 8 KB, or
+  a quarter of that down to 512 bytes when the kernel heap has no such
+  piece) and makes the next when the reader gets to its end, from where
+  the last one stopped (`fs/hvfs.ad`, `fs/dirsink.ad`): a slot of the RAM
+  file system's table, a directory entry's index on FAT, an offset in an
+  hmfs directory; a count of entries on norfs, on a 9P server (which is
+  read from its start again for every window) and in the kernel's own
+  small directories. A directory that fits in its first window (nearly
+  all do) costs what it did. In a union a name is listed once: a member's
+  name is left out when a member before it has that name (looked up
+  there, one lookup for each name of the second and later members).
+  `lseek` to an open directory's start reads it again; to its end is
+  refused when the listing did not fit in one window (no length is
+  known). A directory that changes while it is read: a name that was
+  there all the time is read once on the RAM file system, FAT and hmfs;
+  where the position is a count, a name may be passed over or come twice
+  when names before it go or come (`rm -r` lists the directory again from
+  its start after every piece). The tools: `ls` reads the listing as a
+  stream and sorts what its memory holds (`LS_LISTBUF`: 16 KB on the
+  Teensy, 64 KB in QEMU; 1 KB is built in, so it lists with no memory to
+  be had); a directory with more names than that is read once for each
+  such piece, and comes out whole and in order all the same. `cp -r`
+  reads a directory 1 KB at a time, and says what it does not copy (a path
+  of more than 255 bytes, a directory more than 8 deep, what cannot be
+  read or made) and ends with status 1 then; the shell's globs,
+  `os.listdir` and Tab completion take the whole listing into the shell's
+  memory or raise an error; `exportfs` serves a directory in pieces of
+  2 KB of names (a path below it is 127 bytes at most: a longer one is
+  refused, and an entry with such a path is left out of the directory as a
+  client reads it); `mtpd` shows a PC 96 files and folders and 1536 bytes
+  of names in all, and says so on its error output when there are more.
+  Tested with 900 and 1000 files on `/tmp`, `/sd` and `/n/card`, through
+  `ls`, a glob, `os.listdir`, Tab, `cp -r`, `rm -r`, a 9P mount and a
+  union (`tests/shell/bigdir_test.py`), and in the kernel tests with reads
+  of 100 bytes, a seek back, names removed meanwhile and a union. Until
+  then the kernel cut every listing at 8 KB of names (about 400 names of
+  20 bytes) and nothing said so: `ls` listed fewer files than there were
+  with status 0, or ended with "listing TRUNCATED", or came out unsorted
+  when its index had no room; `cp -r` copied the first 1 KB of names of
+  each directory and ended with status 0 whatever it left out; a 9P
+  client of `exportfs` saw the first 2 KB of names and the PC over MTP
+  the first 1 KB.
 * **`rfork` is vfork.** Anything where a Unix shell forks and keeps
   running shell code works only as far as that allows.
 * **A process's memory is one block**, fixed at start (unless it moves

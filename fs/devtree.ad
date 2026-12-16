@@ -25,6 +25,7 @@
 # The table is fixed and small; paths are string constants of the drivers.
 
 from kernel.rt import rt_memcpy
+from fs.dirsink import DirSink, ds_count
 from kernel.sched.core import current_thread, Thread
 from mm.slab import kfree, kmalloc_c, KC_TEXT
 from kernel.printk.printk import printk1
@@ -178,31 +179,35 @@ def devtree_is_dir(rel: Ptr[uint8]) -> uint32:
     return 0
 
 
-# Append "NAME\n" to buf[start..off) unless it is there; the new length.
-def _list_put(buf: Ptr[uint8], cap: uint64, start: uint64, off: uint64, p: Ptr[uint8], l: uint64) -> uint64:
-    q: uint64 = start
-    while q < off:
-        e: uint64 = q
-        while e < off and buf[e] != 10:
-            e = e + 1
-        if e - q == l:
-            k: uint64 = 0
-            while k < l and buf[q + k] == p[k]:
-                k = k + 1
-            if k == l:
-                return off
-        q = e + 1
-    if off + l + 1 <= cap:
-        rt_memcpy(cast[uint64](buf) + off, cast[uint64](p), l)
-        buf[off + l] = 10
-        off = off + l + 1
-    return off
+# Does a node before node i give directory `rel` the name p[0..l) too?
+def _listed_before(i: uint32, rel: Ptr[uint8], p: Ptr[uint8], l: uint64) -> uint32:
+    j: uint32 = 0
+    while j < i:
+        b: uint32 = _below(j, rel)
+        if b != 0:
+            q: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](_path(j)) + cast[uint64](b) - 1)
+            if q[0] == DT_ANY:
+                # a number that is in the node's set
+                v: uint32 = 0
+                k: uint64 = 0
+                while k < l and p[k] >= 48 and p[k] <= 57 and v < 64:
+                    v = v * 10 + cast[uint32](p[k]) - 48
+                    k = k + 1
+                if k == l and l > 0 and l <= 2 and (l == 1 or p[0] != 48) and v < 64 and ((_mask(j) >> cast[uint64](v)) & 1) != 0:
+                    return 1
+            else:
+                k2: uint64 = 0
+                while k2 < l and q[k2] == p[k2]:
+                    k2 = k2 + 1
+                if k2 == l and (q[l] == 0 or q[l] == 47):
+                    return 1
+        j = j + 1
+    return 0
 
 
-# Append the names directly below directory `rel` to buf[0..off) as
-# "NAME\n" lines, each once.  Returns the new length.
-def devtree_list(rel: Ptr[uint8], buf: Ptr[uint8], cap: uint64, off: uint64) -> uint64:
-    start: uint64 = off
+# The names directly below directory `rel` into the sink, each once (a
+# name several nodes share is the first one's).
+def devtree_list(rel: Ptr[uint8], s: Ptr[DirSink]):
     dig: Array[4, uint8]
     i: uint32 = 0
     while i < dt_count:
@@ -219,15 +224,18 @@ def devtree_list(rel: Ptr[uint8], buf: Ptr[uint8], cap: uint64, off: uint64) -> 
                             dig[0] = cast[uint8](48 + v / 10)
                             l2 = 1
                         dig[l2] = cast[uint8](48 + v % 10)
-                        off = _list_put(buf, cap, start, off, &dig[0], l2 + 1)
+                        if _listed_before(i, rel, &dig[0], l2 + 1) == 0:
+                            if ds_count(s, &dig[0], l2 + 1) == 0:
+                                return
                     v = v + 1
             else:
                 l: uint64 = 0
                 while p[l] != 0 and p[l] != 47:
                     l = l + 1
-                off = _list_put(buf, cap, start, off, p, l)
+                if _listed_before(i, rel, p, l) == 0:
+                    if ds_count(s, p, l) == 0:
+                        return
         i = i + 1
-    return off
 
 
 def _arg(n: uint32) -> uint64:

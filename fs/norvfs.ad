@@ -30,8 +30,9 @@
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
 from kernel.sched.core import set_current_errstr, thread_killed, current_task_uid
 from drivers.rtc.cmos import rtc_read_unix_time, rtc_is_set
-from fs.norfs import nf_nsect, nf_D, nf_avail, nf_mount, nf_unmount, nf_format, nf_open, nf_close, nf_read, nf_write, nf_size, nf_stat, nf_list, nf_mkdir, nf_unlink, nf_rename, nf_sync, nf_mounted, nf_time, nf_why, nf_chmod, nf_perm_file, nf_perm_dir, NF_PERM_SET, NF_PERM_NONE, NfRec, NF_WR, NF_CREATE, NF_TRUNC, T_DIR
-from fs.hmfs import HmVol, HmStat, HmCheck, hm_nopen, hm_vol_nor, hm_vol_blk, hm_mount, hm_unmount, hm_format, hm_open, hm_close, hm_read, hm_write, hm_size, hm_stat, hm_list, hm_mkdir, hm_unlink, hm_rename, hm_chmod, hm_sync, hm_fsck, hm_used, hm_avail, hm_time, hm_uid, hm_fmode, hm_dmode, HT_DIR
+from fs.dirsink import DirSink
+from fs.norfs import nf_nsect, nf_D, nf_avail, nf_mount, nf_unmount, nf_format, nf_open, nf_close, nf_read, nf_write, nf_size, nf_stat, nf_list_s, nf_mkdir, nf_unlink, nf_rename, nf_sync, nf_mounted, nf_time, nf_why, nf_chmod, nf_perm_file, nf_perm_dir, NF_PERM_SET, NF_PERM_NONE, NfRec, NF_WR, NF_CREATE, NF_TRUNC, T_DIR
+from fs.hmfs import HmVol, HmStat, HmCheck, hm_nopen, hm_vol_nor, hm_vol_blk, hm_mount, hm_unmount, hm_format, hm_open, hm_close, hm_read, hm_write, hm_size, hm_stat, hm_list_s, hm_mkdir, hm_unlink, hm_rename, hm_chmod, hm_sync, hm_fsck, hm_used, hm_avail, hm_time, hm_uid, hm_fmode, hm_dmode, HT_DIR
 from kernel.block.blk import blk_read_sectors, blk_write_sectors
 from fs.devtree import DtOut, dt_s, dt_u, dt_c
 
@@ -230,16 +231,14 @@ def nv_stat(rel: Ptr[uint8], size: Ptr[uint32], mtime: Ptr[uint32], id: Ptr[uint
     return 1
 
 
-def nv_list(rel: Ptr[uint8], buf: Ptr[uint8], cap: uint64, off: uint64) -> uint64:
+def nv_list(rel: Ptr[uint8], s: Ptr[DirSink]):
     v: Ptr[HmVol] = _vol(&rel)
-    n: uint32 = 0
     nv_enter()
     if v != cast[Ptr[HmVol]](0):
-        n = hm_list(v, rel, buf, cast[uint32](cap), cast[uint32](off))
+        hm_list_s(v, rel, s)
     else:
-        n = nf_list(rel, buf, cast[uint32](cap), cast[uint32](off))
+        nf_list_s(rel, s)
     nv_leave()
-    return cast[uint64](n)
 
 
 # flags: NF_WR, NF_CREATE, NF_TRUNC (hmfs's HM_* are the same values).  A

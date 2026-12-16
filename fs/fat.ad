@@ -32,6 +32,7 @@ from kernel.printk.printk import (
     printk_set_level, PRINTK_LEVEL_EMERG,
 )
 from fs.vfs_mount import vfs_mount_fat
+from fs.dirsink import DirSink, ds_put, ds_len
 from mm.slab import kmalloc, kfree, kmalloc_c, KC_FS
 from kernel.sched.core import current_task_uid
 from drivers.rtc.cmos import rtc_fat_now, rtc_fat_to_unix
@@ -827,58 +828,62 @@ def _emit_name(buf: Ptr[uint8], pos: uint64, max: uint64,
     return out
 
 
-# One "NAME\n" line from a decoded long name; buf[pos..] as _emit_name.
-def _emit_long(buf: Ptr[uint8], pos: uint64, max: uint64, name: Ptr[uint8]) -> uint64:
-    out: uint64 = pos
-    i: uint64 = 0
-    while name[i] != 0:
-        if out + 1 >= max:
-            return out
-        buf[out] = name[i]
-        out = out + 1
-        i = i + 1
-    if out + 1 < max:
-        buf[out] = 10
-        out = out + 1
-    return out
+def fat_is_dir(path: Ptr[char]) -> uint32:
+    if _fat_resolve_dir(path) == 0:
+        return 0
+    return 1
 
 
-def fat_listdir(path: Ptr[char], buf: Ptr[uint8],
-                count: uint64) -> int64:
-    # Walks the directory at `path` and packs its non-skipped entries
-    # into `buf` as a stream of "NAME\n" lines: an entry's VFAT long name
-    # when the LFN slots before it belong to it (the checksum, as in
-    # lookup; Hamnix Micro, 2026-12-02: a music player lists "A long
-    # tone.wav", not "ALONGT~1.WAV"), else its 8.3 name "NAME.EXT".
-    # Returns total bytes written. -1 on path-not-found / not-a-dir /
-    # count == 0.
-    if count == 0:
-        return -1
+def fat_listdir(path: Ptr[char], s: Ptr[DirSink]) -> int64:
+    # Walks the directory at `path` and gives its non-skipped entries to
+    # the sink as "NAME\n" lines: an entry's VFAT long name when the LFN
+    # slots before it belong to it (the checksum, as in lookup; Hamnix
+    # Micro, 2026-12-02: a music player lists "A long tone.wav", not
+    # "ALONGT~1.WAV"), else its 8.3 name "NAME.EXT".
+    # Hamnix Micro, 2026-12-16: in pieces (fs/dirsink.ad).  s.cur is the
+    # index of the directory entry to go on at (the one after the last
+    # entry given, so the long-name slots of the next are read again); the
+    # clusters before it are passed over by the chain alone.
+    # 0, or -1 on path-not-found / not-a-dir.
     cluster: uint64 = _fat_resolve_dir(path)
     if cluster == 0:
         return -1
     collected: uint64 = 0
     seen_cksum: uint8 = 0
-    pos: uint64 = 0
+    short: Array[16, uint8]
     hops: uint64 = _fat_chain_cap()
+    per: uint64 = fat_sectors_per_clu * _dir_entries_per_sector()
+    at: uint64 = 0                      # index of the first entry of `cluster`
+    while per != 0 and at + per <= s[0].cur:
+        skip: uint32 = _fat_next_checked(cluster, &hops)
+        if _is_end_of_chain(skip) != 0:
+            return 0
+        cluster = cast[uint64](skip)
+        at = at + per
     while _is_end_of_chain(cast[uint32](cluster)) == 0 and cluster != 0:
         sec_in_cluster: uint64 = 0
         while sec_in_cluster < fat_sectors_per_clu:
+            n: uint64 = _dir_entries_per_sector()
+            if at + n <= s[0].cur:
+                at = at + n
+                sec_in_cluster = sec_in_cluster + 1
+                continue
             lba: uint64 = _cluster_to_lba(cluster) + sec_in_cluster
             rc: int32 = blk_read_sectors(fat_blockdev_slot, lba, 1,
                                          &fat_sector_buf[0])
             if rc != 0:
-                return cast[int64](pos)
-            n: uint64 = _dir_entries_per_sector()
+                return 0
             ei: uint64 = 0
             while ei < n:
                 entry: Ptr[uint8] = cast[Ptr[uint8]](
                     cast[uint64](&fat_sector_buf[0]) + ei * 32)
                 first_byte: uint8 = entry[0]
                 if first_byte == 0:
-                    return cast[int64](pos)     # end-of-directory
+                    return 0                    # end-of-directory
                 attr: uint8 = entry[11]
-                if first_byte == 0xE5:
+                if at + ei < s[0].cur:
+                    collected = 0
+                elif first_byte == 0xE5:
                     collected = 0
                 elif attr != 0x0F and (attr & 0x08) != 0:
                     collected = 0               # the volume's label: not a file
@@ -895,20 +900,24 @@ def fat_listdir(path: Ptr[char], buf: Ptr[uint8],
                     done: uint32 = 0
                     if collected > 0 and _fat_lfn_checksum(entry) == seen_cksum:
                         if _fat_decode_lfn_run(&_lk_lfn_collect[0], collected, &_lk_lfn_decoded[0], 272) > 0:
-                            pos = _emit_long(buf, pos, count, &_lk_lfn_decoded[0])
+                            if ds_put(s, &_lk_lfn_decoded[0], ds_len(&_lk_lfn_decoded[0]), at + ei + 1) == 0:
+                                return 0
                             done = 1
                     if done == 0:
-                        pos = _emit_name(buf, pos, count, entry)
+                        sl: uint64 = _emit_name(&short[0], 0, 16, entry)
+                        if sl > 0 and short[sl - 1] == 10:
+                            sl = sl - 1
+                        if ds_put(s, &short[0], sl, at + ei + 1) == 0:
+                            return 0
                     collected = 0
-                    if pos + 1 >= count:
-                        return cast[int64](pos)
                 ei = ei + 1
+            at = at + n
             sec_in_cluster = sec_in_cluster + 1
         nxt: uint32 = _fat_next_checked(cluster, &hops)
         if _is_end_of_chain(nxt) != 0:
-            return cast[int64](pos)
+            return 0
         cluster = cast[uint64](nxt)
-    return cast[int64](pos)
+    return 0
 
 
 def fat_stat(path: Ptr[char], out_cluster: Ptr[uint64], out_size: Ptr[uint64],

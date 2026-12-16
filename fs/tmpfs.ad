@@ -103,6 +103,7 @@
 # buffer of an unlinked file is deliberately NOT kfreed (reused on the
 # next create into the same slot) — see tmpfs_unlink.
 
+from fs.dirsink import DirSink, ds_put, ds_len
 from mm.slab import kmalloc, kfree, km_set_site, KM_SITE_TMPFS, xheap, xheap_on
 # §shared-mmap coherence: tmpfs DATA chunks are allocated PAGE-ALIGNED via
 # the buddy allocator (alloc_pages) — NOT kmalloc, whose large path returns
@@ -1605,40 +1606,28 @@ def tmpfs_slot_name(slot: int32) -> Ptr[uint8]:
     return &_slot_path_buf[0]
 
 
-def tmpfs_listdir(name: Ptr[char], buf: Ptr[uint8],
-                  count: uint64) -> int64:
-    # Pack the immediate children of directory `name` into `buf` as
-    # "NAME\n" lines. `name` is "/tmp" or "/tmp/<dir>/...". Returns the
-    # number of bytes written, or a negative TMPFS_E* (path missing /
-    # not a directory).
+def tmpfs_listdir(name: Ptr[char], s: Ptr[DirSink]) -> int64:
+    # The immediate children of directory `name` ("/tmp" or
+    # "/tmp/<dir>/...") into the sink, from table slot s.cur on (Hamnix
+    # Micro, 2026-12-16: a listing is read in pieces, fs/dirsink.ad; a name
+    # that did not fit was cut in the middle before).  0, or a negative
+    # TMPFS_E* (path missing / not a directory).
     _tmpfs_ensure_root()
-    if count == 0:
-        return 0
     slot: int32 = _resolve_full(name)
     if slot < 0:
         return cast[int64](slot)
     if tmpfs_table[cast[uint64](slot)].kind != TMPFS_KIND_DIR:
         return cast[int64](TMPFS_ENOTDIR)
     slot64: int64 = cast[int64](slot)
-    out: uint64 = 0
-    i: uint64 = 0
+    i: uint64 = s[0].cur
     while i < TMPFS_MAX_FILES:
         if tmpfs_table[i].used != 0:
             pidx: int64 = tmpfs_table[i].parent_idx
             if pidx == slot64:
-                k: uint64 = 0
-                while tmpfs_table[i].name[k] != 0:
-                    if out + 1 >= count:
-                        return cast[int64](out)
-                    buf[out] = tmpfs_table[i].name[k]
-                    out = out + 1
-                    k = k + 1
-                if out + 1 >= count:
-                    return cast[int64](out)
-                buf[out] = 10                          # '\n'
-                out = out + 1
+                if ds_put(s, &tmpfs_table[i].name[0], ds_len(&tmpfs_table[i].name[0]), i + 1) == 0:
+                    return 0
         i = i + 1
-    return cast[int64](out)
+    return 0
 
 
 def tmpfs_write(slot: int32, src: Ptr[uint8], pos: uint64,

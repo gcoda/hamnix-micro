@@ -184,6 +184,11 @@ user
 wctl
 zero
 --- status 0
+@ 18 | a redirection that cannot be opened says the kernel's reason, whatever it is (2026-12-16: only three reasons were passed on, the rest ended as "cannot open output file")
+=== echo 1 > /dev/gpio/nosuch
+hamsh$ echo 1 > /dev/gpio/nosuch
+echo: redirect: cannot open output file: file does not exist
+--- status 1
 @ 21 | head and tail take -n N and -c N since 2026-12-15 (0.8 knew only -N: 'bad -N')
 === cat /dev/random | head -c 4 | wc
 hamsh$ cat /dev/random | head -c N | wc

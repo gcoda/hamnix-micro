@@ -25,6 +25,10 @@
 #                         where <mode-string> renders the perm-bits + a
 #                         leading 'd' for QTDIR.
 
+# Hamnix Micro, 2026-12-16: the Dir-record mode is gone from here (this
+# kernel never had the call; -l asks about each name with stat), and a
+# directory is read as a stream ("the order", below).
+#
 # Hamnix Micro, the QA pass of 2026-12-15: the names are sorted (they came
 # in the directory's order), -d lists a directory as itself (`ls -d DIR`
 # and `ls -ld DIR` printed nothing), -r reverses, -h prints sizes with a
@@ -45,24 +49,13 @@ extern def sys_stat_p9(path: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64) -> int64
 extern def hmicro_getenv(name: Ptr[uint8]) -> Ptr[uint8]
 extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
 from lib.tz import TzInfo, tz_parse, tz_offset, tz_civil
-from lib.p9 import (
-    p9_listdir, p9_chan_dir_mode, p9_dir_decode_at,
-    DIR_CUR_NAME, DIR_CUR_NAME_LEN,
-    DIR_CUR_UID, DIR_CUR_UID_LEN,
-    DIR_CUR_MODE, DIR_CUR_LENGTH, DIR_CUR_QTYPE, DIR_CUR_MTIME,
-)
 from lib.p9dir import P9_DMDIR
 from lib.9p.9p import P9_QTDIR
 
 
-# LS_LISTBUF — the raw "NAME\n" directory-listing buffer. At 4096 a directory
-# whose listing exceeded 4 KiB (~500 short names) was SILENTLY CUT: p9_listdir
-# stops when the buffer fills, so `ls` printed a PREFIX of the directory and
-# exited 0, and anything piping it (`ls | wc -l`, `ls | grep`) got a confident
-# undercount. Same class as the hamsh argv/glob caps fixed 2026-07-28. 64 KiB
-# holds ~8000 short names, and a FULL buffer is now reported on stderr with a
-# nonzero exit rather than passed off as a complete listing.
-# LS_LISTBUF: boards/<board>/progs.ad
+# LS_LISTBUF (boards/<board>/progs.ad): the most memory the names collected
+# for sorting get.  A directory with more names than that is listed whole
+# all the same, in several passes ("the order", below).
 
 
 def strlen_u8(s: Ptr[uint8]) -> uint64:
@@ -81,17 +74,17 @@ def write_str(fd: int32, s: Ptr[uint8]):
 
 
 # BSS scratch buffers — Adder quirks: module-scope BSS only.
-# Hamnix Micro: the listing lies in the program's heap, which starts at
-# LS_FIRST bytes and is made longer while a listing fills it, up to
+# Hamnix Micro: the names lie in the program's heap, which starts at
+# LS_FIRST bytes and is made longer while the names fill it, up to
 # LS_LISTBUF (hmicro_heap; GROW_ls in the Makefile): a short directory is a
 # small program.
-LS_FIRST: uint64 = 512
-ls_first: Array[512, uint8]         # the first LS_FIRST bytes are part of the program: a short
+LS_FIRST: uint64 = 1024
+ls_first: Array[1024, uint8]        # the first LS_FIRST bytes (two names of 255 bytes and their index) are part of the program: a short
                                     # directory is listed without asking for memory, so `ls`
                                     # still answers when the system has none left
 ls_buf: Ptr[uint8]
 ls_cap: uint64 = 0
-ls_nomem: int32 = 0                 # 1: the listing stopped for lack of memory
+ls_nomem: int32 = 0                 # 1: no more memory was to be had (the listing then takes more passes)
 
 
 def ls_room(want: uint64) -> int32:
@@ -121,17 +114,6 @@ def ls_room(want: uint64) -> int32:
     return 1
 
 
-def ls_listdir(target: Ptr[char]) -> int64:
-    # p9_listdir into ls_buf, which is made longer and the directory listed
-    # again while the listing fills it.  The bytes, or negative.
-    if ls_room(LS_FIRST) == 0:
-        return -12
-    while True:
-        n: int64 = p9_listdir(target, &ls_buf[0], ls_cap)
-        if n < 0 or cast[uint64](n) < ls_cap or ls_cap >= LS_LISTBUF:
-            return n
-        if ls_room(ls_cap * 2) == 0:
-            return n
 ls_modebuf: Array[12, uint8]
 
 
@@ -353,81 +335,84 @@ def ls_line(name: Ptr[uint8], nlen: uint64):
 
 
 # ---- the order -----------------------------------------------------------------
-# The entries of a listing in ls_buf, as offsets into it: of the lines of
-# a "NAME\n" listing (ls_recs 0) or of its stat records (1).  The offsets
-# lie in the heap behind the listing; without room for them the listing
-# is printed in the directory's order.
-ls_recs: int32 = 0
+# Hamnix Micro, 2026-12-16: a directory of any size is listed whole and in
+# order.  (Until then: a listing longer than LS_LISTBUF ended with
+# "listing TRUNCATED", one whose index had no room came out unsorted without
+# a word, and the kernel cut every listing at 8 KB of names.)
+#
+# The directory is read as a stream, in pieces of 512 bytes.  The names that
+# are still to be printed are collected in ls_buf, as "NAME\n" lines; when
+# the directory has been read they are sorted (their offsets, in the heap
+# behind them) and printed.  When ls_buf has no room for a name, and no
+# more memory is to be had, the last quarter of what was collected is
+# given up, and nothing from there on (ls_hi) is collected in this pass:
+# the pass prints the first names of the directory, and the directory is
+# read once more for those after the last name printed (ls_lo), and so on.
+# So `ls` needs no more memory than it gets, down to the 512 bytes it is
+# built with; a directory that fits (every one, almost) is read once.
 ls_idx: Ptr[uint32]
 ls_count: uint32 = 0
+ls_used: uint64 = 0                 # bytes of ls_buf in use
+ls_lo: Array[256, uint8]            # the last name printed (ls_lo_n bytes; -1: none yet)
+ls_lo_n: int64 = -1
+ls_hi: Array[256, uint8]            # this pass collects only names before this one (-1: all)
+ls_hi_n: int64 = -1
+ls_in: Array[776, uint8]            # the piece being read: the unfinished line of the last, then 512 new bytes
 
 
 def ls_name_at(off: uint32, len_out: Ptr[uint64]) -> Ptr[uint8]:
-    if ls_recs != 0:
-        # (a record of lib/p9.ad's p9_dir_decode_at: its length, 33 bytes
-        # of numbers, then the name)
-        len_out[0] = cast[uint64](ls_buf[off + 35]) | (cast[uint64](ls_buf[off + 36]) << 8)
-        return cast[Ptr[uint8]](cast[uint64](ls_buf) + cast[uint64](off) + 37)
     n: uint64 = 0
-    while ls_buf[cast[uint64](off) + n] != 10 and ls_buf[cast[uint64](off) + n] != 0:
+    while ls_buf[cast[uint64](off) + n] != 10:
         n = n + 1
     len_out[0] = n
     return cast[Ptr[uint8]](cast[uint64](ls_buf) + cast[uint64](off))
 
 
-# Is the entry at a after the entry at b (bytes compared, as LC_ALL=C)?
+# Name a against name b in the order asked for: below 0 when a is printed
+# before b, 0 when they are the same (bytes compared, as LC_ALL=C; -r
+# turns it round).
+def ls_cmp(pa: Ptr[uint8], la: uint64, pb: Ptr[uint8], lb: uint64) -> int32:
+    r: int32 = 0
+    i: uint64 = 0
+    while i < la and i < lb and pa[i] == pb[i]:
+        i = i + 1
+    if i < la and i < lb:
+        if pa[i] > pb[i]:
+            r = 1
+        else:
+            r = -1
+    elif la > lb:
+        r = 1
+    elif la < lb:
+        r = -1
+    if ls_rev != 0:
+        return 0 - r
+    return r
+
+
 def ls_after(a: uint32, b: uint32) -> int32:
     la: Array[1, uint64]
     lb: Array[1, uint64]
     pa: Ptr[uint8] = ls_name_at(a, &la[0])
     pb: Ptr[uint8] = ls_name_at(b, &lb[0])
-    i: uint64 = 0
-    while i < la[0] and i < lb[0]:
-        if pa[i] != pb[i]:
-            if pa[i] > pb[i]:
-                return 1
-            return 0
-        i = i + 1
-    if la[0] > lb[0]:
+    if ls_cmp(pa, la[0], pb, lb[0]) > 0:
         return 1
     return 0
 
 
-# Index the `total` bytes of the listing and sort the index.  0 when
-# there is no room for the index (ls_count is then 0).
-def ls_index(total: uint64) -> int32:
-    ls_count = 0
-    # count the entries
-    cnt: uint32 = 0
-    off: uint64 = 0
-    while off < total:
-        if ls_recs != 0:
-            rl: uint64 = cast[uint64](ls_buf[off]) | (cast[uint64](ls_buf[off + 1]) << 8)
-            if rl < 43 or off + rl > total:
-                break
-            off = off + rl
-        else:
-            while off < total and ls_buf[off] != 10:
-                off = off + 1
-            if off >= total:
-                break                           # (a name the buffer cut)
-            off = off + 1
-        cnt = cnt + 1
-    base: uint64 = (total + 8) & 0xFFFFFFFFFFFFFFF8
-    if ls_room(base + cast[uint64](cnt) * 4 + 8) == 0 or ls_cap < base + cast[uint64](cnt) * 4:
-        ls_nomem = 0                            # (unsorted is not incomplete)
-        return 0
+# Index the names collected (ls_used bytes, ls_count names) and sort the
+# index.  The room for it was kept free by ls_add.
+def ls_index():
+    cnt: uint32 = ls_count
+    base: uint64 = (ls_used + 8) & 0xFFFFFFFFFFFFFFF8
     ls_idx = cast[Ptr[uint32]](cast[uint64](ls_buf) + base)
-    off = 0
+    off: uint64 = 0
     k: uint32 = 0
     while k < cnt:
         ls_idx[k] = cast[uint32](off)
-        if ls_recs != 0:
-            off = off + (cast[uint64](ls_buf[off]) | (cast[uint64](ls_buf[off + 1]) << 8))
-        else:
-            while ls_buf[off] != 10:
-                off = off + 1
+        while ls_buf[off] != 10:
             off = off + 1
+        off = off + 1
         k = k + 1
     # Shell's sort: no memory beside the index, and fast enough for the
     # thousands of names the listing buffer can hold
@@ -443,131 +428,160 @@ def ls_index(total: uint64) -> int32:
             ls_idx[j] = t
             i = i + 1
         gap = gap / 2
-    ls_count = cnt
-    return 1
 
 
-# The offset of entry k in the order asked for.
-def ls_entry(k: uint32) -> uint32:
-    if ls_rev != 0:
-        return ls_idx[ls_count - 1 - k]
-    return ls_idx[k]
-
-
-def ls_complete() -> int32:
-    if ls_nomem != 0:
-        cli_err("out of memory: the listing is NOT complete")
+# Does ls_buf hold `more` bytes more and the index of one more name?
+def ls_fits(more: uint64) -> int32:
+    if ((ls_used + more + 8) & 0xFFFFFFFFFFFFFFF8) + (cast[uint64](ls_count) + 1) * 4 + 8 <= ls_cap:
         return 1
     return 0
+
+
+# Give up the last quarter of the names collected (one at least): ls_hi is
+# the first of them.
+def ls_evict():
+    ls_index()
+    keep: uint32 = ls_count - (ls_count + 3) / 4
+    nl: Array[1, uint64]
+    h: Ptr[uint8] = ls_name_at(ls_idx[keep], &nl[0])
+    i: uint64 = 0
+    while i < nl[0]:
+        ls_hi[i] = h[i]
+        i = i + 1
+    ls_hi_n = cast[int64](nl[0])
+    # mark them (no name starts with a NUL), then close the gaps
+    k: uint32 = keep
+    while k < ls_count:
+        ls_buf[ls_idx[k]] = 0
+        k = k + 1
+    r: uint64 = 0
+    w: uint64 = 0
+    while r < ls_used:
+        st: uint64 = r
+        while ls_buf[r] != 10:
+            r = r + 1
+        r = r + 1
+        if ls_buf[st] != 0:
+            while st < r:
+                ls_buf[w] = ls_buf[st]
+                w = w + 1
+                st = st + 1
+    ls_used = w
+    ls_count = keep
+
+
+# One name of the directory: collected if it is still to be printed and
+# this pass has room for it.  1 if it was passed over for want of room
+# (another pass is needed).
+def ls_add(name: Ptr[uint8], nl: uint64) -> int32:
+    if nl == 0 or nl > 255 or (ls_all == 0 and name[0] == 46):
+        return 0
+    if ls_lo_n >= 0 and ls_cmp(name, nl, &ls_lo[0], cast[uint64](ls_lo_n)) <= 0:
+        return 0
+    while True:
+        if ls_hi_n >= 0 and ls_cmp(name, nl, &ls_hi[0], cast[uint64](ls_hi_n)) >= 0:
+            return 1
+        if ls_fits(nl + 1) != 0:
+            break
+        if ls_cap < LS_LISTBUF and ls_nomem == 0:
+            ls_room(ls_cap * 2)
+            continue
+        ls_evict()
+    i: uint64 = 0
+    while i < nl:
+        ls_buf[ls_used + i] = name[i]
+        i = i + 1
+    ls_buf[ls_used + nl] = 10
+    ls_used = ls_used + nl + 1
+    ls_count = ls_count + 1
+    return 0
+
+
+# One line of the listing: the name, or its long line.
+def ls_show(dir: Ptr[char], name: Ptr[uint8], nl: uint64, long_mode: int32):
+    if long_mode != 0:
+        pl: uint64 = 0
+        while dir[pl] != 0 and pl < 250:
+            ls_path[pl] = cast[uint8](dir[pl])
+            pl = pl + 1
+        if pl > 0 and ls_path[pl - 1] != 47:
+            ls_path[pl] = 47
+            pl = pl + 1
+        if pl + nl < 511:
+            j: uint64 = 0
+            while j < nl:
+                ls_path[pl + j] = name[j]
+                j = j + 1
+            ls_path[pl + nl] = 0
+            if ls_kind(&ls_path[0]) >= 0:
+                ls_line(name, nl)
+                return
+    out_n(name, nl)
+    out_nl()
 
 
 # The names of one directory, with a long line for each when asked.
 # 0, or 1 on an error.
 def ls_dir(target: Ptr[char], long_mode: int32) -> int32:
-    total: uint64 = 0
-    ls_recs = 0
-    if long_mode != 0:
-        # F10-6 followup: open the directory, flip into Dir-record mode,
-        # read records back via sys_read.
+    ls_lo_n = -1
+    ls_room(LS_FIRST)
+    while True:
         fd: int32 = sys_open(target)
         if fd < 0:
-            ls_fail("open failed: ", target)
+            ls_fail("cannot open: ", target)
             return 1
-        if p9_chan_dir_mode(fd, 1, target) == 0:
-            ls_recs = 1
-            if ls_room(LS_FIRST) == 0:
+        ls_hi_n = -1
+        ls_used = 0
+        ls_count = 0
+        again: int32 = 0
+        have: uint64 = 0
+        while True:
+            n: int64 = sys_read(fd, &ls_in[have], 512)
+            if n < 0:
                 sys_close(fd)
-                cli_err("out of memory")
+                ls_fail("cannot read: ", target)
                 return 1
-            while total < LS_LISTBUF:
-                if total == ls_cap:
-                    if ls_room(ls_cap * 2) == 0:
-                        break
-                n: int64 = sys_read(fd, cast[Ptr[uint8]](cast[uint64](&ls_buf[0]) + total), ls_cap - total)
-                if n <= 0:
-                    break
-                total = total + cast[uint64](n)
+            if n == 0:
+                break
+            have = have + cast[uint64](n)
+            st: uint64 = 0
+            e: uint64 = 0
+            while e < have:
+                if ls_in[e] == 10:
+                    if ls_unsorted != 0:
+                        if e > st and (ls_all != 0 or ls_in[st] != 46):
+                            ls_show(target, &ls_in[st], e - st, long_mode)
+                    elif ls_add(&ls_in[st], e - st) != 0:
+                        again = 1
+                    st = e + 1
+                e = e + 1
+            if st == 0 and have > 256:
+                st = have               # (cannot be: no name is that long)
+            # the unfinished line to the front
+            k: uint64 = 0
+            while st + k < have:
+                ls_in[k] = ls_in[st + k]
+                k = k + 1
+            have = k
         sys_close(fd)
-    if ls_recs == 0:
-        # the names (for a long listing of a directory whose server has no
-        # record mode: each one is asked about with stat, 2026-12-12)
-        n_fb: int64 = ls_listdir(target)
-        if n_fb < 0:
-            ls_fail("listdir failed: ", target)
-            return 1
-        total = cast[uint64](n_fb)
-        if total >= ls_cap and ls_cap >= LS_LISTBUF:
-            # The listing filled the buffer, so entries past it were never
-            # read.  Say so and fail: a truncated listing reported as
-            # success is how a user (or a script) concludes a directory is
-            # smaller than it is.
-            cli_err("listing TRUNCATED (LS_LISTBUF bytes): the output is INCOMPLETE")
-            ls_nomem = 0
-            return 1
-    sorted: int32 = 0
-    if ls_unsorted == 0:
-        sorted = ls_index(total)
-    pl: uint64 = 0
-    if long_mode != 0 and ls_recs == 0:
-        while target[pl] != 0 and pl < 250:
-            ls_path[pl] = cast[uint8](target[pl])
-            pl = pl + 1
-        if pl > 0 and ls_path[pl - 1] != 47:
-            ls_path[pl] = 47
-            pl = pl + 1
-    k: uint32 = 0
-    off: uint64 = 0
-    nl: Array[1, uint64]
-    while True:
-        o: uint32 = 0
-        if sorted != 0:
-            if k >= ls_count:
-                break
-            o = ls_entry(k)
-            k = k + 1
-        else:
-            # the directory's order, when the index had no room
-            if off >= total:
-                break
-            o = cast[uint32](off)
-            if ls_recs != 0:
-                rl: uint64 = cast[uint64](ls_buf[off]) | (cast[uint64](ls_buf[off + 1]) << 8)
-                if rl < 43 or off + rl > total:
-                    break
-                off = off + rl
-            else:
-                while off < total and ls_buf[off] != 10:
-                    off = off + 1
-                if off >= total:
-                    break
-                off = off + 1
-        name: Ptr[uint8] = ls_name_at(o, &nl[0])
-        if nl[0] == 0 or (ls_all == 0 and name[0] == 46):
-            continue
-        if long_mode == 0:
-            out_n(name, nl[0])
-            out_nl()
-        elif ls_recs != 0:
-            p9_dir_decode_at(&ls_buf[0], cast[uint64](o), total)
-            ls_qtype = DIR_CUR_QTYPE
-            ls_mode = DIR_CUR_MODE
-            ls_len = DIR_CUR_LENGTH
-            ls_mtime = DIR_CUR_MTIME
-            ls_uid = cast[Ptr[uint8]](&DIR_CUR_UID[0])
-            ls_uid_len = DIR_CUR_UID_LEN
-            ls_line(name, nl[0])
-        elif pl + nl[0] < 511:
-            j: uint64 = 0
-            while j < nl[0]:
-                ls_path[pl + j] = name[j]
-                j = j + 1
-            ls_path[pl + nl[0]] = 0
-            if ls_kind(&ls_path[0]) >= 0:
-                ls_line(name, nl[0])
-            else:
-                out_n(name, nl[0])
-                out_nl()
-    return ls_complete()
+        if ls_unsorted != 0:
+            return 0
+        ls_index()
+        nl: Array[1, uint64]
+        q: uint32 = 0
+        while q < ls_count:
+            name: Ptr[uint8] = ls_name_at(ls_idx[q], &nl[0])
+            if q + 1 == ls_count and again != 0:
+                j: uint64 = 0
+                while j < nl[0]:
+                    ls_lo[j] = name[j]
+                    j = j + 1
+                ls_lo_n = cast[int64](nl[0])
+            ls_show(target, name, nl[0], long_mode)
+            q = q + 1
+        if again == 0 or ls_count == 0:
+            return 0
+    return 0
 
 
 # ls [-l] [-a] [-d] [-r] [-h] [PATH...], as POSIX's: a file is listed as

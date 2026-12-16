@@ -45,6 +45,7 @@
 
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
 from kernel.rt import rt_memcpy
+from fs.dirsink import DirSink, ds_count
 from mm.slab import kfree, kmalloc_c, KC_NS
 from board.config import NS_TAB_MAX
 
@@ -785,47 +786,61 @@ def ns_line_in(buf: Ptr[uint8], n: uint64, name: Ptr[uint8], nl: uint32) -> uint
     return 0
 
 
-# Append a "NAME\n" line to buf[0..start) for every mount point that is, or
-# lies below, an immediate child of directory `dir`, unless the name is
-# listed already (Hamnix's chan_dir_mount_children): a bound name shows up
-# in its parent's listing although no file system holds it.  Not the names
-# out of sight (_hidden: bound below a name that was bound anew since).
-# Returns the new length.
-def ns_children(g: uint32, dir: Ptr[uint8], buf: Ptr[uint8], cap: uint64, start: uint64) -> uint64:
-    dl: uint32 = _len(dir)
-    root: uint32 = 0
+# The name the entry at `off` of table t gives directory `dir` (dl its
+# length): the component after it of where the entry is bound, when that
+# lies below `dir` and is in sight.  Its length (0: none), *cp the name.
+def _child_at(t: Ptr[NsTab], off: uint32, dir: Ptr[uint8], dl: uint32, cp: Ptr[Ptr[uint8]]) -> uint32:
+    fp: Ptr[uint8] = _e_from(_at(t, off))
+    cs: uint32 = 0
     if dl == 1:
-        root = 1
-    out: uint64 = start
+        cs = 1
+    else:
+        k: uint32 = 0
+        while k < dl and fp[k] == dir[k]:
+            k = k + 1
+        if k == dl and fp[k] == 47:
+            cs = dl + 1
+    if cs == 0 or _hidden(t, off) != 0:
+        return 0
+    cl: uint32 = 0
+    while fp[cs + cl] != 0 and fp[cs + cl] != 47:
+        cl = cl + 1
+    cp[0] = cast[Ptr[uint8]](cast[uint64](fp) + cast[uint64](cs))
+    return cl
+
+
+# A "NAME\n" line into the sink for every mount point that is, or lies
+# below, an immediate child of directory `dir` (Hamnix's
+# chan_dir_mount_children): a bound name shows up in its parent's listing
+# although no file system holds it.  Not the names out of sight (_hidden:
+# bound below a name that was bound anew since).  Each name once; the
+# caller takes out those the directory's file systems list themselves.
+def ns_children(g: uint32, dir: Ptr[uint8], s: Ptr[DirSink]):
+    dl: uint32 = _len(dir)
     mutex_lock(&ns_lock)
     t: Ptr[NsTab] = _tab(g)
     off: uint32 = 0
     while off < t[0].len:
-        e: Ptr[uint8] = _at(t, off)
-        fp: Ptr[uint8] = _e_from(e)
-        cs: uint32 = 0
-        if root != 0:
-            cs = 1
-        else:
-            k: uint32 = 0
-            while k < dl and fp[k] == dir[k]:
-                k = k + 1
-            if k == dl and fp[k] == 47:
-                cs = dl + 1
-        if cs != 0 and _hidden(t, off) != 0:
-            cs = 0
-        if cs != 0:
-            cl: uint32 = 0
-            while fp[cs + cl] != 0 and fp[cs + cl] != 47:
-                cl = cl + 1
-            cp: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](fp) + cast[uint64](cs))
-            if cl > 0 and ns_line_in(buf, out, cp, cl) == 0 and out + cast[uint64](cl) + 1 <= cap:
-                rt_memcpy(cast[uint64](buf) + out, cast[uint64](cp), cast[uint64](cl))
-                buf[out + cast[uint64](cl)] = 10
-                out = out + cast[uint64](cl) + 1
-        off = off + _e_size(e)
+        cp: Ptr[uint8] = cast[Ptr[uint8]](0)
+        cl: uint32 = _child_at(t, off, dir, dl, &cp)
+        if cl > 0:
+            # ... unless an entry before this one gave the name
+            dup: uint32 = 0
+            o2: uint32 = 0
+            while o2 < off and dup == 0:
+                c2: Ptr[uint8] = cast[Ptr[uint8]](0)
+                if _child_at(t, o2, dir, dl, &c2) == cl:
+                    k: uint32 = 0
+                    while k < cl and c2[k] == cp[k]:
+                        k = k + 1
+                    if k == cl:
+                        dup = 1
+                o2 = o2 + _e_size(_at(t, o2))
+            if dup == 0:
+                if ds_count(s, cp, cast[uint64](cl)) == 0:
+                    break
+        off = off + _e_size(_at(t, off))
     mutex_unlock(&ns_lock)
-    return out
 
 
 # ---------------------------------------------------------------- as text

@@ -61,15 +61,16 @@ from kernel.printk.printk import printk0, printk1
 from kernel.print import kquiet
 from board.config import VFS_NR_OPEN, VFS_DIRBUF, P9C_MAX
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
-from kernel.sched.core import sched_set_prio, sched_running, Thread, thr, threads, current_thread, thread_by_tid, sched_current, set_current_errstr, thread_dying, sched_exit_hook, sched_exit_hook_set, sched_spawn_hook, sched_spawn_hook_set, sched_thr_exit_hook, sched_thr_exit_hook_set, sched_now, sched_note_pid, T_UNUSED, THREAD_MAX, TF_PROC, PF_VFORK
+from kernel.sched.core import sched_set_prio, sched_running, Thread, thr, threads, current_thread, thread_by_tid, sched_current, set_current_errstr, thread_dying, sched_exit_hook, sched_exit_hook_set, sched_spawn_hook, sched_spawn_hook_set, sched_thr_exit_hook, sched_thr_exit_hook_set, sched_now, sched_note_pid, T_UNUSED, THREAD_MAX, TF_PROC, PF_VFORK, thread_yield
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_lock_timeout, mutex_unlock, memcpy, memset, spinlock_lock, spinlock_unlock
 from kernel.rt import rt_memcpy, rt_memset
 from kernel.prof import prof_ctl, PROF_OUT
 from mm.slab import kfree, kmalloc_c, KC_SMALL, KC_TEXT, KC_TRACE, KC_DIR
 from drivers.tty.console import console_read, console_write, console_owner_gone
 from fs.vfs_mount import vfs_mount, vfs_umount, vfs_fs_kind, vfs_fs_rel, FS_KIND_TMPFS, FS_KIND_DEVFS, FS_KIND_CPIO, FS_KIND_PROCFS, FS_KIND_FAT
-from fs.fat import fat_init, fat_lookup, fat_read, fat_listdir, fat_create, fat_write, fat_delete, fat_mkdir, fat_rmdir, fat_stat
+from fs.fat import fat_init, fat_lookup, fat_read, fat_listdir, fat_is_dir, fat_create, fat_write, fat_delete, fat_mkdir, fat_rmdir, fat_stat
 from kernel.block.blk import blk_init, blk_read_sectors, blk_write_sectors, blk_capacity_sectors
+from fs.dirsink import DirSink, ds_count, ds_num, ds_len, ds_lines
 from fs.ns import ns_refs, ns_init, ns_ref, ns_unref, ns_split, ns_add, ns_add_union, ns_remove, ns_set_label, ns_remove_label, ns_walk, ns_create_target, ns_children, ns_render, ns_line_in, MORDER, NS_BIND
 from fs.p9c import p9c_init, p9c_connect, p9c_auth, p9c_same, p9c_discard, p9c_get, p9c_put, p9c_name, p9c_find_name, p9c_walk, p9c_open, p9c_create, p9c_read, p9c_write, p9c_clunk, p9c_forget, p9c_remove, p9c_stat, P9C_PIPES, P9C_DEVICE
 from fs.srv import srv_find, srv_post, srv_get, srv_remove, srv_name_of, srv_name, SRV_MAX, SRV_DEVICE
@@ -488,10 +489,7 @@ def _put_dec(buf: Ptr[uint8], off: uint32, v: uint32) -> uint32:
 # ---------------------------------------------------------------- /sd (FAT)
 # rel is the path on the volume without a leading slash ("" = its root).
 def _fat_is_dir(rel: Ptr[uint8]) -> uint32:
-    probe: Array[8, uint8]
-    if fat_listdir(_pc(rel), &probe[0], 8) >= 0:
-        return 1
-    return 0
+    return fat_is_dir(_pc(rel))
 
 
 # ---- a card that is pulled out, put in or changed while the system runs -----
@@ -1297,12 +1295,19 @@ def _key_kind(key: Ptr[uint8]) -> uint32:
 
 # Is `canon` a directory only because mount points lie below it?
 def _ns_synth(canon: Ptr[uint8]) -> uint32:
-    tmp: Array[136, uint8]
+    tmp: Array[8, uint8]
+    one: DirSink
     if canon[0] == 0:
         return 0
-    if ns_children(_nsg(), canon, &tmp[0], 130, 0) != 0:
-        return 1
-    return 0
+    # (no name fits in a sink of no room: `full` says there is one)
+    one.buf = &tmp[0]
+    one.cap = 0
+    one.n = 0
+    one.cur = 0
+    one.idx = 0
+    one.full = 0
+    ns_children(_nsg(), canon, &one)
+    return one.full
 
 
 # Resolve `path` in the caller's namespace.
@@ -1378,165 +1383,6 @@ def _resolve(path: Ptr[uint8], key: Ptr[uint8], canon: Ptr[uint8], intent: uint3
     return 0
 
 
-# Take lines of buf[base..end) out that are in buf[0..base) already; returns
-# the new end.
-def _dedupe(buf: Ptr[uint8], base: uint64, end: uint64) -> uint64:
-    r: uint64 = base
-    w: uint64 = base
-    while r < end:
-        st: uint64 = r
-        while r < end and buf[r] != 10:
-            r = r + 1
-        ln: uint64 = r - st
-        if r < end:
-            r = r + 1
-        if ln > 0 and ns_line_in(buf, base, cast[Ptr[uint8]](cast[uint64](buf) + st), cast[uint32](ln)) == 0:
-            k: uint64 = 0
-            while k < ln:
-                buf[w + k] = buf[st + k]
-                k = k + 1
-            buf[w + ln] = 10
-            w = w + ln + 1
-    return w
-
-
-def _list_add(buf: Ptr[uint8], cap: uint64, off: uint64, name: Ptr[uint8]) -> uint64:
-    l: uint64 = cast[uint64](_slen(name))
-    if off + l + 1 > cap:
-        return off
-    rt_memcpy(cast[uint64](buf) + off, cast[uint64](name), l)
-    buf[off + l] = 10
-    return off + l + 1
-
-
-# Append the listing of directory `key` ("NAME\n" lines) to buf[0..off),
-# leaving out names that are there already.  Returns the new length.
-def _list_key(key: Ptr[uint8], buf: Ptr[uint8], cap: uint64, off: uint64) -> uint64:
-    kind: uint32 = _kind(key)
-    rel: Ptr[uint8] = cast[Ptr[uint8]](vfs_fs_rel(_pc(key)))
-    at: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](buf) + off)
-    end: uint64 = off
-    n: int64 = 0
-    if kind == FS_KIND_TMPFS:
-        mutex_lock(&fs_lock)
-        n = tmpfs_listdir(_pc(key), at, cap - off)
-        mutex_unlock(&fs_lock)
-        if n > 0:
-            end = off + cast[uint64](n)
-    elif kind == FS_KIND_FAT:
-        mutex_lock(&fs_lock)
-        _fat_check()
-        if fat_mounted != 0:
-            n = fat_listdir(_pc(rel), at, cap - off)
-        mutex_unlock(&fs_lock)
-        if n > 0:
-            end = off + cast[uint64](n)
-    elif kind == FS_KIND_PROC:
-        prel: Ptr[uint8] = _proc_rel(rel)
-        if prel[0] == 0:
-            end = off + proc_listdir(at, cap - off)
-        elif _seq(prel, "svc") != 0:
-            end = off + svc_listdir(at, cap - off)
-        else:
-            end = _list_add(buf, cap, end, "note")
-            end = _list_add(buf, cap, end, "ctl")
-            end = _list_add(buf, cap, end, "ns")
-            end = _list_add(buf, cap, end, "threads")
-            end = _list_add(buf, cap, end, "fd")
-            end = _list_add(buf, cap, end, "syscall")
-            end = _list_add(buf, cap, end, "mem")
-    elif kind == FS_KIND_DEVFS:
-        if rel[0] == 0:
-            end = _list_add(buf, cap, end, "console")
-            end = _list_add(buf, cap, end, "null")
-            end = _list_add(buf, cap, end, "zero")
-        end = devtree_list(rel, buf, cap, end)
-    elif kind == FS_KIND_ROM:
-        ri: uint32 = 0
-        while ri < rom_count():
-            end = _list_add(buf, cap, end, rom_name(ri))
-            ri = ri + 1
-    elif kind == FS_KIND_SRV:
-        si: uint32 = 0
-        while si < SRV_MAX:
-            if srv_name(si) != cast[Ptr[uint8]](0):
-                end = _list_add(buf, cap, end, srv_name(si))
-            si = si + 1
-    elif kind == FS_KIND_9P:
-        end = _p9_list(key, buf, cap, end)
-    elif kind == FS_KIND_FLASH:
-        end = nv_list(rel, buf, cap, end)
-    elif kind == FS_KIND_FD:
-        num: Array[8, uint8]
-        fi: uint32 = 0
-        while fi < DEVFD_SLOTS:
-            if current_thread()[0].px[0].fdn_kind[fi] != DEVFD_NONE:
-                num[_put_dec(&num[0], 0, fi)] = 0
-                end = _list_add(buf, cap, end, &num[0])
-            fi = fi + 1
-    if off == 0:
-        return end
-    return _dedupe(buf, off, end)
-
-
-# Open a directory for reading: a snapshot of its listing.  For a name in the
-# namespace (canon != "") that is the listing of EVERY union member that has
-# the directory, in search order, each name once, and then the mount points
-# directly below it (Hamnix lists only the first member; Plan 9 lists all).
-# `key` is then used as scratch space.
-#
-# The snapshot is taken in a VFS_DIRBUF buffer, or, when the kernel heap has
-# no block that large (the kit with flick's terminal open has a few KB
-# free, in small pieces), in a quarter of that, down to 512 bytes: a
-# listing that does not fit is cut short rather than refused.
-def _open_dir(canon: Ptr[uint8], key: Ptr[uint8]) -> int32:
-    cap: uint64 = VFS_DIRBUF
-    buf: uint64 = kmalloc_c(cap, KC_DIR)
-    while buf == 0 and cap > 512:
-        cap = cap / 4
-        buf = kmalloc_c(cap, KC_DIR)
-    if buf == 0:
-        return _err(ENOMEM, "out of memory")
-    bp: Ptr[uint8] = cast[Ptr[uint8]](buf)
-    n: uint64 = 0
-    # a directory is listed by who may read it; of a union, the members the
-    # caller may read (refused only when it may read none of them)
-    seen: uint32 = 0
-    shown: uint32 = 0
-    if canon[0] == 0:
-        seen = 1
-        if _may(key, PERM_R) >= 0:
-            shown = 1
-            n = _list_key(key, bp, cap, 0)
-    else:
-        g: uint32 = _nsg()
-        nth: uint32 = 0
-        while ns_walk(g, canon, key, VFS_PATH_MAX - 4, nth, cast[Ptr[uint32]](0)) == 1:
-            if _spec_inplace(key) == 0 and _key_kind(key) == 2:
-                seen = seen + 1
-                if _may(key, PERM_R) >= 0:
-                    shown = shown + 1
-                    n = _list_key(key, bp, cap, n)
-            nth = nth + 1
-        n = ns_children(g, canon, bp, cap, n)
-    if seen != 0 and shown == 0:
-        kfree(buf)
-        return _eperm()
-    # keep only what the listing needs while the directory is open
-    if n + 256 < cap:
-        small: uint64 = kmalloc_c(n + 1, KC_DIR)
-        if small != 0:
-            rt_memcpy(small, buf, n)
-            kfree(buf)
-            buf = small
-    mutex_lock(&fs_lock)
-    fd: int32 = _install(OF_DIR, 0, OREAD, buf, n)
-    mutex_unlock(&fs_lock)
-    if fd < 0:
-        kfree(buf)
-    return fd
-
-
 # ---------------------------------------------------------------- 9P mounts
 # A key "/#M<n>" or "/#M<n>/a/b": connection n and the path on its server.
 # Takes a reference to the connection for the time of the operation
@@ -1586,12 +1432,15 @@ def _p9_finish(tok: uint64, tell: uint32):
     p9c_put(cast[uint64](conn))
 
 
-# The names in a 9P directory, appended to buf[0..off) as "NAME\n" lines.
-def _p9_list(key: Ptr[uint8], buf: Ptr[uint8], cap: uint64, off: uint64) -> uint64:
+# The names in a 9P directory into the sink.  The entries are counted (a
+# directory on a server is read from its start or from where the last read
+# ended, nowhere else: a window that is not the first reads up to its
+# place again).
+def _p9_list(key: Ptr[uint8], s: Ptr[DirSink]):
     rel: Ptr[uint8] = cast[Ptr[uint8]](0)
     conn: int32 = _p9_begin(key, &rel)
     if conn < 0:
-        return off
+        return
     qt: uint32 = 0
     fid: int32 = p9c_walk(cast[uint32](conn), rel, 0, cast[Ptr[uint32]](0), &qt)
     if fid >= 0:
@@ -1599,30 +1448,344 @@ def _p9_list(key: Ptr[uint8], buf: Ptr[uint8], cap: uint64, off: uint64) -> uint
         if tmp != 0 and p9c_open(cast[uint32](conn), cast[uint32](fid), 0) == 0:
             tp: Ptr[uint8] = cast[Ptr[uint8]](tmp)
             pos: uint64 = 0
+            go: uint32 = 1
             n: int64 = p9c_read(cast[uint32](conn), cast[uint32](fid), pos, tp, 512)
-            while n > 2:
+            while n > 2 and go != 0:
                 # whole stat records: size[2], 39 bytes of fixed fields
                 # (type dev qid mode atime mtime length), then name[s]
                 o: uint64 = 0
-                while o + 43 <= cast[uint64](n):
+                while o + 43 <= cast[uint64](n) and go != 0:
                     sz: uint64 = cast[uint64](tp[o]) | (cast[uint64](tp[o + 1]) << 8)
                     nl: uint64 = cast[uint64](tp[o + 41]) | (cast[uint64](tp[o + 42]) << 8)
                     if o + 2 + sz > cast[uint64](n) or sz < 41 + nl:
                         break
-                    if off + nl + 1 <= cap:
-                        rt_memcpy(cast[uint64](buf) + off, tmp + o + 43, nl)
-                        buf[off + nl] = 10
-                        off = off + nl + 1
+                    go = ds_count(s, cast[Ptr[uint8]](tmp + o + 43), nl)
                     o = o + 2 + sz
                 if o == 0:
                     break
                 pos = pos + o
-                n = p9c_read(cast[uint32](conn), cast[uint32](fid), pos, tp, 512)
+                if go != 0:
+                    n = p9c_read(cast[uint32](conn), cast[uint32](fid), pos, tp, 512)
         if tmp != 0:
             kfree(tmp)
         p9c_clunk(cast[uint32](conn), cast[uint32](fid))
     _p9_end(conn)
-    return off
+
+
+# The listing of directory `key` into the sink ("NAME\n" lines), from the
+# sink's position on (fs/dirsink.ad).
+def _list_key(key: Ptr[uint8], s: Ptr[DirSink]):
+    kind: uint32 = _kind(key)
+    rel: Ptr[uint8] = cast[Ptr[uint8]](vfs_fs_rel(_pc(key)))
+    if kind == FS_KIND_TMPFS:
+        mutex_lock(&fs_lock)
+        tmpfs_listdir(_pc(key), s)
+        mutex_unlock(&fs_lock)
+    elif kind == FS_KIND_FAT:
+        mutex_lock(&fs_lock)
+        _fat_check()
+        if fat_mounted != 0:
+            fat_listdir(_pc(rel), s)
+        mutex_unlock(&fs_lock)
+    elif kind == FS_KIND_PROC:
+        prel: Ptr[uint8] = _proc_rel(rel)
+        if prel[0] == 0:
+            proc_listdir(s)
+        elif _seq(prel, "svc") != 0:
+            svc_listdir(s)
+        else:
+            ds_lines(s, "note\nctl\nns\nthreads\nfd\nsyscall\nmem\n")
+    elif kind == FS_KIND_DEVFS:
+        if rel[0] == 0:
+            if ds_lines(s, "console\nnull\nzero\n") == 0:
+                return
+        devtree_list(rel, s)
+    elif kind == FS_KIND_ROM:
+        ri: uint32 = 0
+        while ri < rom_count():
+            if ds_count(s, rom_name(ri), ds_len(rom_name(ri))) == 0:
+                return
+            ri = ri + 1
+    elif kind == FS_KIND_SRV:
+        si: uint32 = 0
+        while si < SRV_MAX:
+            if srv_name(si) != cast[Ptr[uint8]](0):
+                if ds_count(s, srv_name(si), ds_len(srv_name(si))) == 0:
+                    return
+            si = si + 1
+    elif kind == FS_KIND_9P:
+        _p9_list(key, s)
+    elif kind == FS_KIND_FLASH:
+        nv_list(rel, s)
+    elif kind == FS_KIND_FD:
+        fi: uint32 = 0
+        while fi < DEVFD_SLOTS:
+            if current_thread()[0].px[0].fdn_kind[fi] != DEVFD_NONE:
+                if ds_num(s, cast[uint64](fi)) == 0:
+                    return
+            fi = fi + 1
+
+
+# ---------------------------------------------------------------- directories
+# An open directory is read as text, a "NAME\n" line for each entry.  Since
+# 2026-12-16 the kernel holds a WINDOW of that text, not all of it (it held
+# VFS_DIRBUF bytes, and a directory with more names was cut short without a
+# word): when the reader passes the window's end the next one is made,
+# from where the last one stopped.  So a directory of any size is listed
+# whole, in the memory of one window.
+#
+#   dirbuf   the window (cap bytes), and after it the directory's name: its
+#            canonical name in the namespace, or a "#..." name
+#   slot     cap, and the DIRF_ flags.  0: the text is whole and dirbuf is
+#            just that (a listing that fitted in its first window, which
+#            then gives the rest of its memory back; a /proc file)
+#   dirlen   bytes in the window
+#   aux0     where the window starts in the text
+#   aux1     where the next window starts: the union member (bits 56..63;
+#            DIR_KIDS: the mount points below; DIR_DONE: nowhere) and the
+#            member's own position (fs/dirsink.ad)
+#
+# The window is VFS_DIRBUF bytes, or, when the kernel heap has no block
+# that large (the kit with flick's terminal open has a few KB free, in
+# small pieces), a quarter of that, down to 512 bytes.
+#
+# For a name in the namespace the listing is that of EVERY union member that
+# has the directory, in search order, and then the mount points directly
+# below it (Hamnix lists only the first member; Plan 9 lists all).  Each
+# name once: a member's name is left out when a member before it has it.
+#
+# A directory that changes while it is read: an entry that was there all the
+# time is listed once (RAM file system, FAT, hmfs: the position is the
+# entry's own place); on the other file systems the position is a count, and
+# an entry may be passed over or given twice when others before it go or
+# come.  Who empties a directory lists it again from the start (rm -r).
+DIRF_CAP: int32 = 0xFFFF
+DIRF_BUSY: int32 = 0x10000          # a window is being made (fs_lock is not held then)
+DIRF_SPEC: int32 = 0x20000          # the name is a "#..." name: one file system, no union
+DIR_KIDS: uint64 = 0xFE
+DIR_DONE: uint64 = 0xFF
+
+
+# Is `name` (nl bytes) an entry of directory `key`?  key[kl..] is scratch.
+def _dir_has(key: Ptr[uint8], kl: uint32, name: Ptr[uint8], nl: uint64) -> uint32:
+    if cast[uint64](kl) + nl + 2 > cast[uint64](VFS_PATH_MAX):
+        return 0
+    key[kl] = 47
+    rt_memcpy(cast[uint64](key) + cast[uint64](kl) + 1, cast[uint64](name), nl)
+    key[cast[uint64](kl) + 1 + nl] = 0
+    r: uint32 = _key_kind(key)
+    key[kl] = 0
+    return r
+
+
+# Take the lines of bp[from..n) out that a union member before member
+# `upto` has (and may show); the new length.
+def _dir_filter(canon: Ptr[uint8], bp: Ptr[uint8], start: uint64, n: uint64, upto: uint32) -> uint64:
+    key: Array[VFS_PATH_MAX, uint8]
+    g: uint32 = _nsg()
+    r: uint64 = start
+    w: uint64 = start
+    while r < n:
+        st: uint64 = r
+        while r < n and bp[r] != 10:
+            r = r + 1
+        ln: uint64 = r - st
+        r = r + 1
+        dup: uint32 = 0
+        nth: uint32 = 0
+        while nth < upto and dup == 0:
+            if ns_walk(g, canon, &key[0], VFS_PATH_MAX - 4, nth, cast[Ptr[uint32]](0)) != 1:
+                break
+            if _spec_inplace(&key[0]) == 0 and _key_kind(&key[0]) == 2 and _may(&key[0], PERM_R) >= 0:
+                if _dir_has(&key[0], _slen(&key[0]), cast[Ptr[uint8]](cast[uint64](bp) + st), ln) != 0:
+                    dup = 1
+            nth = nth + 1
+        if dup == 0:
+            if w != st:
+                k: uint64 = 0
+                while k < ln:
+                    bp[w + k] = bp[st + k]
+                    k = k + 1
+            bp[w + ln] = 10
+            w = w + ln + 1
+    return w
+
+
+# Make the window that starts at position `at` (an aux1) of the directory
+# `name`, in bp[0..cap).  *next: where the one after it starts.  The bytes.
+# fs_lock is not held.
+def _dir_window(name: Ptr[uint8], spec: uint32, bp: Ptr[uint8], cap: uint64, at: uint64, next: Ptr[uint64]) -> uint64:
+    key: Array[VFS_PATH_MAX, uint8]
+    s: DirSink
+    s.buf = bp
+    s.cap = cap
+    s.n = 0
+    phase: uint64 = at >> 56
+    s.cur = at & 0xFFFFFFFFFFFFFF
+    g: uint32 = _nsg()
+    while phase != DIR_DONE:
+        s.idx = 0
+        s.full = 0
+        n0: uint64 = s.n
+        was: uint64 = (phase << 56) | s.cur
+        if spec != 0:
+            i: uint32 = 0
+            while name[i] != 0:
+                key[i] = name[i]
+                i = i + 1
+            key[i] = 0
+            if _may(&key[0], PERM_R) >= 0:
+                _list_key(&key[0], &s)
+            if s.full == 0:
+                phase = DIR_DONE
+        elif phase == DIR_KIDS:
+            ns_children(g, name, &s)
+            s.n = _dir_filter(name, bp, n0, s.n, 0xFFFFFFFF)
+            if s.full == 0:
+                phase = DIR_DONE
+        else:
+            wr: int32 = ns_walk(g, name, &key[0], VFS_PATH_MAX - 4, cast[uint32](phase), cast[Ptr[uint32]](0))
+            if wr != 1:
+                phase = DIR_KIDS
+                s.cur = 0
+            else:
+                if _spec_inplace(&key[0]) == 0 and _key_kind(&key[0]) == 2 and _may(&key[0], PERM_R) >= 0:
+                    _list_key(&key[0], &s)
+                    if phase != 0:
+                        s.n = _dir_filter(name, bp, n0, s.n, cast[uint32](phase))
+                if s.full == 0:
+                    phase = phase + 1
+                    s.cur = 0
+        if s.full != 0 and s.n != 0:
+            break
+        if s.full != 0 and was == ((phase << 56) | s.cur):
+            # (cannot be: a name longer than a window.  Not for ever.)
+            phase = DIR_DONE
+        # (a window all of whose names were taken out again: on with the
+        # same window from where the lister stopped)
+    next[0] = (phase << 56) | (s.cur & 0xFFFFFFFFFFFFFF)
+    return s.n
+
+
+# Open a directory for reading (see above).  `key` is used as scratch space
+# for a name in the namespace (canon != "").
+def _open_dir(canon: Ptr[uint8], key: Ptr[uint8]) -> int32:
+    name: Ptr[uint8] = canon
+    spec: uint32 = 0
+    # a directory is listed by who may read it; of a union, the members the
+    # caller may read (refused only when it may read none of them)
+    seen: uint32 = 0
+    shown: uint32 = 0
+    if canon[0] == 0:
+        name = key
+        spec = 1
+        seen = 1
+        if _may(key, PERM_R) >= 0:
+            shown = 1
+    else:
+        g: uint32 = _nsg()
+        nth: uint32 = 0
+        while ns_walk(g, canon, key, VFS_PATH_MAX - 4, nth, cast[Ptr[uint32]](0)) == 1:
+            if _spec_inplace(key) == 0 and _key_kind(key) == 2:
+                seen = seen + 1
+                if _may(key, PERM_R) >= 0:
+                    shown = shown + 1
+            nth = nth + 1
+    if seen != 0 and shown == 0:
+        return _eperm()
+    nl: uint64 = cast[uint64](_slen(name)) + 1
+    cap: uint64 = VFS_DIRBUF
+    buf: uint64 = kmalloc_c(cap + nl, KC_DIR)
+    while buf == 0 and cap > 512:
+        cap = cap / 4
+        buf = kmalloc_c(cap + nl, KC_DIR)
+    if buf == 0:
+        return _err(ENOMEM, "out of memory")
+    bp: Ptr[uint8] = cast[Ptr[uint8]](buf)
+    rt_memcpy(buf + cap, cast[uint64](name), nl)
+    next: uint64 = 0
+    n: uint64 = _dir_window(cast[Ptr[uint8]](buf + cap), spec, bp, cap, 0, &next)
+    flags: int32 = cast[int32](cap)
+    if spec != 0:
+        flags = flags | DIRF_SPEC
+    if (next >> 56) == DIR_DONE:
+        # the whole listing: keep only what it needs while the directory is open
+        flags = 0
+        if n + 256 < cap + nl:
+            small: uint64 = kmalloc_c(n + 1, KC_DIR)
+            if small != 0:
+                rt_memcpy(small, buf, n)
+                kfree(buf)
+                buf = small
+    mutex_lock(&fs_lock)
+    fd: int32 = _install(OF_DIR, flags, OREAD, buf, n)
+    if fd >= 0:
+        ofiles[current_thread()[0].px[0].fd[fd]].aux1 = next
+    mutex_unlock(&fs_lock)
+    if fd < 0:
+        kfree(buf)
+    return fd
+
+
+# Read from an open directory or a text made at open (dirbuf != 0), at the
+# file's position.  fs_lock is held, and is given up while a window is made.
+# The bytes (0 at the end).
+def _dir_read(idx: int32, buf: Ptr[uint8], n: uint64) -> uint64:
+    f: Ptr[OpenFile] = &ofiles[idx]
+    while True:
+        if f[0].kind != OF_DIR or f[0].slot == 0:
+            # whole
+            got: uint64 = 0
+            if f[0].pos < f[0].dirlen:
+                got = f[0].dirlen - f[0].pos
+                if got > n:
+                    got = n
+                rt_memcpy(cast[uint64](buf), f[0].dirbuf + f[0].pos, got)
+                f[0].pos = f[0].pos + got
+            return got
+        if (f[0].slot & DIRF_BUSY) != 0:
+            # another reader of this open file makes the window
+            mutex_unlock(&fs_lock)
+            thread_yield()
+            mutex_lock(&fs_lock)
+            continue
+        if f[0].pos >= f[0].aux0 and f[0].pos < f[0].aux0 + f[0].dirlen:
+            o: uint64 = f[0].pos - f[0].aux0
+            g2: uint64 = f[0].dirlen - o
+            if g2 > n:
+                g2 = n
+            rt_memcpy(cast[uint64](buf), f[0].dirbuf + o, g2)
+            f[0].pos = f[0].pos + g2
+            return g2
+        if f[0].pos < f[0].aux0:
+            # back before the window (lseek): from the start again
+            f[0].aux0 = 0
+            f[0].dirlen = 0
+            f[0].aux1 = 0
+        elif (f[0].aux1 >> 56) == DIR_DONE:
+            return 0
+        # the next window.  The open file is held by a reference of this
+        # call's own meanwhile, so that a close by a thread of the same
+        # process does not free the window under the lister.
+        cap: uint64 = cast[uint64](f[0].slot & DIRF_CAP)
+        spec: uint32 = cast[uint32](f[0].slot & DIRF_SPEC)
+        at: uint64 = f[0].aux1
+        f[0].slot = f[0].slot | DIRF_BUSY
+        f[0].refs = f[0].refs + 1
+        mutex_unlock(&fs_lock)
+        next: uint64 = 0
+        wn: uint64 = _dir_window(cast[Ptr[uint8]](f[0].dirbuf + cap), spec, cast[Ptr[uint8]](f[0].dirbuf), cap, at, &next)
+        mutex_lock(&fs_lock)
+        f[0].slot = f[0].slot & ~DIRF_BUSY
+        f[0].aux0 = f[0].aux0 + f[0].dirlen
+        f[0].dirlen = wn
+        f[0].aux1 = next
+        if f[0].refs == 1:
+            # closed meanwhile
+            _close_index(idx)
+            return 0
+        f[0].refs = f[0].refs - 1
+    return 0
 
 
 # Open (or create) a file on a 9P server.  fs_lock is not held.  Returns the
@@ -1883,7 +2046,7 @@ def _p9_stat(key: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64) -> int64:
         fid: uint32 = cast[uint32](r)
         r = p9c_stat(cast[uint32](conn), fid, buf, nbuf)
         if r == -34:
-            _err(ERANGE, "stat buffer too small")
+            _err(ERANGE, "stat buffer too small")       # (less than two bytes)
         p9c_clunk(cast[uint32](conn), fid)
     _p9_end(conn)
     return r
@@ -2350,13 +2513,7 @@ def _fdn_read(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64
         if of[0].dirbuf != 0:
             # a /proc file: its text was made when it was opened
             mutex_lock(&fs_lock)
-            left: uint64 = 0
-            if of[0].pos < of[0].dirlen:
-                left = of[0].dirlen - of[0].pos
-            if left > n:
-                left = n
-            rt_memcpy(cast[uint64](buf), of[0].dirbuf + of[0].pos, left)
-            of[0].pos = of[0].pos + left
+            left: uint64 = _dir_read(cast[int32](arg & 0xFFFF), buf, n)
             mutex_unlock(&fs_lock)
             return cast[int64](left)
         pr: int64 = p9c_read(cast[uint32](of[0].slot), cast[uint32](of[0].aux0), of[0].pos, buf, n)
@@ -2407,7 +2564,7 @@ def _fdn_write(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int6
         if r == -11 and nonblock != 0:
             return 0
         if r == -11:
-            set_current_errstr("pipe full: a stage that runs inside the shell cannot write more than the pipe holds")
+            set_current_errstr("pipe full: a builtin in a pipeline writes 4096 bytes at most")    # (PIPE_CAP; the text must fit the 63 bytes of an error string)
         elif r == -32:
             set_current_errstr("write: pipe has no reader")
             if (fdn == 1 or fdn == 2) and (t[0].flags & TF_PROC) != 0:
@@ -2939,11 +3096,11 @@ def vfs_read(fd: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
         mutex_unlock(&fs_lock)
         return cast[int64](_err(EBADF, "read: not open for reading"))
     elif f[0].kind == OF_DIR:
-        if f[0].pos < f[0].dirlen:
-            got = f[0].dirlen - f[0].pos
-            if got > n:
-                got = n
-            rt_memcpy(cast[uint64](buf), f[0].dirbuf + f[0].pos, got)
+        got = _dir_read(current_thread()[0].px[0].fd[fd], buf, n)
+        mutex_unlock(&fs_lock)
+        if got == 0 and nonblock != 0:
+            return -1
+        return cast[int64](got)
     else:
         got = tmpfs_read(f[0].slot, buf, f[0].pos, n)
     f[0].pos = f[0].pos + got
@@ -3125,6 +3282,9 @@ def vfs_lseek(fd: int32, off: int64, whence: uint32) -> int64:
         base = cast[int64](f[0].pos)
     elif whence == SEEK_END:
         if f[0].kind == OF_DIR:
+            if f[0].slot != 0:
+                mutex_unlock(&fs_lock)
+                return cast[int64](_err(ESPIPE, "lseek: a directory that is read in pieces has no known length"))
             base = cast[int64](f[0].dirlen)
         elif f[0].kind == OF_ROM:
             base = cast[int64](rom_size(cast[uint32](f[0].slot)))
@@ -3358,49 +3518,83 @@ MODE_FLASH_DIR_OLD: uint32 = 0x1ED  # ... a directory: rwxr-xr-x
 # Encode a 9P2000 stat record, the format of Hamnix's SYS_STAT_P9:
 #   size[2] type[2] dev[4] qid.type[1] qid.vers[4] qid.path[8] mode[4]
 #   atime[4] mtime[4] length[8] name[s] uid[s] gid[s] muid[s]
-# Returns the bytes written, or ERANGE when nbuf is too small.  A name that
-# does not fit a buffer of 67 bytes or more is cut to what fits, and the
-# record is whole otherwise: who asks with a small buffer wants the kind,
-# the mode or the length, which come before the name (until 2026-12-16 the
-# stat was refused, and to the callers with 128 or 192 bytes -- cat's "is
-# a directory", the plumber, Files, the editor's "does it exist" -- a file
-# whose name had more than 61 or 125 bytes was not there).  A buffer of
-# 512 bytes holds every name.
+# Returns the bytes written.
+#
+# A buffer too short for the record (2026-12-16; the same for a file on a
+# 9P server, fs/p9c.ad p9c_stat): Plan 9's rule, and a little more.  Plan 9
+# (stat(2)): "If the buffer for stat or fstat is too short for the returned
+# data, the return value will be BIT16SZ and the two bytes returned will
+# contain the initial count field of the returned data; retrying with nedir
+# equal to that value plus BIT16SZ should succeed."  Here the buffer gets
+# the BEGINNING of the record, as much as it holds, and the call returns
+# that many bytes; the first two say the size of the whole record less
+# themselves, as always.  So
+#   - size + 2 > what the call returned tells that the record is not whole,
+#     and asking again with size + 2 bytes gets all of it (Plan 9's way; a
+#     buffer of two bytes gets exactly Plan 9's answer);
+#   - who wants the kind, the mode, the times or the length asks with 41
+#     bytes or more and has them, whatever the name's length (cat's "is a
+#     directory", the plumber, Files, the editor's "does it exist": 128
+#     or 192 bytes);
+#   - nothing in what is returned is other than the record says: the
+#     name's length at byte 41 is the whole name's, of which the buffer
+#     may hold a part.  (From 2026-12-16's first change until this one
+#     the kernel cut the name and wrote a record that looked whole; before
+#     that the stat was refused, as it still was on a 9P mount, and a
+#     file with a long name was "not there" to those callers.)
+# 512 bytes hold every record.  ERANGE only for a buffer of less than two.
 def _stat_encode(buf: Ptr[uint8], nbuf: uint64, name: Ptr[uint8], qtype: uint32, qpath: uint64, mode: uint32, mtime: uint32, length: uint64) -> int64:
+    h: Array[44, uint8]
     nlen: uint32 = _slen(name)
-    total: uint32 = 41 + 2 + nlen + 3 * 8
-    if cast[uint64](total) > nbuf:
-        if nbuf < 67:
-            return cast[int64](_err(ERANGE, "stat buffer too small"))
-        nlen = cast[uint32](nbuf) - 67
-        total = cast[uint32](nbuf)
-    _put16(buf, 0, total - 2)
-    _put16(buf, 2, 0)
-    _put32(buf, 4, 0)
-    buf[8] = cast[uint8](qtype)
-    _put32(buf, 9, 0)
-    _put32(buf, 13, cast[uint32](qpath))
-    _put32(buf, 17, cast[uint32](qpath >> 32))
-    _put32(buf, 21, mode)
-    _put32(buf, 25, mtime)
-    _put32(buf, 29, mtime)
-    _put32(buf, 33, cast[uint32](length))
-    _put32(buf, 37, cast[uint32](length >> 32))
-    _put16(buf, 41, nlen)
-    ni: uint32 = 0
-    while ni < nlen:
-        buf[43 + ni] = name[ni]
-        ni = ni + 1
-    off: uint32 = 43 + nlen
-    # uid, gid, muid: the file's owner (stat_uid, which the caller set;
-    # the host owner when it did not), whose group is the owner alone
     un: Ptr[uint8] = user_name(stat_uid)
+    ul: uint32 = _slen(un)
     stat_last_uid = stat_uid
     stat_uid = UID_OWNER
-    off = _putstr(buf, off, un)
-    off = _putstr(buf, off, un)
-    off = _putstr(buf, off, un)
-    return cast[int64](off)
+    total: uint32 = 41 + 2 + nlen + 3 * (2 + ul)
+    if nbuf < 2:
+        return cast[int64](_err(ERANGE, "stat buffer too small"))
+    _put16(&h[0], 0, total - 2)
+    _put16(&h[0], 2, 0)
+    _put32(&h[0], 4, 0)
+    h[8] = cast[uint8](qtype)
+    _put32(&h[0], 9, 0)
+    _put32(&h[0], 13, cast[uint32](qpath))
+    _put32(&h[0], 17, cast[uint32](qpath >> 32))
+    _put32(&h[0], 21, mode)
+    _put32(&h[0], 25, mtime)
+    _put32(&h[0], 29, mtime)
+    _put32(&h[0], 33, cast[uint32](length))
+    _put32(&h[0], 37, cast[uint32](length >> 32))
+    _put16(&h[0], 41, nlen)
+    # the record's bytes one after the other, as far as the buffer goes
+    o: uint64 = 0
+    i: uint32 = 0
+    while i < 43 and o < nbuf:
+        buf[o] = h[i]
+        o = o + 1
+        i = i + 1
+    i = 0
+    while i < nlen and o < nbuf:
+        buf[o] = name[i]
+        o = o + 1
+        i = i + 1
+    # uid, gid, muid: the file's owner (stat_uid, which the caller set;
+    # the host owner when it did not), whose group is the owner alone
+    k: uint32 = 0
+    while k < 3:
+        if o < nbuf:
+            buf[o] = cast[uint8](ul)
+            o = o + 1
+        if o < nbuf:
+            buf[o] = cast[uint8](ul >> 8)
+            o = o + 1
+        i = 0
+        while i < ul and o < nbuf:
+            buf[o] = un[i]
+            o = o + 1
+            i = i + 1
+        k = k + 1
+    return cast[int64](o)
 
 
 def _basename(canon: Ptr[uint8]) -> Ptr[uint8]:

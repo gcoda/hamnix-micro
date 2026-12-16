@@ -268,7 +268,7 @@ over a read-only one. `/bin` is ROM:
 
 ```
 hamsh$ echo x > /bin/scratch
-echo: redirect: cannot open output file
+echo: redirect: cannot open output file: file does not exist
 hamsh$ bind -ac /tmp/mybin /bin
 hamsh$ echo x > /bin/scratch
 hamsh$ ls /tmp/mybin

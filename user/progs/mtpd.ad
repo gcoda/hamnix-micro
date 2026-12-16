@@ -59,6 +59,7 @@ cmd: Array[64, uint8]         # the command container
 root: Array[96, uint8]
 path: Array[192, uint8]
 names: Array[1024, uint8]
+lost: uint32 = 0                    # files met that the tables had no room for (OBJ_MAX objects, POOL bytes of names): the PC is not shown them
 sbuf: Array[128, uint8]
 serial: Array[34, uint8]
 fd: int32 = -1                # /dev/usb/mtp
@@ -286,44 +287,61 @@ def scan(par: uint32) -> uint32:
     d: int32 = sys_open(&path[0])
     if d < 0:
         return 0
-    n: int64 = sys_read(d, &names[0], 1023)
-    sys_close(d)
-    if n < 0:
-        return 0
-    names[n] = 0
     k: uint32 = 1
     while k < OBJ_MAX:
         if o_name[k] != 0 and cast[uint32](o_par[k]) == par:
             o_seen[k] = 0
         k = k + 1
-    p: uint32 = 0
-    while p < cast[uint32](n):
-        st: uint32 = p
-        while p < cast[uint32](n) and names[p] != 10:
+    # the listing ("NAME\n" lines) a piece at a time, the unfinished name
+    # of a piece first in the next (until 2026-12-16 the first 1023 bytes
+    # were all of it)
+    have: uint32 = 0
+    while True:
+        n: int64 = sys_read(d, &names[have], cast[uint64](1023 - have))
+        if n <= 0:
+            break
+        tot: uint32 = have + cast[uint32](n)
+        p: uint32 = 0
+        while p < tot:
+            st: uint32 = p
+            while p < tot and names[p] != 10:
+                p = p + 1
+            if p == tot:
+                p = st
+                break
+            l: uint32 = p - st
+            names[p] = 0
             p = p + 1
-        l: uint32 = p - st
-        names[p] = 0
-        p = p + 1
-        if l == 0:
-            continue
-        found: uint32 = 0
-        k = 1
-        while k < OBJ_MAX:
-            if o_name[k] != 0 and cast[uint32](o_par[k]) == par:
-                t: Ptr[uint8] = name_of(k)
-                i: uint32 = 0
-                while i < l and t[i] == names[st + i]:
-                    i = i + 1
-                if i == l and t[l] == 0:
-                    found = k
-                    break
-            k = k + 1
-        if found != 0:
-            o_seen[found] = 1
-            if mkpath(found) != 0 and stat_path() != 0:
-                o_size[found] = g32(&sbuf[0], 33)
-        else:
-            obj_new(par, &names[st], l)
+            if l == 0:
+                continue
+            found: uint32 = 0
+            k = 1
+            while k < OBJ_MAX:
+                if o_name[k] != 0 and cast[uint32](o_par[k]) == par:
+                    t: Ptr[uint8] = name_of(k)
+                    i: uint32 = 0
+                    while i < l and t[i] == names[st + i]:
+                        i = i + 1
+                    if i == l and t[l] == 0:
+                        found = k
+                        break
+                k = k + 1
+            if found != 0:
+                o_seen[found] = 1
+                if mkpath(found) != 0 and stat_path() != 0:
+                    o_size[found] = g32(&sbuf[0], 33)
+            elif obj_new(par, &names[st], l) == 0:
+                if lost == 0:
+                    say("mtpd: more files than its tables hold (96 files and folders, 1536 bytes of names): the PC is not shown all of them\n")
+                lost = lost + 1
+        if p == 0 and tot >= 1023:
+            p = tot                         # (cannot be: a name longer than the piece)
+        have = 0
+        while p < tot:
+            names[have] = names[p]
+            have = have + 1
+            p = p + 1
+    sys_close(d)
     k = 1
     while k < OBJ_MAX:
         if o_name[k] != 0 and cast[uint32](o_par[k]) == par and o_seen[k] == 0:
