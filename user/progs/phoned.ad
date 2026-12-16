@@ -1917,10 +1917,12 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             reset_gap = 30000
         elif mst == AT_M_ABSENT and cf_reset != 0 and now >= reset_at:
             reset_at = now + reset_gap
+            first: uint32 = cast[uint32](reset_gap == 30000)
             if reset_gap < 600000:
                 reset_gap = reset_gap * 2
             if line_cmd("reset") == 0:
-                say("phoned: the modem does not answer: its reset line was pulsed\n")
+                if first != 0:
+                    say("phoned: the modem does not answer: its reset line is pulsed (again every 30 s to 10 minutes while it is silent)\n")
                 at_power(1)
         if at_sleep != 0 and dtr_off == 0 and now - last_tx >= 5000 and at_idle(now) >= 5000:
             if line_cmd("dtr off") == 0:

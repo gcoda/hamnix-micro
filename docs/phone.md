@@ -59,9 +59,11 @@ comes in takes the screen from whatever is on it.
 | the modem's line on the Teensy | `/dev/eia2`, `/dev/eia2ctl`: `drivers/tty/lpuart_eia.ad` on LPUART5 (`boards/teensy41/modem.ad`) | interrupt-driven, with rings; RTS/CTS, DTR, RI, reset and the supply as words of the ctl file (section 3a); model-tested, no modem wired |
 | the modem's line on the QEMU boards | `/dev/eia2`: `drivers/tty/cmsdk_eia.ad` on UART3 | polled |
 
-Nothing of it is in the kernel. A board without a modem pays for three
-programs in `/bin` (section 11) and nothing else: phoned is not started by
-anything but its user.
+Nothing of it is in the kernel but the Teensy's serial line (section 3a),
+which touches no pin until it is used. A board without a modem pays for
+three programs in `/bin` and that driver's code (section 11) and nothing
+else: phoned is started by its user, or by the boot shell where a modem's
+line is configured (section 3b), and by nothing where it is not.
 
 ## 2. The files
 
@@ -227,8 +229,9 @@ hamsh$ svc start phoned
 
 **The modem's lines** (where the serial line has a ctl file: the
 Teensy's, section 3a). A modem that has stopped answering (`modem absent`:
-five `AT`s without an answer) has its **reset line pulsed**, after 30 s,
-then 60, 120 ... up to every 10 minutes, and is looked for again. `power
+five `AT`s without an answer) has its **reset line pulsed**, at once,
+then 30 s later, then 60, 120 ... up to every 10 minutes while it stays
+silent, and is looked for again. `power
 off` switches its **supply** off a second after it said `POWERED DOWN` (or
 65 s after the command if it never says so: Quectel's manual 1.8); `power
 on` switches it on and pulses the reset line. With `sleep on`, **DTR** is
@@ -520,7 +523,7 @@ messages begins in `/phone/sms/log` (the last 128); the reader takes the
 six or eight it shows from the log at those places, and others when the
 user moves back. Nothing is kept between two readings: no index file that
 could disagree with the log, no table that grows with it (2.4 KB for the
-conversations' text, 0.5 KB for the places).
+conversations' text, 1.9 KB for the places and their text).
 
 Measured in the emulator (QEMU, the card a RAM disk; the board's own
 clock), a log of **1000 messages** of 40 numbers, 111 KB:
@@ -916,8 +919,9 @@ the first use of the line on (2026-12-15).
   would need an end mark.
 - **Messages go out in PDU mode even when plain ASCII.**
 - **Enter sends** in Messages (there is no way to type a newline there).
-- **phoned is started by hand.** When a board has a modem its image should
-  start it (a built-in service of the boot shell, as flick is).
+- **phoned is a service only where `phone.conf` exists** (section 3b):
+  the file is the switch, on the card where a board's `/etc` is memory.
+  No image carries one.
 - **`power off` powers the module down** (`AT+QPOWD`) and switches its
   supply off; `airplane on` is the radio alone (`AT+CFUN=4`). Until
   2026-12-15 `power off` was `AT+CFUN=0`, which it still is for a modem
