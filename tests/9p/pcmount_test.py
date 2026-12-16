@@ -162,11 +162,24 @@ def main(argv):
                       "a read that the device never answers (/dev/eia1) is given up after %.1f s (%s), flushed, and the mount goes on" % (dt, err))
             else:
                 check(False, "no /dev/eia1 on this board to wait on")
-            subprocess.run([hmfuse.fusermount(), "-u", mnt])
+            t_um = time.time()
+            fr = subprocess.run([hmfuse.fusermount(), "-u", mnt], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             try:
                 rc = p.wait(timeout=40)
             except subprocess.TimeoutExpired:
                 rc = None
+            if rc != 0 or mounted(mnt):
+                # This check failed once in a while on a busy PC (gates of
+                # 2026-12-15, on the M4 board each time) and left nothing to
+                # tell why: the tool's log had no error, and thirty runs
+                # under load did not show it again.  What there is to know
+                # is printed when it happens: the unmount's own status and
+                # words, the tool's (None: still running after 40 s), how
+                # long it took, and the end of the tool's log.
+                log.flush()
+                print("[pcmount] info: fusermount -u: status %r %r; the tool: status %r after %.1f s; still mounted: %r; its log ends: %r"
+                      % (fr.returncode, fr.stdout[-200:], rc, time.time() - t_um, mounted(mnt),
+                         open(os.path.join(work, "mount.log")).read()[-400:]), flush=True)
             check(rc == 0 and not mounted(mnt), "fusermount3 -u DIR: the tool gives the console back and ends with status 0; nothing is mounted")
         finally:
             if p.poll() is None:
