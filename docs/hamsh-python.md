@@ -115,6 +115,12 @@ not a command (del ls to run the command)`. A name that is neither gives
   split. A list, tuple, iterator, range or set gives one word an item:
   `printf '[%s]\n' $words`.
 * `${name:-word}`, `${name:+word}`, `${name:=word}` are sh's.
+* A value of any length goes in whole. Until 2026-12-16 one made on the
+  same line as the command, when the shell's strings had to grow for it,
+  could arrive empty (`x = "abcdefghij" * 500 ; echo $x | wc -c` as the
+  first line of a session printed 1): the language's heap lies beside the
+  shell's strings and moved while the value was copied out of it
+  (`hamsh.ad` `_str_intern_py`).
 
 ## 4a. A command as a condition
 

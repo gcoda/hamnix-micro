@@ -42,9 +42,14 @@ def val(o, key):
 
 
 def pipes(r):
+    # The first line of the session: a string of 5000 bytes made and used
+    # by a command on the same line.  The strings' growth moved the
+    # language's heap, and the command got the bytes from where it had
+    # been: zeros, an empty $x (`echo $x | wc -c` printed 1).
+    o = r.sh("x = \"abcdefghij\" * 500 ; echo $x > /tmp/o1 ; wc -c < /tmp/o1")
+    check("5001" in lines(o), "the first line: x = 5000 bytes ; echo $x > file: 5001 bytes in it (it had 1: $x was empty) (%r)" % lines(o)[-3:])
     # a builtin as a stage of a pipeline runs before its reader does (rfork
     # is vfork): the pipe's 4096 bytes are all it can write
-    r.sh("x = \"abcdefghij\" * 500")
     o = r.sh("echo $x | wc -c ; echo short | wc -c ; echo $x > /tmp/o ; wc -c < /tmp/o")
     ls = lines(o)
     check(ls.count("echo: pipe full: a builtin in a pipeline writes 4096 bytes at most") == 1 and "6" in ls and "5001" in ls,

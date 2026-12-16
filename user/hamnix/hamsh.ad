@@ -15216,10 +15216,31 @@ def _shv_clear(line: Ptr[uint8], n: uint64):
         i = i + 1
 
 
+def _str_intern_py(p: Ptr[uint8], n: uint64) -> uint64:
+    # str_intern_n of bytes in the Python core's heap.  That heap lies among
+    # the shell's arrays (the last of them, shm 33, unless it has a segment
+    # of its own), so the strings growing moves it: `p` is made to point
+    # where the bytes are after the growth.  (Until 2026-12-16 it was not:
+    # `x = "abcdefghij" * 500 ; echo $x | wc -c` as the first line of a
+    # session copied 5000 bytes from where the heap had been, zeros, and
+    # $x was empty in the command.)
+    if str_cursor + n + 1 >= STR_ARENA_MAX:
+        a: uint64 = cast[uint64](p)
+        old: uint64 = cast[uint64](shm_addr[33])
+        end: uint64 = old + _shm_bytes(33, shm_cap[G_PY])
+        if shm_grow(G_STR, str_cursor + n + 2) == 0:
+            rt_raise(shm_msg("out of memory (strings)", "too many strings (SH_STR_LIMIT bytes)"))
+            return 0
+        if a >= old and a < end:
+            p = cast[Ptr[uint8]](a - old + cast[uint64](shm_addr[33]))
+    return str_intern_n(p, n)
+
+
 def pyport_shvar(idx: uint64, p: Ptr[uint8], n: uint64):
     _shv_used[idx & 63] = 1
     _shv_any = 1
-    scope_set(_shv_ref(idx), v_str_ref(str_intern_n(p, n)))
+    v: int32 = v_str_ref(_str_intern_py(p, n))     # (first: the name's string may grow the arena too)
+    scope_set(_shv_ref(idx), v)
 
 
 def pyport_shvar_list(idx: uint64):
@@ -15231,7 +15252,7 @@ def pyport_shvar_list(idx: uint64):
 
 
 def pyport_shvar_item(p: Ptr[uint8], n: uint64):
-    e: int32 = v_str_ref(str_intern_n(p, n))
+    e: int32 = v_str_ref(_str_intern_py(p, n))
     v_list_push(_shv_list, e)
 
 
