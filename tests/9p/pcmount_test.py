@@ -158,29 +158,33 @@ def main(argv):
                     err = e.strerror
                 dt = time.time() - t1
                 after = open(j("proc", "version")).read()
-                check(err == "Connection timed out" and 2.5 <= dt <= 12 and after.startswith("Hamnix Micro "),
+                # (how long: the tool gives the device HMFUSE_TIMEOUT, 3 s here, then flushes and waits up to 10 s
+                # for the answer to that, which this device sends when its own read of the silent line ends, 5 s of
+                # ITS clock after it began.  The emulator runs in real time: 5.1 s on an idle PC; with every
+                # processor busy the device's 5 s took longer than the 13 s the tool has in all, and the bound of
+                # 12 s that stood here failed, 16 of 24 runs with 36 busy loops beside 12 of these, 2026-12-15)
+                check(err == "Connection timed out" and 2.5 <= dt <= 16 and after.startswith("Hamnix Micro "),
                       "a read that the device never answers (/dev/eia1) is given up after %.1f s (%s), flushed, and the mount goes on" % (dt, err))
             else:
                 check(False, "no /dev/eia1 on this board to wait on")
-            t_um = time.time()
-            fr = subprocess.run([hmfuse.fusermount(), "-u", mnt], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            t2 = time.time()
+            ur = subprocess.run([hmfuse.fusermount(), "-u", mnt], capture_output=True, text=True)
             try:
                 rc = p.wait(timeout=40)
             except subprocess.TimeoutExpired:
                 rc = None
-            if rc != 0 or mounted(mnt):
-                # This check failed once in a while on a busy PC (gates of
-                # 2026-12-15, on the M4 board each time) and left nothing to
-                # tell why: the tool's log had no error, and thirty runs
-                # under load did not show it again.  What there is to know
-                # is printed when it happens: the unmount's own status and
-                # words, the tool's (None: still running after 40 s), how
-                # long it took, and the end of the tool's log.
+            still = mounted(mnt)
+            ok = rc == 0 and not still
+            check(ok, "fusermount3 -u DIR: the tool gives the console back and ends with status 0; nothing is mounted")
+            if not ok:
+                # what was seen, for whoever meets this again: it has failed in two full runs of the tests on a
+                # busy PC (2026-12-14, 2026-12-15; nothing of the tool's was in its log either time) and in 1 of
+                # 16 runs side by side while a gate ran, and in none of 170 other runs, loaded or not
                 log.flush()
-                print("[pcmount] info: fusermount -u: status %r %r; the tool: status %r after %.1f s; still mounted: %r; its log ends: %r"
-                      % (fr.returncode, fr.stdout[-200:], rc, time.time() - t_um, mounted(mnt),
-                         open(os.path.join(work, "mount.log")).read()[-400:]), flush=True)
-            check(rc == 0 and not mounted(mnt), "fusermount3 -u DIR: the tool gives the console back and ends with status 0; nothing is mounted")
+                print("[pcmount]   fusermount3 -u: status %d, %r; the tool: %s after %.1f s; DIR %s; the tool's output: %r"
+                      % (ur.returncode, (ur.stderr or ur.stdout).strip(), "still running (killed)" if rc is None else "status %d" % rc,
+                         time.time() - t2, "still mounted" if still else "not mounted",
+                         open(os.path.join(work, "mount.log")).read()[-600:]), flush=True)
         finally:
             if p.poll() is None:
                 p.kill()
