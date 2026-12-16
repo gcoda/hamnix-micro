@@ -68,7 +68,13 @@ def load_font(path):
     rows = {}
     for m in re.finditer(r'^\s+\{([^}]*)\},\s+/\* (.*?) \*/', open(path).read(), re.M):
         rows[eval(m.group(2))] = tuple(int(v, 16) for v in m.group(1).split(','))
-    return rows
+    # The header also has the glyphs beyond ASCII that /dev/draw draws (Latin-1 and
+    # some signs: scripts/bdf2c.py `more`).  A few are drawn exactly as an ASCII
+    # character is (the en dash as the hyphen, the no-break space as the space):
+    # those are left out, so that what is read back from a frame glyph by glyph
+    # is the ASCII character.
+    ascii_ = set(v for k, v in rows.items() if ord(k) < 128)
+    return dict((k, v) for k, v in rows.items() if ord(k) < 128 or v not in ascii_)
 
 
 FONT = None

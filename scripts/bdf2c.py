@@ -2,14 +2,21 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
 """A BDF bitmap font -> a C table of its printable ASCII glyphs.
-    python3 -I scripts/bdf2c.py FONT.bdf NAME OUT.h
+    python3 -I scripts/bdf2c.py FONT.bdf NAME OUT.h [more]
 The font must be a fixed-cell font of at most 8 pixels width (misc-fixed 6x13).
 Output: NAME_W, NAME_H and `static const unsigned char NAME[95][H]`, one byte
 per glyph row, bit 7 the left-most pixel, glyphs placed in the font's cell
-by their BBX offsets (rows outside a glyph's box are 0)."""
+by their BBX offsets (rows outside a glyph's box are 0).
+With `more`: also NAME_NX, `static const unsigned short NAME_xcp[NAME_NX]`
+(code points, ascending) and `static const unsigned char NAME_x[NAME_NX + 1][H]`:
+Latin-1 (U+00A0..U+00FF), the dashes, curly quotes, bullet, ellipsis, euro
+and trade mark signs of text messages, and after them a hollow box (made
+here, not the font's: for a character that has no glyph, an emoji)."""
 import sys
 
-def main(src, name, out):
+MORE = list(range(0xA0, 0x100)) + [0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2026, 0x20AC, 0x2122]
+
+def main(src, name, out, more=None):
     lines = open(src, encoding='latin-1').read().splitlines()
     fbb = next(l for l in lines if l.startswith('FONTBOUNDINGBOX')).split()
     cw, ch, cx, cy = int(fbb[1]), int(fbb[2]), int(fbb[3]), int(fbb[4])
@@ -30,7 +37,7 @@ def main(src, name, out):
             while not lines[j].startswith('ENDCHAR'):
                 rows.append(int(lines[j], 16))
                 j += 1
-            if enc is not None and 0x20 <= enc <= 0x7E:
+            if enc is not None and (0x20 <= enc <= 0x7E or (more and enc in MORE)):
                 w, h, ox, oy = bbx
                 nbytes = (w + 7) // 8
                 cell = [0] * ch
@@ -52,6 +59,19 @@ def main(src, name, out):
         for c in range(0x20, 0x7F):
             f.write('    {%s},  /* %r */\n' % (', '.join('0x%02X' % b for b in glyphs[c]), chr(c)))
         f.write('};\n')
+        if more:
+            missing = [c for c in MORE if c not in glyphs]
+            assert not missing, 'glyphs missing: %s' % missing
+            box = [0] * ch
+            for y in range(2, ch - 2):
+                box[y] = 0xF8 if y in (2, ch - 3) else 0x88
+            f.write('#define %s_NX %d\n' % (name.upper(), len(MORE)))
+            f.write('static const unsigned short %s_xcp[%d] = {%s};\n' % (name, len(MORE), ', '.join('0x%04X' % c for c in MORE)))
+            f.write('static const unsigned char %s_x[%d][%d] = {\n' % (name, len(MORE) + 1, ch))
+            for c in MORE:
+                f.write('    {%s},  /* %r */\n' % (', '.join('0x%02X' % b for b in glyphs[c]), chr(c)))
+            f.write('    {%s},  /* %r */\n' % (', '.join('0x%02X' % b for b in box), chr(0xFFFD)))
+            f.write('};\n')
 
 if __name__ == '__main__':
-    main(*sys.argv[1:4])
+    main(*sys.argv[1:5])

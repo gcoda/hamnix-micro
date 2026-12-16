@@ -19,7 +19,7 @@ for o in startup aeabi cpu romfs; do [ -f build/$o.o ] || { echo "FAIL: build/$o
 bash scripts/mkroot.sh $B/root mps2_an500 soc/imxrt/reg.ad=tests/imxrt/models/reg.ad soc/imxrt/delay.ad=tests/imxrt/models/delay.ad || exit 1
 (cd $B/root && "$AC" --backend=llvm --target=thumbv7em-none-eabihf tests/imxrt/kittest_main.ad "$(pwd)/../kittest.ll") > $B/compile.log 2>&1 || { cat $B/compile.log; exit 1; }
 clang $CPU -O2 -ffreestanding -fno-pic -ffunction-sections -fdata-sections -Wno-override-module -c $B/kittest.ll -o $B/kittest.o || exit 1
-python3 -I scripts/bdf2c.py third_party/misc-fixed-6x13/6x13.bdf font6x13 $B/font6x13.h || exit 1
+python3 -I scripts/bdf2c.py third_party/misc-fixed-6x13/6x13.bdf font6x13 $B/font6x13.h more || exit 1
 clang $CPU -O2 -ffreestanding -fno-pic -I$B -c drivers/display/font6x13.c -o $B/font6x13.o || exit 1
 python3 -I scripts/bdf2c.py third_party/misc-fixed-4x6/4x6.bdf font4x6 $B/font4x6.h || exit 1
 clang $CPU -O2 -ffreestanding -fno-pic -I$B -c drivers/display/font4x6.c -o $B/font4x6.o || exit 1

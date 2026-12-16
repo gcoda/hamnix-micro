@@ -100,6 +100,7 @@ from drivers.display.ccon import ccon_hold, ccon_panel_wait
 from drivers.input.ft6336 import ft6336_take, ft6336_set_screen, ft6336_idle, ft_wq, ft_swap
 
 extern "C" def hmicro_font6x13(c: uint32) -> Ptr[uint8]
+extern "C" def hmicro_font6x13u(c: uint32) -> Ptr[uint8]
 extern "C" def hmicro_font4x6(c: uint32) -> Ptr[uint8]
 extern "C" def hmicro_icon_find(s: Ptr[uint8], n: uint32) -> int32
 extern "C" def hmicro_icon_w(i: uint32) -> uint32
@@ -809,14 +810,39 @@ def _text(o: Ptr[DrawOp], txt: Ptr[uint8]):
     r0: int32 = 0
     if oy < bw_y0:
         r0 = (bw_y0 - oy) / sc
+    # The string is UTF-8 (2026-12-15): a character a cell.  One the font
+    # has no glyph for is a hollow box (hmicro_font6x13u); a byte that is no
+    # UTF-8 is a box too; the characters that take no room (joiners,
+    # variation selectors, combining marks) take no cell.
     i: uint32 = 0
+    cell: uint32 = 0
     while i < cast[uint32](o[0].n):
-        cx: int32 = cast[int32](o[0].x) + cast[int32](i * 6) * sc
+        ch: uint32 = cast[uint32](txt[cast[uint32](o[0].s) + i])
+        i = i + 1
+        if ch >= 0xC0:
+            more: uint32 = 1
+            if ch >= 0xF0:
+                more = 3
+                ch = ch & 7
+            elif ch >= 0xE0:
+                more = 2
+                ch = ch & 15
+            else:
+                ch = ch & 31
+            while more != 0 and i < cast[uint32](o[0].n) and (cast[uint32](txt[cast[uint32](o[0].s) + i]) & 0xC0) == 0x80:
+                ch = (ch << 6) | (cast[uint32](txt[cast[uint32](o[0].s) + i]) & 63)
+                i = i + 1
+                more = more - 1
+            if more != 0:
+                ch = 0xFFFD                 # cut short
+            elif ch == 0x200D or (ch >= 0xFE00 and ch <= 0xFE0F) or (ch >= 0x0300 and ch <= 0x036F) or (ch >= 0x200B and ch <= 0x200F) or (ch >= 0x1F3FB and ch <= 0x1F3FF):
+                continue
+        elif ch >= 0x80 or ch < 32 or ch == 127:
+            ch = 0xFFFD
+        cx: int32 = cast[int32](o[0].x) + cast[int32](cell * 6) * sc
+        cell = cell + 1
         if cx + 6 * sc > bw_x0 and cx < bw_x1:
-            ch: uint32 = cast[uint32](txt[cast[uint32](o[0].s) + i])
-            if ch < 32 or ch > 126:
-                ch = 63
-            g: Ptr[uint8] = hmicro_font6x13(ch)
+            g: Ptr[uint8] = hmicro_font6x13u(ch)
             r: int32 = r0
             while r < 13 and oy + r * sc < bw_y1:
                 bits: uint32 = cast[uint32](g[r])
@@ -835,7 +861,6 @@ def _text(o: Ptr[DrawOp], txt: Ptr[uint8]):
                                 _rect(cx + b * sc, oy + r * sc, sc, sc, cast[uint32](o[0].rgb), 255)
                         b = b + 1
                 r = r + 1
-        i = i + 1
 
 
 # Small text (4 x 6), ink only, the cells at a pitch in 1/256 pixel.
