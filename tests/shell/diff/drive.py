@@ -163,6 +163,8 @@ k = 0
 g = 0
 pending = []
 keys_fresh = True          # the shell is at the start of a line (for !keys)
+keys_entered = False       # the last !keys line ended with Enter ...
+keys_mark = 0              # ... and this much of the transcript was there when it was sent
 for line in open(session):
     line = line.rstrip("\n")
     if not line.strip() or line.startswith("#"):
@@ -204,17 +206,29 @@ for line in open(session):
             # the line before ended: wait (5 s at most) for the prompt, so
             # that what is typed next reaches the line editor and not the
             # line still running (a Ctrl-C typed ahead interrupted it,
-            # shell.ses #232, when the shell was slow)
+            # shell.ses #232, when the shell was slow).  After a line that
+            # was entered (it ended with Enter) the prompt must be one that
+            # came AFTER those keys were sent: on a busy PC the shell had
+            # not echoed anything of them yet 150 ms later, the old prompt
+            # still ended the transcript, and the next lines were typed
+            # ahead, the Ctrl-C of one of them into a command that was
+            # running (a gate of 2026-12-15, three gates at once: "^C"
+            # after the sixth line, the search of the fifteenth never
+            # cancelled).
             t = time.time() + 5
-            while time.time() < t and not re.search(rb"\$ $", bytes(buf[-8:])):
+            while time.time() < t and not (len(buf) > keys_mark and re.search(rb"\$ $", bytes(buf[-8:]))):
                 pump(0.05)
-        send(keys); pending.append(line); pump(0.15)
+        send(keys); pending.append(line)
+        keys_entered = keys[-1:] == b"\r"
+        keys_mark = len(buf) if keys_entered else 0
+        pump(0.15)
         keys_fresh = keys[-1:] in (b"\r", b"\x15", b"\x03")
         continue
     if line.startswith("!nowait "):
-        send(line[8:].encode() + b"\r"); pending.append(line); pump(0.15); keys_fresh = True; continue
+        send(line[8:].encode() + b"\r"); pending.append(line); pump(0.15); keys_fresh = True; keys_entered = False; continue
     k += 1
     keys_fresh = True
+    keys_entered = False
     send(line.encode() + b"\r")
     # the mark goes only when the line's own echo has come back: a program
     # that reads the console must not get the mark as its input

@@ -78,10 +78,10 @@ def main():
     check(o == ["/home", "/home", ".hamsh_history", "listed-0"],
           "cd goes to /home ($HOME); /sd/home was made on the card and holds the shell's history file, nothing else: ls -a lists it, ls alone lists nothing (%r)" % o)
     o = out(r.sh("echo kept > ~/note.txt ; echo 'two words' > '/home/A long name, with a comma.text' ; cat /sd/home/note.txt ; ls ~"))
-    check(o == ["kept", "note.txt", "A long name, with a comma.text"],
+    check(o == ["kept", "A long name, with a comma.text", "note.txt"],
           "a file written in ~ and one with a long name in /home are the card's: read back through /sd/home, listed in ~ (%r)" % o)
     o = out(r.sh("mkdir ~/src ~/src/deep '/home/My Projects' ~/notes.2026 ; echo in > '/home/My Projects/plan.txt' ; echo mk-$status ; ls ~ ; ls '/sd/home/My Projects' /home/src"))
-    check(o == ["mk-0", "note.txt", "A long name, with a comma.text", "src", "My Projects", "notes.2026",
+    check(o == ["mk-0", "A long name, with a comma.text", "My Projects", "note.txt", "notes.2026", "src",
                 "/sd/home/My Projects:", "plan.txt", "/home/src:", "deep"],
           "mkdir in ~: an 8.3 name, a nested one, a long name with a space and a capital, a name with a long extension; "
           "none of the directories the device made lists \".\" or \"..\" (%r)" % o)
@@ -117,7 +117,7 @@ def main():
     r = rc.Run(card1)
     check("home: /home is /sd/home, on the card" in r.boot, "boot: /home is the card's again")
     o = out(r.sh("cat ~/note.txt ; cat '/home/My Projects/plan.txt' ; ls ~ ; ls /sd | grep -c home"))
-    check(o == ["kept", "in", "note.txt", "A long name, with a comma.text", "src", "My Projects", "notes.2026", "1"],
+    check(o == ["kept", "in", "A long name, with a comma.text", "My Projects", "note.txt", "notes.2026", "src", "1"],
           "after a new boot the files written in ~ are there; the card has one home, not two (%r)" % o)
     o = out(r.sh("echo more >> ~/note.txt ; echo second > ~/second.txt ; cat ~/note.txt"))
     check(o == ["kept", "more"], "a line appended to the file of the first run, a second file written")

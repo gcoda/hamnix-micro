@@ -125,8 +125,9 @@ def main():
     o = until("cat /phone/status", lambda o: o[-len(STATUS):] == STATUS, 20)
     check(o[-len(STATUS):] == STATUS, "phoned started, /srv/phone mounted at /phone: /phone/status is %r" % o[-len(STATUS):])
     o = sh("ls -l /phone /phone/sms")
-    want = ["/phone:", "-rw-rw-rw- phone 0\tctl", "-r--r--r-- phone 0\tstatus", "-r--r--r-- phone 0\tcall", "-r--r--r-- phone 0\tevent", "-r--r--r-- phone 0\tlog",
-            "dr-xr-xr-x phone 0\tsms", "-rw-rw-rw- phone 0\tat", "/phone/sms:", "--w--w--w- phone 0\tctl", "-r--r--r-- phone 0\tlog", "--w--w--w- phone 0\tsend", "-r--r--r-- phone 0\tthreads", "-rw-rw-rw- phone 0\tthread"]
+    # (ls sorts the names since 2026-12-15)
+    want = ["/phone:", "-rw-rw-rw- phone 0\tat", "-r--r--r-- phone 0\tcall", "-rw-rw-rw- phone 0\tctl", "-r--r--r-- phone 0\tevent", "-r--r--r-- phone 0\tlog",
+            "dr-xr-xr-x phone 0\tsms", "-r--r--r-- phone 0\tstatus", "/phone/sms:", "--w--w--w- phone 0\tctl", "-r--r--r-- phone 0\tlog", "--w--w--w- phone 0\tsend", "-rw-rw-rw- phone 0\tthread", "-r--r--r-- phone 0\tthreads"]
     check(o == want, "ls -l /phone /phone/sms: ctl, status, call, event, log, at, sms/ctl, sms/log, sms/send, sms/threads, sms/thread (%r)" % o)
     o = sh("phone ; cat /phone/call ; cat /phone/ctl")
     n = len(STATUS)

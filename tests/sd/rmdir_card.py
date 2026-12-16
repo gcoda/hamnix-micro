@@ -107,7 +107,7 @@ def main():
     o = out(r.sh(mk, 120))
     check(o[-1].split()[0] == "41", "a tree made on the card: three levels, long names, forty files in one directory (%r)" % o[-1:])
     o = out(r.sh("rm -r /sd/tree ; echo i-$status ; ls /sd/tree ; rm -rf /sd/none /sd/full ; echo j-$status ; rm -r /sd/none ; echo k-$status ; ls /sd", 120))
-    check(o[0] == "i-0" and "j-0" in o and "k-1" in o and o[-6:] == ["README.TXT", "A long file name.text", "DOCS", "PATTERN.BIN", "PY", "home"],
+    check(o[0] == "i-0" and "j-0" in o and "k-1" in o and o[-6:] == ["A long file name.text", "DOCS", "PATTERN.BIN", "PY", "README.TXT", "home"],
           "rm -r removes the tree; rm -rf a name that is not there (no word, status 0) and the directory with a file; "
           "rm -r of a missing name fails; the card lists what it had (%r)" % o)
     o = out(r.sh("mkdir /tmp/tree /tmp/tree/a /tmp/tree/a/b ; echo 1 > /tmp/tree/a/b/f ; echo 2 > /tmp/tree/g ; rm /tmp/tree ; echo l-$status ; rm -r /tmp/tree/ ; echo m-$status ; ls /tmp/tree", 60))

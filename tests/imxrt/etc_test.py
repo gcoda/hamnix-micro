@@ -159,7 +159,7 @@ def main():
           "/etc has the flash's etc in front; `init default 4` writes /etc/runlevel, which is on the flash (%r)" % o)
     o = out(r.sh("echo 'echo rc-ran-from-flash' > /etc/hamsh.rc ; mkdir /etc/ssh ; echo 'stand-in for the host key 3f9a' > /etc/ssh/host_ed25519 ; ls /n/flash/etc /n/flash/etc/ssh"))
     c2 = counters(r)
-    check(o == ["/n/flash/etc:", "runlevel", "hamsh.rc", "ssh", "/n/flash/etc/ssh:", "host_ed25519"] and clean(c2),
+    check(o == ["/n/flash/etc:", "hamsh.rc", "runlevel", "ssh", "/n/flash/etc/ssh:", "host_ed25519"] and clean(c2),
           "a start-up script, a directory and a key file made in /etc are the flash's (%r)" % o)
     check(r.end(chip2), "halt; the chip saved")
 

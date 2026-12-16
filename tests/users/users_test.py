@@ -228,7 +228,7 @@ def main():
     # ---- the owner again
     o = sh("cat /dev/user ; cat /tmp/own600 /tmp/own644 /tmp/owndir/f /etc/ssh/host_ed25519 /etc/ssh/authorized_keys ; ls /tmp/owndir /etc/ssh ; grep -c . /etc/passwd")
     rl = sh("runlevel")
-    check(o == ["hmicro", "secret", "pub", "in", "seed", "keys", "/tmp/owndir:", "f", "/etc/ssh:", "host_ed25519", "authorized_keys", "2"] and rl[-1:] == ["runlevel 3"],
+    check(o == ["hmicro", "secret", "pub", "in", "seed", "keys", "/tmp/owndir:", "f", "/etc/ssh:", "authorized_keys", "host_ed25519", "2"] and rl[-1:] == ["runlevel 3"],
           "back in the owner's shell: it is the owner's, and every file of the owner's is as it was (%r)" % o)
     o = sh("cat /tmp/nf ; echo r-$status ; echo x >> /tmp/nf ; echo w-$status ; kill %s ; echo k1-$status ; kill %s ; echo k2-$status ; rm /tmp/nf ; rm -r /tmp/nd ; echo rm-$status ; ls /tmp | grep -c '^n'" % (npid, opid))
     check("r-0" not in o and "w-1" in o and DENIED in "\n".join(o) and "k1-0" in o and "k2-0" in o and "rm-0" in o and "0" in o,

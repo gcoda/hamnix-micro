@@ -140,7 +140,7 @@ def main():
     t = settle(r)
     o = out(r.sh("ls /sd ; cat /sd/open.txt ~/kept.txt ; cat /sd/B.TXT ; echo g-$status"))
     check(t.count("sd: the card was removed") == 1 and t.count("sd: a card was put in") == 1, "that card changed for the first with nothing between: removed and put in, said once each")
-    check(o[:8] == ["README.TXT", "A long file name.text", "DOCS", "PATTERN.BIN", "PY", "home", "open.txt", "before the pull"] and "saved" in o and "g-0" not in o,
+    check(o[:8] == ["A long file name.text", "DOCS", "PATTERN.BIN", "PY", "README.TXT", "home", "open.txt", "before the pull"] and "saved" in o and "g-0" not in o,
           "the first card is listed and read; the second card's file is not there (%r)" % o)
     c, o = mt("mdir", "-b", "-i", b_pulled, "::")
     names = sorted(l.strip() for l in o.split("\n") if l.strip())

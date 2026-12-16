@@ -207,8 +207,8 @@ def main():
           "ls -l FILE: a file written now shows \"Jul  4 21:05\" on the card and in memory; the one from before the clock was set still shows no date (%r)" % o)
     o = out(r.sh("ls -l /sd/tdir ; ls -l /tmp | grep -e t1 -e td ; ls -l /sd | grep -e T1 -e tdir -e UNSET"))
     check(len(o) == 6 and re.match(r"^-\S+ \S+ 3 Jul  4 21:05\tA long name.txt$", o[0]) and re.match(r"^-\S+ \S+ 2 Jul  4 21:05\tt1$", o[1])
-          and re.match(r"^d\S+ \S+ 0 Jul  4 21:05\ttd$", o[2]) and re.match(r"^-\S+ \S+ 7\tUNSET.TXT$", o[3])
-          and re.match(r"^-\S+ \S+ 2 Jul  4 21:05\tT1.TXT$", o[4]) and re.match(r"^d\S+ \S+ 0 Jul  4 21:05\ttdir$", o[5]),
+          and re.match(r"^d\S+ \S+ 0 Jul  4 21:05\ttd$", o[2]) and re.match(r"^-\S+ \S+ 2 Jul  4 21:05\tT1.TXT$", o[3])
+          and re.match(r"^-\S+ \S+ 7\tUNSET.TXT$", o[4]) and re.match(r"^d\S+ \S+ 0 Jul  4 21:05\ttdir$", o[5]),
           "ls -l DIRECTORY: a long line for each name, files and directories, with their dates (it printed the names alone) (%r)" % o)
     o = out(r.sh("date -s '2027-07-04 23:30:00' ; echo more >> /sd/T1.TXT ; echo more >> /sd/UNSET.TXT ; ls -l /sd/T1.TXT /sd/UNSET.TXT ; TZ=UTC0 ls -l /sd/T1.TXT"))
     check(len(o) == 4 and re.match(r"^-\S+ \S+ 7 Jul  4 23:30\t/sd/T1.TXT$", o[1]) and re.match(r"^-\S+ \S+ 12 Jul  4 23:30\t/sd/UNSET.TXT$", o[2])
