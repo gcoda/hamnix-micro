@@ -14,6 +14,13 @@
 # and the red button (160, 420); a call that comes in: Decline (88, 402),
 # Answer (232, 402); in Messages New (272, 43), row i at y 92 + 50 i, in a
 # conversation back (26, 41), Send (285, 262 with the keyboard up).
+# The full swipe up that goes home is 418 pixels in 240 ms here (it was 278 in 160 ms).  flick wants 200
+# pixels travelled at the lift, and the lift is where the touch panel's 20 ms poll last saw the finger: of
+# the short, fast swipe only the last 45 ms were far enough, and when the emulator served a poll or two
+# late (a busy PC: the guest idles on the host's clock while the shell sleeps) the swipe was seen as a
+# short one, flick stayed in the Phone app, and what followed tapped into it: seen twice on 2026-12-15, in
+# a run beside five other jobs and in a gate (the tap meant for the Clock's tile chose "Recent").  Now
+# the finger is past 200 pixels for the swipe's last 125 ms.
 modem() { echo "$*" > $B/modem.ctl; }
 # the modem's log has a line that matches $1 (waited for, 30 s)
 mlog() { local i=0; while ! grep -q -- "$1" $B/modem.log 2>/dev/null; do i=$((i+1)); [ $i -gt 300 ] && { bad "the modem never logged /$1/"; return 1; }; sleep 0.1; done; }
@@ -94,7 +101,7 @@ frame kp-recent
 touch_ tap 160 115                      # the call: its number on the keypad
 frame kp-redial
 # ---- a call comes in while another app is on the screen
-touch_ swipe 160 478 160 200 8 20       # home
+touch_ swipe 160 478 160 60 8 30        # home
 touch_ tap 266 68                       # Clock
 sh 'sleep 1'
 sh 'echo capture on > /dev/model/audio'
@@ -102,7 +109,7 @@ modem ring +15557654321
 callis ringing
 sh 'sleep 2.5; echo kp-ringctl; cat /dev/audioctl'
 frame kp-ring
-touch_ swipe 160 478 160 200 8 20       # no gesture leaves it
+touch_ swipe 160 478 160 60 8 30        # no gesture leaves it
 touch_ tap 160 240                      # nor a tap beside the buttons
 frame kp-ring2
 touch_ tap 232 402                      # Answer
@@ -122,7 +129,7 @@ callis idle
 sh 'sleep 1; echo kp-log; cat /phone/log'
 frame kp-declined
 # ---- a message arrives: a notification with the chime, and Messages
-touch_ swipe 160 478 160 200 8 20       # home
+touch_ swipe 160 478 160 60 8 30        # home
 modem 'sms +15551112222 Hello from the network'
 sh 'sleep 4; echo kp-smslog; cat /phone/sms/log'
 frame kp-bell
@@ -182,7 +189,7 @@ touch_ swipe 160 400 160 150 6 20
 sh 'sleep 1'
 frame kp-list2
 # ---- the tiles' counts: messages not read, calls missed; the caller's name
-touch_ swipe 160 478 160 200 8 20       # home
+touch_ swipe 160 478 160 60 8 30        # home
 sh 'sleep 1.5; echo kp-unread; grep unread /phone/status'
 frame kp-badge
 modem ring +15551112222
@@ -205,7 +212,7 @@ touch_ tap 160 420
 callis dialing
 modem remote answer
 callis active
-touch_ swipe 160 478 160 200 8 20       # home
+touch_ swipe 160 478 160 60 8 30        # home
 sh 'sleep 1.5'
 frame kp-bar
 touch_ tap 160 8                        # the bar
@@ -260,7 +267,7 @@ sleep 6
 sh 'echo kp-again; svc status phoned'
 sh 'mount /srv/phone /phone; cat /phone/status'
 settled
-touch_ swipe 160 478 160 200 8 20       # home
+touch_ swipe 160 478 160 60 8 30        # home
 touch_ tap 266 276                      # Phone
 sh 'sleep 3'
 frame kp-again
