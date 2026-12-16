@@ -11,6 +11,7 @@ Prints "[silent] ok:" or "[silent] FAIL:" per check; exit status 1 on a
 failure."""
 import os
 import shutil
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -136,14 +137,45 @@ def shell_tables(r):
           "a glob whose last part has 128 bytes: refused, said (it was cut to 127 and matched other files) (%r)" % [l[-80:] for l in ls[-3:]])
 
 
+def exportfs_paths(r):
+    # exportfs serves paths of the system's 255 bytes (127 until
+    # 2026-12-16: a walk to a longer one was refused, and an entry with one
+    # was left out of a directory read without a word).  A name of 200
+    # bytes: its stat record (43 bytes, the name, three user names) is
+    # longer than cat's 192-byte stat buffer, so cat's "is a directory"
+    # comes from the short-stat path of a 9P mount (fs/p9c.ad p9c_stat:
+    # the record's beginning, its whole size in the first two bytes)
+    n = "n" * 200
+    r.sh("mkdir /tmp/e /tmp/e/%s ; echo hi > /tmp/e/f%s ; exportfs -s ex /tmp/e &" % (n, n))
+    o = r.sh("mount /srv/ex /n/e ; ls /n/e | wc -l ; cat /n/e/%s ; echo st=$status ; cat /n/e/f%s ; ls -l /n/e | grep -c 'drwx.*nnnn'" % (n, n))
+    ls = lines(o)
+    check(ls[:1] == ["2"] and any(l.endswith(n + ": is a directory") for l in ls) and val(o, "st") == "1" and ls[-2:] == ["hi", "1"],
+          "names of 200 bytes over 9P: listed, cat of the directory says what it is (cat's stat buffer of 192 bytes: the short record), the file is read, ls -l whole (%r)" % [l[-60:] for l in ls])
+    # a path the system cannot reach (a name of 254 made on the PC in /d of
+    # the card): left out of the listing, and said
+    r.sh("exportfs -s sdx /sd &")
+    o = r.sh("mount /srv/sdx /n/s ; ls /n/s/d | wc -l ; echo st=$status")
+    ls = lines(o)
+    check(any(l.startswith("exportfs: left out of a directory read, the path is longer than 255 bytes: /sd/d/LLLL") for l in ls) and "0" in ls,
+          "a path of 260 bytes on the card (a name made on the PC): left out of the 9P listing, and said (%r)" % [l[-60:] for l in ls])
+
+
 def main():
     os.makedirs(W, exist_ok=True)
     card = os.path.join(W, "card.img")
     shutil.copy(os.path.join(B, "sd.img"), card)
+    # a file whose path on the device would be 260 bytes, written as the PC
+    # writes one (mtools)
+    src = os.path.join(W, "deep.txt")
+    with open(src, "w") as f:
+        f.write("deep\n")
+    subprocess.run(["mmd", "-i", card, "::d"], check=True)
+    subprocess.run(["mcopy", "-i", card, src, "::d/" + "L" * 252 + ".t"], check=True)
     r = rc.Run(card)
     pipes(r)
     redirections(r)
     shell_tables(r)
+    exportfs_paths(r)
     r.end()
     print("[silent] %d failed" % fails)
     return 1 if fails else 0

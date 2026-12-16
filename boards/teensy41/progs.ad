@@ -28,7 +28,7 @@ VI_MAX_COLS: uint64 = 128           # bytes per line
 
 # ---- exportfs ------------------------------------------------------------------
 EXPORTFS_MSIZE: uint32 = 8216       # one message: 8192 bytes of data + the largest header
-EXPORTFS_NFID: uint32 = 32          # fids (128 bytes of path each)
+EXPORTFS_NFID: uint32 = 32          # fids (256 bytes of path each)
 EXPORTFS_DLIST: uint32 = 2048       # the piece of a directory's listing read at once
 EXPORTFS_NWORK: uint32 = 4          # worker threads for reads and writes (started when needed)
 EXPORTFS_NQ: uint32 = 4             # reads and writes that may wait for a worker

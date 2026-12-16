@@ -3116,9 +3116,12 @@ These follow from the design above; the README has the full list.
   name's length at byte 41 is the whole name's, of which the buffer may
   hold a part. The same for a file of the kernel's own file systems and
   for one on a 9P mount (`fs/hvfs.ad` `_stat_encode`, `fs/p9c.ad`
-  `p9c_stat`), since 2026-12-16; emulator only, and over 9P checked only
-  with whole records (`ls -l` of long names on a mount): the kernel tests
-  try 1, 2, 64 and 511 bytes on the RAM file system. For a few hours
+  `p9c_stat`), since 2026-12-16; emulator only. The kernel tests try 1,
+  2, 64 and 511 bytes on the RAM file system; over 9P, whole records
+  (`ls -l` of long names on a mount) and, since `exportfs` serves paths of
+  255 bytes (later that day), a short one: `cat`'s 192 bytes for a
+  directory whose name has 200 bytes on an `exportfs` mount, "is a
+  directory" (`tests/shell/silent_test.py`). For a few hours
   before, the kernel's own file systems cut the name and wrote a record
   that looked whole (a caller could not tell), and a 9P mount refused the
   stat; before that all refused, and a file with a long name was "not
@@ -3155,9 +3158,12 @@ These follow from the design above; the README has the full list.
   terminals ("6 terminals are open"); the editor 16 KB of text (a longer
   file is opened read-only with a message); Audiobooks 12 books and 48
   files (said); Files 64 entries (said: "and N more"); `mtpd` 96 files
-  (said on its error output); `exportfs` a path of 127 bytes (a longer
-  one is an error to the client; an entry with such a path is left out of
-  a directory read, and that is silent); the plumber's ports 8 messages
+  (said on its error output); `exportfs` a path of 255 bytes, the
+  system's (127 until later that day, and an entry with a longer path was
+  left out of a directory read without a word; now an entry whose path is
+  longer than the system's, a name made on a PC on the card, is left out
+  and `exportfs` says so on its error output, unless that is the 9P line
+  itself, `exportfs` on the console); the plumber's ports 8 messages
   (the ninth send fails aloud). A shell function as a stage of a pipeline
   (`f | wc`), seen as a hang: next point.
 * **A pipeline's stages that the shell runs** (since 2026-12-16, emulator
@@ -3224,9 +3230,9 @@ These follow from the design above; the README has the full list.
   read or made) and ends with status 1 then; the shell's globs,
   `os.listdir` and Tab completion take the whole listing into the shell's
   memory or raise an error; `exportfs` serves a directory in pieces of
-  2 KB of names (a path below it is 127 bytes at most: a longer one is
-  refused, and an entry with such a path is left out of the directory as a
-  client reads it); `mtpd` shows a PC 96 files and folders and 1536 bytes
+  2 KB of names (a path below it is 255 bytes at most, the system's; an
+  entry with a longer one, made on a PC, is left out and said on
+  `exportfs`'s error output); `mtpd` shows a PC 96 files and folders and 1536 bytes
   of names in all, and says so on its error output when there are more.
   Tested with 900 and 1000 files on `/tmp`, `/sd` and `/n/card`, through
   `ls`, a glob, `os.listdir`, Tab, `cp -r`, `rm -r`, a 9P mount and a
