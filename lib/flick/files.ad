@@ -36,8 +36,8 @@
 # The tables (names, sizes, dates, types) are in flick's heap
 # (lib/flick/fheap.ad), there only while the app is open.
 
-from lib.tz import TzInfo, tz_offset
-from lib.tzsys import tz_system
+from lib.tz import tz_offset
+from lib.flick.apps import rt_zone, rt_zone_read
 from lib.flick.sb import op_fill, op_filla, op_rfill, op_rfilla, op_text, op_textn, op_textc, op_textm, op_icon, op_clip, put_u, put_s, slen, sb_sc
 from lib.plumb import pl_route, pl_send, PL_FILE, PL_EXEC
 from lib.flick.fheap import fh_files_want, fh_ptr, FH_CLIP, clip_set, clip_text, clip_n, clip_kind, clip_clear, CLIP_COPY, CLIP_CUT
@@ -342,7 +342,7 @@ def _add(name: Ptr[uint8], n: uint32):
 # The folder fx_path read again.  `keep` the name to show (the folder come
 # back from), or 0.
 def _list(keep: Ptr[uint8]):
-    tz_system(&fx_zone)
+    rt_zone_read()                      # the zone the dates are shown in, as it is now
     fx_n = 0
     fx_pool = 0
     fx_more = 0
@@ -807,11 +807,10 @@ def _size(out: Ptr[uint8], o: Ptr[uint32], v: uint32):
 # Seconds since 1970 as YYYY-MM-DD HH:MM in the system's zone, as the bar's
 # clock and `ls -l` show the time (UTC until 2026-12-15: 20:30 beside the
 # bar's 14:30); days to a date: H. Hinnant's civil_from_days.
-fx_zone: TzInfo                     # /dev/timezone as it was when the folder was read (_list)
-
-
+# (the zone is the one flick's clock reads every second: rt_zone in
+# lib/flick/apps.ad; a record of Files' own would be 72 bytes more)
 def fx_date(out: Ptr[uint8], o: Ptr[uint32], t: uint32):
-    off: int32 = tz_offset(&fx_zone, cast[int64](t), cast[Ptr[uint32]](0))
+    off: int32 = tz_offset(&rt_zone, cast[int64](t), cast[Ptr[uint32]](0))
     t = cast[uint32](cast[int64](t) + cast[int64](off))
     days: uint32 = t / 86400
     s: uint32 = t % 86400

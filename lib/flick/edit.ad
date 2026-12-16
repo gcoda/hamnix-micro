@@ -915,35 +915,36 @@ def _btn_tap(i: int32):
         ed_save()
 
 
-# The title in at most m characters (out: m + 1 bytes or more, m >= 16): a
-# "*" while there are unsaved changes, the file's name, cut with "..." so
-# that what follows it still shows, " (ro)" for a file that cannot be
-# written.  (Until 2026-12-15 the whole name went into a buffer of 64 or 48
-# bytes: a name longer than that wrote past it.)
-def _title(out: Ptr[uint8], m: uint32):
+# The title in at most m characters (m >= 16; out: cap bytes, the title cut
+# to them if need be): a "*" while there are unsaved changes, the file's
+# name, cut with "..." so that what follows it still shows, " (ro)" for a
+# file that cannot be written.  (Until 2026-12-15 the whole name went into
+# a buffer of 64 or 48 bytes: a name longer than that wrote past it.)
+def _title(out: Ptr[uint8], m: uint32, cap: uint32):
+    b: Array[144, uint8]                # "*", a name of 127 bytes at the most, " (ro)"
     o: Array[1, uint32]
     o[0] = 0
-    out[0] = 0
+    b[0] = 0
     if ed_mod != 0:
-        put_s(out, &o[0], "*")
-    room: uint32 = m - o[0]
+        put_s(&b[0], &o[0], "*")
+    if ed_path[0] == 0:
+        put_s(&b[0], &o[0], "untitled")
+    else:
+        put_s(&b[0], &o[0], _base(&ed_path[0]))
+    room: uint32 = m
     if ed_ro != 0:
-        room = room - 5
-    b: Ptr[uint8] = "untitled"
-    if ed_path[0] != 0:
-        b = _base(&ed_path[0])
+        room = m - 5
+    sb_ell(&b[0], room)
+    o[0] = slen(&b[0])
+    if ed_ro != 0:
+        put_s(&b[0], &o[0], " (ro)")
     k: uint32 = 0
-    while b[k] != 0 and k < room:
-        out[o[0] + k] = b[k]
+    while b[k] != 0 and k + 1 < cap:
+        out[k] = b[k]
         k = k + 1
-    out[o[0] + k] = 0
-    if b[k] != 0:
-        out[o[0] + k - 3] = 46
-        out[o[0] + k - 2] = 46
-        out[o[0] + k - 1] = 46
-    o[0] = o[0] + k
-    if ed_ro != 0:
-        put_s(out, &o[0], " (ro)")
+    while k > 0 and b[k] != 0 and (b[k] & 0xC0) == 0x80:
+        k = k - 1                       # (cut to the buffer: not inside a character)
+    out[k] = 0
 
 
 # A text field at (x, y), w wide: its text (the end of it), the cursor if active.
@@ -994,8 +995,8 @@ def _draw_ask(x0: int32, y0: int32):
     op_rfill(x0 + 20, y0 + 50, 280, 140, 14, EC_BOX)
     if ed_ask == 1:
         op_text(x0 + 36, y0 + 66, "Save the changes to", EC_WHITE)
-        t: Array[48, uint8]
-        _title(&t[0], 40)
+        t: Array[176, uint8]
+        _title(&t[0], 40, 176)
         op_textm(x0 + 36, y0 + 86, &t[0], 40, EC_WHITE)
         op_text(x0 + 36, y0 + 106, "before closing?", EC_DIM)
     else:
@@ -1039,7 +1040,7 @@ def ed_draw(x0: int32, y0: int32, focus: uint32, h: int32):
             mc = EC_ACC
         op_textm(x0 + 6, y0 + 8, &ed_msg[0], ED_TITLE, mc)
     else:
-        _title(&t[0], ED_TITLE)
+        _title(&t[0], ED_TITLE, 64)
         tc: uint32 = EC_WHITE
         if ed_mod != 0:
             tc = 0xfacc15
@@ -1174,7 +1175,7 @@ def ed_draw(x0: int32, y0: int32, focus: uint32, h: int32):
 
 # The card's line in the switcher.
 def ed_sub(out: Ptr[uint8]):
-    _title(out, 40)
+    _title(out, 40, 44)
 
 
 # ---- touch ---------------------------------------------------------------------

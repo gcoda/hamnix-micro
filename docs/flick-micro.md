@@ -52,7 +52,7 @@ One page for what must not differ from app to app (checked app by app,
 | see the **notifications** / the **open apps** | a swipe from the left / right edge | F2 / F3 | yes, and from home |
 | leave an area again | the opposite swipe | Esc | notifications and open apps |
 | go **back** inside an app (a folder up, the book's page to the library, the chapter list to the book, a conversation to the list) | the round button with the chevron at the top left of the window | Esc (Audiobooks, Messages), Backspace or left (Files) | where there is a "back": Files, Audiobooks, Messages. There is no back gesture: the left edge is the notifications' everywhere |
-| scroll a list | drag; let go while moving and it runs on | up / down choose a row, the list follows | Music, Audiobooks (library, chapters), notifications, Files, the editor (by rows of text) |
+| scroll a list | drag; let go while moving and it runs on | up / down choose a row, the list follows | Music, Audiobooks (library, chapters), notifications, Files, the editor (by rows of text). Phone's Recent and Messages: a flick up or down moves the list when the finger lifts |
 | the keyboard | its key in the status bar; a short swipe up from the bottom edge brings it, a swipe down on it hides it | typing on the CardKB hides it | the apps that take text: the terminal, the editor, Files and Messages while something is typed |
 
 | What is touched | Shows it | Does it |
@@ -64,8 +64,9 @@ One page for what must not differ from app to app (checked app by app,
 The lists share one piece of code (`lib/flick/scroll.ad`; Files and the
 editor have the same numbers in their own touch handling, which also does
 their long press), the pressed look another (`sb_pressed`, `sb_btn` in
-`lib/flick/sb.ad`). Phone and Messages do not use the pressed look yet.
-Tested in `kitpolish` (section 6f).
+`lib/flick/sb.ad`). Phone and Messages have lists of their own that move
+by a flick, when the finger lifts (section 6e), and do not use the pressed
+look yet. Tested in `kitpolish` (section 6f).
 
 **Swiping through the cards.** The first 14 pixels of a touch in the open
 apps decide what it is (the tap distance): sideways, the cards follow the
@@ -786,6 +787,7 @@ grow into: tried, and left.)
 | the editor open | the block grows with the text in 8 KB steps, to 64 KB at the most (16 KB of text; its row tables and fields, 1 KB, in front of it); back when it closes |
 | after both close | 48 KB while the clipboard holds something, else 40 KB |
 | since six terminals (2026-12-14) | the grids of five more terminals are flick's static data: the block is 64 KB at home (48 with three, 2026-12-12), 80 with Files or the editor, and `GROW_flick` is 88 KB; all of it in PSRAM where there is some |
+| since the phone's polish and the polish pass (both 2026-12-15) | the block is 80 KB at home and 96 KB with Files or the editor (section 6f has the arithmetic) |
 | `/bin/edit` | 1.2 KB of flash; a 10 KB block for the moment it runs |
 | icons (2 at 32 pixels, 12 at 16) | 2.9 KB of the kernel's flash |
 | kernel heap | nothing kept. Reading a folder takes the kernel's listing snapshot (8 KB) for a moment; `fs/hvfs.ad` now takes a quarter of that, down to 512 bytes, when the heap has no 8 KB piece (with the terminal open it has a few KB, in pieces), so folders list then too |
@@ -966,7 +968,9 @@ its frames looked at; what was wrong or awkward and cheap to put right was
   menu button (home's tiles, Files' rows and the keyboard's keys did).
 - **Text that does not fit ends in "..."** instead of stopping or running
   out of its box: a notification (now two lines), Music's title and file
-  names, the Audiobooks' titles, Files' names, the editor's title.
+  names, the Audiobooks' titles, Files' names, the editor's title. The cut
+  is at a character, not inside one (text is UTF-8 since the same day:
+  section 6e).
 - **The Clock** names the zone its time is in ("CST"; it said "UTC" under
   the zone's time). **Files' dates** are the zone's too.
 - **The Calculator**: a number of more than 15 characters is drawn at twice
@@ -986,12 +990,17 @@ its frames looked at; what was wrong or awkward and cheap to put right was
   six notifications cost 3,822 pixels a second instead of 9,996 (section
   8); 64 bytes of the kernel's `.bss`, no code.
 
-Costs on the Teensy: flick's code 132,268 to 138,582 bytes (6.3 KB more,
-run in place from flash), its data and `.bss` 58,064 to 58,576 bytes (512
-more: the longer notes, the lists' places, the zone for Files' dates); its
-block is 80 KB at home as before (since the phone's apps), and a file of
-16 KB still opens in the editor; no kernel heap; the kernel 64 bytes of
-`.bss` for the damage rectangles.
+Costs on the Teensy (beside the phone's polish of the same day, which this
+was rebased on): flick's code 141,784 to 148,130 bytes (6.3 KB more, run
+in place from flash), its data and `.bss` 68,956 to 69,292 bytes (336
+more: the longer notes, the lists' places); no kernel heap; the kernel 64
+bytes of `.bss` for the damage rectangles. **flick's block**: 80 KB at
+home, as since the phone's polish; with Files open it is now 96 KB, not
+80: the phone's tables had left 36 bytes of the 80 KB beside flick's data,
+its 8 KB stack and Files' tables with the clipboard (4,736 bytes), and
+these 336 bytes do not fit them. It is in PSRAM, and goes back to 80 KB
+when Files closes. `GROW_flick` (88 KB, written for a flick of 64 KB at
+home) was not changed: it wants a look now that flick is 80.
 
 Tested in `kitpolish` (`tests/imxrt/kitpolish.sh`, a step of `make
 test-teensy`; its session `kitpolish_session.sh`, its checks
@@ -1001,7 +1010,8 @@ before; a calculator key lit under the finger, 17 digits in the display,
 the overflow; Music's list pressed, dragged, at rest, flung to its end, its
 last file tapped where it then is, the play button lit; six notifications
 under the now-playing card, a long one on two lines, the box dragged, a
-note lit and dismissed, a second's cost, "Clear all"; nine books and
+note lit and dismissed, a second's cost, "Clear all", a long one with
+characters of two bytes; nine books and
 twelve chapters scrolled and tapped at the end; Files' long name and date;
 the editor's title, messages and "Save as"; a terminal of 34 rows of 26
 colour runs with and without the keyboard.

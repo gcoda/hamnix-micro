@@ -12,7 +12,7 @@
 
 from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textc, op_textn, op_big, op_bigc, op_bigc_each, op_icon, put_u, put_s, put_hms, slen, sb_btn
 from lib.tz import TzInfo
-from lib.tzsys import tz_system_hms
+from lib.tzsys import tz_system_hms, tz_system
 
 extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -78,6 +78,12 @@ def uptime_s() -> uint64:
 # while the clock is not set; secs[0] the seconds since 1970 (0: not set).
 rt_zone: TzInfo
 rt_abbr: Array[8, uint8]            # the zone's name at that time ("UTC", "CST", "CDT"), as realtime last found it
+
+
+# rt_zone read again from /dev/timezone (realtime does it whenever the
+# clock is set; Files asks before it shows dates, set or not).
+def rt_zone_read():
+    tz_system(&rt_zone)
 
 
 def realtime(out: Ptr[uint8], secs: Ptr[uint64]):
@@ -220,17 +226,12 @@ def sys_sub(out: Ptr[uint8]):
 # ---- Clock --------------------------------------------------------------------
 ck_txt: Array[16, uint8]
 ck_real: uint32 = 0
-ck_zone: Array[8, uint8]
 
 
 def clk_refresh():
     s: Array[1, uint64]
     realtime(&ck_txt[0], &s[0])
     ck_real = cast[uint32](s[0] != 0)
-    k: uint32 = 0
-    while k < 8:
-        ck_zone[k] = rt_abbr[k]         # (the bar's clock calls realtime too)
-        k = k + 1
     if ck_real == 0:
         o: Array[1, uint32]
         o[0] = 0
@@ -249,7 +250,7 @@ def clk_draw(x0: int32, y0: int32):
     if ck_real != 0:
         # the zone the time is in (until 2026-12-15 this said "UTC" under
         # the zone's time of day)
-        op_textc(x0, 320, y0 + 250, &ck_zone[0], AP_DIM)
+        op_textc(x0, 320, y0 + 250, &rt_abbr[0], AP_DIM)
     else:
         op_textc(x0, 320, y0 + 250, "time since start (the clock is not set)", AP_DIM)
         op_textc(x0, 320, y0 + 268, "setdate sets it", AP_DIM)

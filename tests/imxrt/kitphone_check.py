@@ -234,14 +234,14 @@ def main(fdir, font, shell, mlog, audio):
     nun = int(un[0].split()[1]) if un and un[0].startswith('unread ') else -1
     f = frame('kp-badge')
     if f:
-        check(nun >= 20 and f.at(68, 351) == ACC and cen(f, 66, 26, 345, str(nun), TXT), 'home: the Messages tile has the count of messages not read: %d' % nun)
-        check(f.at(280, 247) != ACC, 'home: the Phone tile has no count')
+        check(nun >= 20 and f.at(68, 339) == ACC and cen(f, 66, 26, 333, str(nun), TXT), 'home: the Messages tile has the count of messages not read: %d' % nun)
+        check(f.at(280, 237) != ACC, 'home: the Phone tile has no count')
     f = frame('kp-ring-name')
     if f:
         check(cen(f, 0, 320, 160, 'Incoming call', DIM) and big(f, 190, 'ada', TXT) and cen(f, 0, 320, 220, '+15551112222', DIM), 'a call from a contact: the name large, the number under it')
     f = frame('kp-badge2')
     if f:
-        check(f.at(280, 247) == ACC and cen(f, 278, 26, 241, '1', TXT), 'home: the caller gave up: the Phone tile says 1 missed')
+        check(f.at(280, 237) == ACC and cen(f, 278, 26, 231, '1', TXT), 'home: the caller gave up: the Phone tile says 1 missed')
     sn = part('kp-seen2', 40)
     sn = sn[:sn.index('kp-seen2-end')] if 'kp-seen2-end' in sn else sn
     check(sn[:1] == ['missed 0'] and len(sn) > 2 and re.match(r'^\d{10} seen - 0$', sn[-1]) and re.match(r'^\d{10} missed \+15551112222 0$', sn[-2]),

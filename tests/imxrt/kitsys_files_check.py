@@ -267,9 +267,14 @@ def main(fdir, font, shell):
     kf, ke, kz = flick_kb('fx-ps'), flick_kb('ed-ps'), flick_kb('files-end')
     print(f'flick\'s block: {kf} KB with Files open, {ke} KB with the editor too, {kz} KB after (the clipboard kept)')
     # (64 KB at home since 2026-12-14: the grids of six terminals,
-    # lib/flick/term.ad; 48 with three, 40 with one)
-    check(kf is not None and ke is not None and kz is not None and kf <= 80 and ke <= 96 and kz <= 80,
-          f'memory: flick\'s block (64 KB at home) grows for Files ({kf} KB) and the editor ({ke} KB), within its 96 KB, and shrinks when they close ({kz} KB, the clipboard kept)')
+    # lib/flick/term.ad; 48 with three, 40 with one.  80 at home since the
+    # phone's apps were polished, 2026-12-15: their tables brought flick's
+    # data to 68,956 bytes, which with its 8 KB stack left 36 bytes of the 80
+    # KB block beside Files' tables and the clipboard, 4,736 bytes.  The
+    # polish pass of the same day added 336 bytes (longer notifications, the
+    # lists' places): with Files open the block is 96 KB since.)
+    check(kf is not None and ke is not None and kz is not None and kf <= 96 and ke <= 96 and kz <= 80,
+          f'memory: flick\'s block (80 KB at home) grows for Files ({kf} KB) and the editor ({ke} KB), within its 96 KB, and shrinks when they close ({kz} KB, the clipboard kept)')
     m = re.search(r'files-end\s*\n(?:.*\n){0,40}?ProgArenaFailed:\s+(\d+)', txt)
     check(m is not None and m.group(1) == '0', 'memory: no program arena allocation failed')
 

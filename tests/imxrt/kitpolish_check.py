@@ -157,6 +157,13 @@ def main(fdir, font, shell):
     if f:
         check(all_bg(f, 0, 320, 90, 450) and K.text_at(f, 62, 62, 'Paused', DIM), 'notifications: "Clear all": none left, no button, the now-playing card stays')
 
+    f = need('po-notes-utf8')
+    if f:
+        l1 = K.read_cells(f, 62, 106, 40, SURF)
+        l2 = K.read_cells(f, 62, 124, 28, SURF)
+        check(l1 == 'Gr\u00fc\u00dfe aus M\u00fcnchen, und noch viel mehr' and l2 == 'Text dahinter am Ende',
+              f'notifications: a long text with characters of two bytes is broken at a word by its characters, not its bytes ("{l1}" / "{l2}")')
+
     # ---- a second of the notifications' ages: eight damage rectangles
     a, b = ctl('po-notes-sec'), ctl('po-notes-sec-2')
     if a and b:

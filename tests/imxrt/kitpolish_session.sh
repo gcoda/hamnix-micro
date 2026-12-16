@@ -116,6 +116,11 @@ frame po-notes-dismissed
 twosec po-notes-sec
 touch_ tap 160 427                      # Clear all
 frame po-notes-cleared
+# a text with characters of two bytes (UTF-8), longer than a line: broken
+# at a word, counted in characters; then dismissed
+sh 's = "notify Gr" + chr(252) + chr(223) + "e aus M" + chr(252) + "nchen, und noch viel mehr Text dahinter am Ende" ; f = open("/mnt/plumb/send", "w") ; f.write(s + chr(10)) ; f.close() ; sleep 1'
+frame po-notes-utf8
+touch_ tap 160 120
 key f1
 
 # ---- Audiobooks: nine books in a box of six rows; dragged; the folder of

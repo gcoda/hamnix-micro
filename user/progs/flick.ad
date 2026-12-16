@@ -34,7 +34,7 @@
 #                                  the first N screens spoilt so that
 #                                  /dev/draw refuses them; both for tests)
 
-from lib.flick.sb import sb_reset, sb_buf, sb_n, sb_full, sb_xform, sb_sc, sb_px, sb_py, sb_btn, op_clip, op_fill, op_filla, op_rfill, op_rfilla, op_stroke, op_line, op_text, op_textn, op_textc, op_textm, sb_ell, op_big, op_bigc, op_icon, put_u, put_s, put_hms, slen
+from lib.flick.sb import sb_reset, sb_buf, sb_n, sb_full, sb_xform, sb_sc, sb_px, sb_py, sb_btn, op_clip, op_fill, op_filla, op_rfill, op_rfilla, op_stroke, op_line, op_text, op_textn, op_textc, op_textm, sb_ell, sb_cbyte, schars, op_big, op_bigc, op_icon, put_u, put_s, put_hms, slen
 from lib.flick.term import term_rows, term_start, term_poll, term_key, term_draw, term_stop, term_reap, term_running, term_lastline, term_feeds, term_type, tm_ofd, tm_status, tm_dirty, tm_pid, tm_req, tm_req_new, term_init, term_use, term_free, term_running_at, TM_MAX, tm_budget
 from lib.flick.osk import osk_init, osk_reset, osk_hit, osk_press, osk_draw, osk_set_down, osk_down, KB_Y
 from lib.flick.music import mu_scan, mu_refresh, mu_draw, mu_tap, mu_key, mu_sub, mu_stop, mu_toggle, mu_next, mu_active, mu_playing, mu_title, mu_note, mu_note_new, mu_yield, mu_open, mu_list
@@ -291,6 +291,9 @@ def notify(s: Ptr[uint8]):
     while k2 < 71 and s[k2] != 0:
         note_txt[k2] = s[k2]
         k2 = k2 + 1
+    if s[k2] != 0:
+        while k2 > 0 and (s[k2] & 0xC0) == 0x80:
+            k2 = k2 - 1                 # cut: not inside a character (UTF-8)
     note_txt[k2] = 0
     note_t[0] = uptime_s()
     if note_n < NOTE_MAX:
@@ -847,18 +850,19 @@ def draw_notif():
             # the text: 40 characters fit the card; a longer one (a note
             # keeps 47) goes on on the second line, its age at the right
             # (until 2026-12-15 it ran out of the card and off the screen)
+            # (characters: a text message's may be several bytes each)
             nt: Ptr[uint8] = &note_txt[i * 72]
-            nl: uint32 = slen(nt)
-            if nl <= 40:
-                op_textn(62, y + 12, nt, nl, C_TXT)
+            if schars(nt) <= 40:
+                op_textn(62, y + 12, nt, slen(nt), C_TXT)
                 ago(note_t[i])
                 op_text(62, y + 30, &line[0], C_DIM)
             else:
-                cut: uint32 = 40
-                while cut > 20 and nt[cut] != 32:
+                cut: uint32 = sb_cbyte(nt, 40)
+                low: uint32 = sb_cbyte(nt, 20)
+                while cut > low and nt[cut] != 32:
                     cut = cut - 1
                 if nt[cut] != 32:
-                    cut = 40                # no blank to break at
+                    cut = sb_cbyte(nt, 40)  # no blank to break at
                 op_textn(62, y + 12, nt, cut, C_TXT)
                 if nt[cut] == 32:
                     cut = cut + 1
@@ -1685,7 +1689,7 @@ def touch(x: int32, y: int32, b: uint32, tm: uint32):
         sl_cur = nl
         sb_px = -1
         if nl != cast[Ptr[Scroll]](0):
-            sl_down(nl, y, cast[uint64](tm))    # (one that ran on stops under the finger)
+            sl_down(nl, y, tm)    # (one that ran on stops under the finger)
         if g_edge == 0 and press_look() != 0 and (nl == cast[Ptr[Scroll]](0) or nl[0].stop == 0):
             sb_px = x
             sb_py = y
@@ -1737,18 +1741,18 @@ def touch(x: int32, y: int32, b: uint32, tm: uint32):
         dirty = 1
     if sl_cur != cast[Ptr[Scroll]](0):
         if b != 0:
-            if sl_move(sl_cur, y, cast[uint64](tm)) != 0:
+            if sl_move(sl_cur, y, tm) != 0:
                 dirty = 1
             if sl_cur[0].drag != 0:
                 return                  # the list has the finger
         else:
             sc0: Ptr[Scroll] = sl_cur
             sl_cur = cast[Ptr[Scroll]](0)
-            if sl_up(sc0, y, cast[uint64](tm)) != 0:
+            if sl_up(sc0, y, tm) != 0:
                 g_down = 0              # it scrolled: no tap
                 if sl_busy(sc0) != 0:
                     sl_run = sc0        # ... and goes on (list_tick)
-                    sc0[0].tt = now_ms()
+                    sc0[0].tt = cast[uint32](now_ms())
                 dirty = 1
                 return
     if g_app != 0 and g_edge != 0 and (x - g_x0 > TAP or g_x0 - x > TAP or y - g_y0 > TAP or g_y0 - y > TAP):
@@ -2090,7 +2094,7 @@ def app_tick() -> uint32:
 def list_tick() -> uint32:
     if sl_run == cast[Ptr[Scroll]](0):
         return 0
-    r: uint32 = sl_tick(sl_run, now_ms())
+    r: uint32 = sl_tick(sl_run, cast[uint32](now_ms()))
     if sl_busy(sl_run) == 0:
         sl_run = cast[Ptr[Scroll]](0)
     return r

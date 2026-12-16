@@ -30,12 +30,12 @@ class Scroll:
     y0: int32                       # where it went down
     y: int32                        # where it is
     vy: int32                       # a place of the finger 40 ms or more ago, and its time
-    vt: uint64
+    vt: uint32                      # (times: ms since the start, 32 bits of them; only differences are used)
     vel: int32                      # the fling, pixels a second (0: none)
-    tt: uint64                      # the fling's last step
-    down: uint32
-    drag: uint32                    # this touch scrolls (it is no tap any more)
-    stop: uint32                    # this touch stopped a list that ran on (no tap either)
+    tt: uint32                      # the fling's last step
+    down: uint8
+    drag: uint8                     # this touch scrolls (it is no tap any more)
+    stop: uint8                     # this touch stopped a list that ran on (no tap either)
 
 
 def sl_clamp(s: Ptr[Scroll]):
@@ -64,7 +64,7 @@ def sl_show(s: Ptr[Scroll], top: int32, h: int32, view: int32):
     s[0].vel = 0
 
 
-def sl_down(s: Ptr[Scroll], y: int32, now: uint64):
+def sl_down(s: Ptr[Scroll], y: int32, now: uint32):
     s[0].down = 1
     s[0].drag = 0
     s[0].y0 = y
@@ -72,12 +72,12 @@ def sl_down(s: Ptr[Scroll], y: int32, now: uint64):
     s[0].pos0 = s[0].pos
     s[0].vy = y
     s[0].vt = now
-    s[0].stop = cast[uint32](s[0].vel != 0)
+    s[0].stop = cast[uint8](s[0].vel != 0)
     s[0].vel = 0                    # a finger on a list that runs on stops it
 
 
 # The finger moved: 1 when the list did.
-def sl_move(s: Ptr[Scroll], y: int32, now: uint64) -> uint32:
+def sl_move(s: Ptr[Scroll], y: int32, now: uint32) -> uint32:
     if s[0].down == 0:
         return 0
     dy: int32 = y - s[0].y0
@@ -97,17 +97,17 @@ def sl_move(s: Ptr[Scroll], y: int32, now: uint64) -> uint32:
 
 
 # Lifted at y: 1 when this touch scrolled (it is not a tap).
-def sl_up(s: Ptr[Scroll], y: int32, now: uint64) -> uint32:
+def sl_up(s: Ptr[Scroll], y: int32, now: uint32) -> uint32:
     if s[0].down == 0:
         return 0
     s[0].down = 0
     if s[0].drag == 0:
-        r: uint32 = s[0].stop
+        r: uint32 = cast[uint32](s[0].stop)
         s[0].stop = 0
         return r
     s[0].drag = 0
     s[0].stop = 0
-    dt: uint64 = now - s[0].vt
+    dt: uint32 = now - s[0].vt
     if dt < 10:
         dt = 10
     v: int32 = (s[0].vy - y) * 1000 / cast[int32](dt)
@@ -131,12 +131,12 @@ def sl_busy(s: Ptr[Scroll]) -> uint32:
 
 
 # A step of the fling: 1 when the list moved.
-def sl_tick(s: Ptr[Scroll], now: uint64) -> uint32:
+def sl_tick(s: Ptr[Scroll], now: uint32) -> uint32:
     if s[0].vel == 0 or s[0].down != 0:
         return 0
-    if now <= s[0].tt:
-        return 0
-    dt: uint64 = now - s[0].tt
+    dt: uint32 = now - s[0].tt
+    if dt == 0 or dt > 0x7FFFFFFF:
+        return 0                    # (not yet: the lift's time was the touch panel's, a moment ahead)
     if dt > 200:
         dt = 200
     s[0].tt = now
