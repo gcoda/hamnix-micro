@@ -105,6 +105,25 @@ sh 'play /sd/music/bad-24bit.wav; echo play-status $status'
 sh 'play /sd/music/none.wav; echo play-status $status'
 sh 'echo rate 96000 > /dev/audioctl'
 sh 'sleep 3; echo idle-check; cat /dev/audioctl'   # off again after the idle time
+# `rate N mix` (drivers/audio/audio.ad; flick's chime and ring): the writer
+# of such a sound does not wait for the output.  "A long tone" (22050 Hz)
+# played and paused: the output runs on at 22050 with nothing playing.  A
+# 44100 Hz sound is written into that, timed (/dev/ticks, ms) from its
+# `rate` command to the close of /dev/audio: mixed in, resampled, the
+# output not started again.  Then six more, each a little later after the
+# one before than the output's idle time (2 s): they come while the output
+# ramps down (MQS: 100 ms and two blocks) or just before or after, and
+# must not wait for the ramp either (the sink turns round: "turns" of
+# /dev/model/audio).  Last, the same sound with a plain `rate 44100` into
+# the paused 22050 Hz output: that one waits for the ramp and starts the
+# output at its own rate, as before.  Every timed step is on one line (the
+# guest's time).
+sh 'def tk(): { return int(open("/dev/ticks").read()) }'
+sh 'def snd(r): { a = tk() ; f = open("/dev/audioctl", "w") ; f.write(r) ; f.close() ; f = open("/dev/audio", "w") ; f.write("abcd" * 4000) ; f.close() ; return tk() - a }'
+sh 'play -q "/sd/music/A long tone.wav" &; sleep 0.5 ; echo pause > /dev/audioctl ; echo mixw-before ; cat /dev/audioctl ; a = snd("rate 44100 mix") ; echo mixw-running $a ; sleep 0.3 ; echo mixw-after ; cat /dev/audioctl'
+sh 't = "" ; for w in ["2.08", "2.13", "2.18", "2.23", "2.28", "2.33"]: { a = snd("rate 44100 mix") ; sleep $w ; t = t + " " + str(a) } ; a = snd("rate 44100 mix") ; echo mixw-down$t $a ; cat /dev/model/audio'
+sh 'echo resume > /dev/audioctl ; sleep 0.3 ; echo pause > /dev/audioctl ; echo mixw-plain-before ; cat /dev/audioctl ; a = snd("rate 44100") ; echo mixw-plain $a ; sleep 0.3 ; echo mixw-plain-after ; cat /dev/audioctl'
+sh 'for l in $(grep "^stream " /dev/audioctl) { spid = l.split()[3] } ; echo kill > /proc/$spid/ctl ; echo flush > /dev/audioctl ; echo resume > /dev/audioctl ; sleep 3 ; echo mixw-end ; cat /dev/audioctl'
 
 bg 'flick -d 0 -o 0 -m 400 &'; flickpid=$BGPID    # the screen stays on here (its timeouts: the end of this file); a sleep-timer minute of 0.4 s
 sh 'sleep 1'
@@ -415,9 +434,17 @@ touch_ tap 160 288
 sh 'sleep 1'
 touch_ swipe 160 476 160 200            # home
 touch_ tap 160 172                      # Music
-touch_ tap 160 334                      # "A long tone"
-sh 'sleep 1'
-sh 'echo books-6; cat /dev/audioctl'
+# (the row tapped and the device read on one line, as soon as it says
+# "playing" at 44100 Hz (the book is 8000), looked at every 0.1 s of the
+# guest's time for 3 s: the row is
+# "adpcm", one second long, and Music's sound starts 0.5 to 0.7 s after the
+# tap -- the book's play ended, Music's started, the output stopped at the
+# book's 8000 Hz with its ramp down (0.3 s at that rate) and started at
+# 44100.  Until 2026-12-16 the reading came a second and two typed commands
+# after the tap, and found it playing only because the emulated output took
+# 0.5 s to stop: the model's bit clock stood still during the ramp down,
+# tests/imxrt/kitsys/devices.ad _k_stop)
+tapsh 160 334 'for i in range(30): { sleep 0.1 ; t = open("/dev/audioctl").read() ; if "state playing" in t and "rate 44100" in t: { break } } ; echo books-6; cat /dev/audioctl'
 touch_ swipe 160 476 160 200            # home
 touch_ tap 266 172                      # Audiobooks (open: to the front)
 frame books-yielded

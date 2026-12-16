@@ -502,7 +502,11 @@ the card; the next file.)
   with a short chime (two notes, `md_chime` in `lib/flick/media.ad`),
   which `/dev/audio` mixes over Music or a book (2026-12-13, emulator
   only; [`audio.md`](audio.md), A.11). flick's own notifications are
-  silent.
+  silent. None is lost when several come at once (2026-12-16, emulator
+  only): the port is a queue of eight, flick takes every waiting line in
+  one turn of its loop with one chime, and the chime does not wait for
+  the sound output (`rate 44100 mix`). Before, two notifications within
+  about 0.3 s while Music was paused lost the second.
 - **The end of a file**: when play has fed the whole file (it exits) and
   its stream has played out (its line in `/dev/audioctl` gone or nothing
   queued: a notification's sound playing at that moment does not hold the
@@ -1053,7 +1057,8 @@ note lit and dismissed, a second's cost, "Clear all", a long one with
 characters of two bytes; nine books and
 twelve chapters scrolled and tapped at the end; Files' long name and date;
 the editor's title, messages and "Save as"; a terminal of 34 rows of 26
-colour runs with and without the keyboard.
+colour runs with and without the keyboard; six notifications sent with no
+time between them while Music is paused, none lost (2026-12-16).
 
 Looked at and left (proposals, with mock pictures, in the handoff of
 2026-12-15): every terminal started posts a notification. Two more of them

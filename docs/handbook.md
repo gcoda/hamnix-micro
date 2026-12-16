@@ -2775,8 +2775,8 @@ plumber (`drivers/plumb.ad`, `lib/plumb.ad`, `user/progs/plumb.ad`):
 | File | |
 |--|--|
 | `/mnt/plumb/rules` | the rules, a text anybody may read and replace (1 KB at most; a write at offset 0 starts a new text, as `cp myrules /mnt/plumb/rules` or one `printf ... >` does, and the shell's `>>` starts at 0 too on a device file: to add a rule, copy the rules to a file, edit it, copy it back). A line is `PATTERN PORT [COMMAND]`: `dir` (a directory), `exec` (a file with an execute bit) or a name with `*` for any run of characters, matched against the whole path; the first line that matches decides |
-| `/mnt/plumb/send` | `PORT TEXT` written here becomes the port's message. Refused with the reason when no application has read the port in the last two seconds, or when the port's last message was not taken yet |
-| `/mnt/plumb/edit`, `music`, `run`, `files`, `notify` | the ports: a read gives the waiting message (the path; for `notify` a line of text) and a newline, or nothing. An application polls its ports, and that is how the plumber knows it is there. flick posts a `notify` message as a notification with a chime mixed over what plays (`echo notify Backup done > /mnt/plumb/send`; since 2026-12-13) |
+| `/mnt/plumb/send` | `PORT TEXT` written here is added to the port's messages. Refused with the reason when no application has read the port in the last two seconds, or when eight messages wait at the port already. A port is a queue (since 2026-12-16, emulator only): what is sent while its reader is busy waits, in the order sent. Until then a port held one message and a second one sent before it was read was refused: of two notifications a third of a second apart one was lost |
+| `/mnt/plumb/edit`, `music`, `run`, `files`, `notify` | the ports: a read gives the oldest waiting message (the path; for `notify` a line of text) and a newline, or nothing. An application polls its ports, and that is how the plumber knows it is there. flick posts a `notify` message as a notification with a chime mixed over what plays (`echo notify Backup done > /mnt/plumb/send`; since 2026-12-13) |
 
 ```
 hamsh$ cat /mnt/plumb/rules
@@ -2810,7 +2810,8 @@ Costs on the Teensy 4.1 (12a and 12b together): kernel code +6.4 KB
 (601,896 to 608,288 bytes), kernel data and bss +160 bytes (16 bits a
 namespace group for the window's size, the ports' state; the device table
 stays at 48 files). A port's message is in the kernel heap only from
-`send` until it is read (160 bytes), the rules only once they were
+`send` until it is read (160 bytes and 8 for its place in the port's queue,
+eight messages a port at most), the rules only once they were
 replaced (1 KB at most). The `plumb` program is 3.3 KB in `/bin`; flick
 +2.0 KB of code and 192 bytes, `vi` +0.5 KB, the shell +0.5 KB. With what
 was merged the same day (a 9P client whose requests take no memory, the
@@ -2818,8 +2819,8 @@ namespace rule of section 9, redirections to the card) the kernel is
 607,656 bytes of code (+5,760 over the kernel before all of it), its data
 and bss +88 bytes, and the 62 programs in `/bin` 934,223 bytes (+6,255:
 `plumb` 3,279, flick +1,980, `vi` +464, the shell +532). Not Plan 9's: messages have no
-attributes, source or working directory (the text is a whole path), a port
-holds one message and has no queue, a reader does not wait (it polls), and
+attributes, source or working directory (the text is a whole path), a port's
+queue holds eight messages, a reader does not wait (it polls), and
 the rules have no regular expressions and no `plumb start`.
 
 ## 13. Power

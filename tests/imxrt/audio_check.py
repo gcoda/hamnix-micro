@@ -344,6 +344,41 @@ def notify_part(seg, fs):
         bad('notify: chime not found as expected (880 Hz %s, 1320 Hz %s, 440 Hz min %.0f)' % ([round(x) for x in a880], [round(x) for x in a1320], music))
 
 
+def mix_wait(txt):
+    """`rate N mix`: the writer of a sound to be mixed in never waits for
+    the output (2026-12-16; the session's mixw- lines).  Until then flick's
+    chime, written with a plain `rate 44100` while Music was paused on a
+    22050 Hz file, stopped the output and waited for its ramp down, and a
+    sound that came while the output ramped down after its idle time waited
+    for the ramp's end."""
+    def ctl(mark):
+        m = re.search(mark + r'\s*\nstate (\w+)\s*\nrate (\d+)(?:.*\n)*?irqs \d+ errors \d+ starts (\d+)', txt)
+        return (m.group(1), int(m.group(2)), int(m.group(3))) if m else None
+    b, a = ctl('mixw-before'), ctl('mixw-after')
+    m = re.search(r'^mixw-running (\d+)\s*$', txt, re.M)
+    if b and a and m and b[0] == 'paused' and b[1] == 22050 and a[1] == 22050 and a[2] == b[2] and int(m.group(1)) <= 20:
+        ok('rate N mix: a 44100 Hz sound into the output that runs at 22050 Hz with only a paused stream: written in %s ms (20 at most), the output not stopped for it (still 22050 Hz, %d starts)' % (m.group(1), a[2]))
+    else:
+        bad('rate N mix: into the running 22050 Hz output: took %s ms; /dev/audioctl before %s, after %s (state, rate, starts)' % (m.group(1) if m else '?', b, a))
+    m = re.search(r'^mixw-down((?: \d+){7})\s*\n.* turns (\d+)\s*$', txt, re.M)
+    ts = [int(x) for x in m.group(1).split()] if m else []
+    if m and max(ts) <= 20 and int(m.group(2)) >= 1:
+        ok('rate N mix: seven sounds, six of them 2.08 to 2.33 s after the one before (the idle time is 2 s, the ramp down 0.1 s): %s ms each (20 at most); %s of them found the output in its ramp down, which turned round' % (' '.join(str(t) for t in ts), m.group(2)))
+    else:
+        bad('rate N mix: sounds at the output\'s ramp down: ms each %s, turns %s (20 ms at most; one turn at least)' % (ts, m.group(2) if m else '?'))
+    b, a = ctl('mixw-plain-before'), ctl('mixw-plain-after')
+    m = re.search(r'^mixw-plain (\d+)\s*$', txt, re.M)
+    if b and a and m and b[1] == 22050 and a[1] == 44100 and a[2] == b[2] + 1 and 80 <= int(m.group(1)) <= 300:
+        ok('rate N (no mix), the same sound: the output is stopped and started at 44100 Hz for it, and its writer waits for the ramp down: %s ms (the ramp is 100 ms)' % m.group(1))
+    else:
+        bad('rate N (no mix) into the paused 22050 Hz output: took %s ms (80..300); /dev/audioctl before %s, after %s (state, rate, starts)' % (m.group(1) if m else '?', b, a))
+    e = ctl('mixw-end')
+    if e and e[0] == 'off' and re.search(r'mixw-end\s*\n(?:.*\n){0,12}?streams 0\s*$', txt, re.M):
+        ok('... the paused play ended, no stream left, the output off')
+    else:
+        bad('after the mix part: /dev/audioctl %s, or a stream is left' % (e,))
+
+
 def main(argv):
     global MP3REF
     MP3REF = argv[3] if len(argv) > 3 else None
@@ -465,6 +500,7 @@ def main(argv):
         ok('the output is off again after the idle time (state off)')
     else:
         bad('the output did not go off after the idle time: %s' % (m.group(1) if m else '?'))
+    mix_wait(txt)
     print('[audio] %d failures' % fails)
     return fails
 

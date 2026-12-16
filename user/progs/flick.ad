@@ -2259,7 +2259,11 @@ def plumb_poll():
                 if run_find(A_FILES) == 0:
                     fx_goto(&pl_msg[0])
             else:
-                notify(&pl_msg[0])
+                # every line that waits (the port is a queue), one chime
+                while n > 1:
+                    pl_msg[n - 1] = 0
+                    notify(&pl_msg[0])
+                    n = sys_read(pl_fd[k], &pl_msg[0], 162)
                 md_chime()
                 fm_changed()            # (a message that came is one of these)
                 phone_fresh = 1         # ... and the Messages tile's count

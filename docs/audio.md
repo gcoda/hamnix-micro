@@ -138,6 +138,7 @@ and takes one command a line:
 | Command | Does |
 |--|--|
 | `rate 8000..48000` | the rate of the writing process's streams, from its next sample on (samples of the old rate queued in a stream play out first), and of those it opens later; also the rate of a stream whose writer set none (`echo rate 22050 > /dev/audioctl; cat x.raw > /dev/audio` as before) |
+| `rate N mix` | the same rate, for a short sound to be mixed into whatever the output does (flick's chime and ring; since 2026-12-16, emulator only): its writer never waits for the output. A plain `rate N` stops an output that runs at another rate with nothing playing, so that it starts again at N, and waits for the sink's ramp down (0.1 s on MQS); a `mix` sound is resampled to the rate the output has instead, also while the output still ramps down after its idle time (the sink then turns its ramp round: `mqs_start` at the rate it runs at). A plain `rate N` takes it back |
 | `title TEXT` | the same way: the writing process's streams |
 | `vol 0..100` | the master volume (a square law: 50 is -12 dB) |
 | `pause`, `resume`, `flush` | every stream (a stream opened after a pause plays: a notification while Music is paused is heard) |
@@ -437,6 +438,25 @@ has ended and its ring has played out.
   about -12 dB, made by flick (`md_chime`, no file) and written to
   `/dev/audio`, where it mixes over whatever plays. flick's own messages
   ("Now playing", "hamsh started") stay silent.
+- **flick does not wait for the output** (2026-12-16, emulator only). The
+  chime and the ring are written with `rate N mix`. Before, the chime's
+  plain `rate 44100`, with Music paused on a 22050 Hz file and the output
+  still running, stopped the output and waited in flick's loop for the
+  sink's ramp down: 0.14 s by the driver's design (0.5 s in the kit's
+  emulator, whose model stopped the bit clock before the ramp, so that
+  `mqs_stop` ran to its bound; the model's `_k_stop` now stops the clock
+  after it). A sound that came while the output ramped down after its idle
+  time waited 40 to 50 ms for the ramp's end. Meanwhile flick read no port,
+  and the plumber's port held one message: a second notification within
+  that time was refused and lost. Now the port is a queue of eight
+  (handbook 12b), flick takes every waiting line in one turn of its loop
+  with one chime, and a `mix` sound's write returns at once (1 ms in the
+  kit test, `tests/imxrt/audio_check.py` `mix_wait`: into the running
+  22050 Hz output, and seven sounds timed around the ramp down, of which
+  the sink turned round for five). What still waits, for the ramp, is a
+  plain `rate N` (a player's file at another rate: 145 ms in the test).
+  Costs on the Teensy: the kernel +1.9 KB of code and 48 bytes with the
+  plumber's queue and the stat change of the same day; flick +0.3 KB.
 - **Tests** (kitsys, `tests/imxrt/audio_check.py`): three `play`s of
   44.1 kHz noise (`/sd/mp3/mix`) started one after another, every captured
   frame their exact sum through one, two, three, two and one streams; two

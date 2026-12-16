@@ -143,6 +143,10 @@ def main(fdir, font, shell):
         check(got == ['Note number 4', 'Note number 3', 'Note number 2', 'Note number 1'], f'notifications: under the now-playing card five of the six notes ({got})')
         check(all_bg(f, 0, 320, 404, 412) and cen(f, 100, 120, 421, 'Clear all', ACC) and f.at(315, 100) != BG,
               'notifications: the sixth is not drawn under "Clear all" (it was): the notes end at y 404, and the mark at the right edge says there is more')
+    sent = re.findall(r'^note-sent (\d) (\d+)\s*$', txt, re.M)
+    refused = re.findall(r'^.*plumb: .*$', txt, re.M)
+    check(sent == [(str(i), '0') for i in range(6)] and not refused,
+          f'notifications: six sent one after the other with Music paused, no time between them: each taken, status 0, none refused (sent {sent}, refusals {refused}); until 2026-12-16 the port held one message, the chime waited 0.5 s for the output, and a note sent meanwhile was lost')
     f = need('po-notes-scrolled')
     if f:
         got = K.read_cells(f, 62, 356, 20, SURF)

@@ -3090,6 +3090,15 @@ def test_ns():
 
 # ============================================================ 18. device files
 # ============================================================ 18b. wctl, the plumber
+def _plumb_take8() -> uint32:
+    k: uint32 = 0
+    i: uint32 = 0
+    while i < 8:
+        k = k + ns_is("/mnt/plumb/edit", "/tmp/q\n")
+        i = i + 1
+    return k
+
+
 def test_plumb():
     printk0("-- 18b. the terminal's size as a file, the plumber (/dev/wctl, /mnt/plumb)\n")
     check(cast[uint32](ns_is("/dev/wctl", "80 25\n") == 1), "wctl: a namespace group nobody told a size reads the console's (80 x 25 without a display)")
@@ -3098,8 +3107,15 @@ def test_plumb():
     ns_win[0] = 0
     check(cast[uint32](ns_is("/mnt/plumb", "rules\nsend\nedit\nmusic\nrun\nfiles\nnotify\n") == 1 and ns_is("#c/plumb", "rules\nsend\nedit\nmusic\nrun\nfiles\nnotify\n") == 1 and ns_is("/mnt", "plumb\n") == 1), "plumb: the plumber's files are #c/plumb, bound at /mnt/plumb in the boot namespace (Plan 9's name)")
     check(cast[uint32](ns_put("/mnt/plumb/send", "edit /tmp/note.txt\n") == -2 and ns_err_is("plumb: no application reads that port") == 1), "plumb: a message for a port nobody reads is refused, with the reason")
-    check(cast[uint32](ns_is("/mnt/plumb/edit", "") == 1 and ns_put("/mnt/plumb/send", "edit /tmp/note.txt\n") == 0 and ns_put("/mnt/plumb/send", "edit /tmp/other") == -16), "plumb: once the port was read (an application is there) a message is taken; a second one waits its turn (EBUSY)")
-    check(cast[uint32](ns_is("/mnt/plumb/edit", "/tmp/note.txt\n") == 1 and ns_is("/mnt/plumb/edit", "") == 1 and ns_is("/mnt/plumb/music", "") == 1), "plumb: the port's reader gets the message, once; the other ports have none")
+    check(cast[uint32](ns_is("/mnt/plumb/edit", "") == 1 and ns_put("/mnt/plumb/send", "edit /tmp/note.txt\n") == 0 and ns_put("/mnt/plumb/send", "edit /tmp/other") == 0), "plumb: once the port was read (an application is there) a message is taken, and a second one behind it: a port is a queue")
+    check(cast[uint32](ns_is("/mnt/plumb/edit", "/tmp/note.txt\n") == 1 and ns_is("/mnt/plumb/edit", "/tmp/other\n") == 1 and ns_is("/mnt/plumb/edit", "") == 1 and ns_is("/mnt/plumb/music", "") == 1), "plumb: the port's reader gets the messages in the order sent, once; the other ports have none")
+    pq: uint32 = 0
+    pk: uint32 = 0
+    while pq < 8:
+        if ns_put("/mnt/plumb/send", "edit /tmp/q") == 0:
+            pk = pk + 1
+        pq = pq + 1
+    check(cast[uint32](pk == 8 and ns_put("/mnt/plumb/send", "edit /tmp/ninth") == -16 and ns_err_is("plumb: 8 messages wait at the port already") == 1 and _plumb_take8() == 8 and ns_is("/mnt/plumb/edit", "") == 1), "plumb: eight messages wait at a port; a ninth is refused with the reason (EBUSY); the eight are read, and no more")
     check(cast[uint32](ns_put("/mnt/plumb/send", "print /tmp/x") == -22 and ns_put("/mnt/plumb/send", "music") == -22 and ns_put("/mnt/plumb/send", "music /sd/a.mp3") == 0 and ns_is("/mnt/plumb/music", "/sd/a.mp3\n") == 1), "plumb: an unknown port and an empty message are refused; each port has its own message")
     check(cast[uint32](ns_put("/mnt/plumb/rules", "*.txt edit edit $file\n") == 0 and ns_is("/mnt/plumb/rules", "*.txt edit edit $file\n") == 1), "plumb: rules is a text anybody may replace")
 

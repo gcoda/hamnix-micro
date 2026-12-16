@@ -124,6 +124,8 @@ mqs_buf: Ptr[uint32]                 # 2 x MQS_BLOCK frames, L in the low 16 bit
 mqs_fill_fn: Fn[int32, Ptr[uint32], uint32]
 mqs_on: uint32 = 0
 mqs_rate: uint32 = 0
+mqs_fs: uint32 = 0                   # the rate the running output was started for
+mqs_turns: uint32 = 0                # starts that found it in its ramp down (or at 0 V after it) and turned it round
 mqs_irqs: uint64 = 0
 mqs_fifo_errors: uint64 = 0          # the SAI FIFO ran empty (the DMA was late)
 mqs_dma_errors: uint64 = 0
@@ -229,6 +231,30 @@ def mqs_init(buf: uint64, fill: Fn[int32, Ptr[uint32], uint32]):
 # Start at sample rate fs: the clocks, MQS, the SAI, the DMA (from a
 # silent buffer).  Returns the rate the registers give, or -22 / -5.
 def mqs_start(fs: uint32) -> int32:
+    if mqs_on != 0 and fs == mqs_fs:
+        # still on, at this rate: ramping down, or about to (the output
+        # stopped for the idle time and has a sound again before the ramp
+        # was done).  The ramp turns round where it is; nothing is switched
+        # off and nobody waits (until 2026-12-16 the caller waited for the
+        # ramp to end, up to 0.1 s, and then for nothing: the same clocks
+        # were set again)
+        irq: uint32 = cpu_irq_save()
+        if mqs_on != 0:
+            mqs_down_req = 0
+            if mqs_phase >= 2:
+                mqs_turns = mqs_turns + 1
+            if mqs_phase == 2:
+                if mqs_rk == 0:
+                    mqs_phase = 0       # no block of the ramp was made yet
+                else:
+                    mqs_rk = mqs_rn - mqs_rk    # up from where it came down to
+                    mqs_phase = 1
+            elif mqs_phase >= 3:
+                mqs_rk = 0              # down and holding 0 V: the whole ramp up
+                mqs_phase = 1
+            cpu_irq_restore(irq)
+            return cast[int32](mqs_rate)
+        cpu_irq_restore(irq)            # (the interrupt switched it off meanwhile)
     if mqs_on != 0:
         mqs_stop()
     rc: int32 = _clock_set(fs)
@@ -252,6 +278,7 @@ def mqs_start(fs: uint32) -> int32:
     sai_tx_setup(SAI3_BASE, 1, 3, MQS_FIFO_WM)
     edma_ring16(DMA0_BASE, DMAMUX_BASE, 0, DMA_SRC_SAI3_TX, cast[uint64](mqs_buf), 2 * MQS_BLOCK * 4, SAI3_BASE + I2S_TDR)
     mqs_rate = mqs_rate_now()
+    mqs_fs = fs
     mqs_on = 1
     edma_start(DMA0_BASE, 0)
     sai_tx_enable(SAI3_BASE)

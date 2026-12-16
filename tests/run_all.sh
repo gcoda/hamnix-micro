@@ -1063,7 +1063,9 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'plumb -p music /tmp/pl.txt ; echo plumb-noreader $status'
     sh 'cat /mnt/plumb/edit ; plumb /tmp/pl.txt ; echo plumb-sent $status ; echo plumb-got $(cat /mnt/plumb/edit) ; echo plumb-empty x$(cat /mnt/plumb/edit)x'
     sh 'cat /mnt/plumb/files ; plumb /tmp ; echo plumb-dir $status $(cat /mnt/plumb/files)'
-    sh 'cat /mnt/plumb/music ; plumb -p music /tmp/pl.txt ; plumb -p music /tmp/pl.txt ; echo plumb-busy $status ; cat /mnt/plumb/music'
+    # a port is a queue: eight messages wait in order, a ninth is refused
+    sh 'cat /mnt/plumb/music ; for i in range(8): { echo music /tmp/q$i > /mnt/plumb/send ; echo plumb-queued $i $status } ; plumb -p music /tmp/pl.txt ; echo plumb-full $status'
+    sh 'echo plumb-read ; cat /mnt/plumb/music ; echo plumb-read-end ; echo plumb-again x$(cat /mnt/plumb/music)x'
     # a pasted block: 60 command lines in one write, more than the console's
     # input ring would hold if the sender were not held off
     paste=""; for i in $(seq -w 1 60); do paste="${paste}echo paste line x$i >> /tmp/paste\\r"; done
@@ -1111,8 +1113,10 @@ expect "plumb: a port that is read takes the message" $S '^plumb-sent 0$'
 expect "plumb: ... its reader gets the path" $S '^plumb-got /tmp/pl\.txt$'
 expect "plumb: ... once" $S '^plumb-empty xx$'
 expect "plumb: a directory goes to the port files" $S '^plumb-dir 0 /tmp$'
-expect "plumb: a second message before the first was taken is refused" $S '^plumb: music: the port.s last message was not taken yet$'
-expect "plumb: ... status 1, and the first message is the one read" $S '^plumb-busy 1$'
+[ "$(grep -c '^plumb-queued [0-7] 0$' $S)" = 8 ] && ok "plumb: a port is a queue: eight messages sent before any was read are all taken (status 0 each)" || bad "plumb: eight messages to a port nobody read meanwhile: $(grep '^plumb-queued' $S | tr '\n' ' ')"
+expect "plumb: a ninth is refused, with the reason" $S '^plumb: music: 8 messages wait at the port already$'
+expect "plumb: ... status 1" $S '^plumb-full 1$'
+[ "$(sed -n '/^plumb-read$/,/^plumb-read-end$/p' $S | tr '\n' ' ')" = "plumb-read /tmp/q0 /tmp/q1 /tmp/q2 /tmp/q3 /tmp/q4 /tmp/q5 /tmp/q6 /tmp/q7 plumb-read-end " ] && grep -q '^plumb-again xx$' $S && ok "plumb: ... and the reader gets the eight in the order sent, then nothing" || bad "plumb: the queue read back: $(sed -n '/^plumb-read$/,/^plumb-read-end$/p' $S | tr '\n' ' ') $(grep '^plumb-again' $S)"
 if [ -f $B/user/cryptotest ]; then
     expect "crypto: every known-answer test of lib/crypto passes on this machine ($(grep -c '^kat: ok' $S) checks: cryptotest)" $S '^cryptotest: all passed$'
 fi

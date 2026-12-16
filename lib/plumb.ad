@@ -141,7 +141,7 @@ def pl_route(path: Ptr[uint8], kind: uint32, port: Ptr[uint8], cmd: Ptr[uint8], 
 
 
 # "PORT PATH" to /mnt/plumb/send.  0, or the error (-2: no application
-# reads the port; -16: its last message was not taken yet; -22: no such port).
+# reads the port; -16: eight messages wait there already; -22: no such port).
 def pl_send(port: Ptr[uint8], path: Ptr[uint8]) -> int32:
     m: Array[192, uint8]
     o: uint32 = 0

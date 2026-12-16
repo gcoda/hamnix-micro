@@ -93,7 +93,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     if r == -2:
         _say(": no application reads that port\n")
     elif r == -16:
-        _say(": the port's last message was not taken yet\n")
+        _say(": 8 messages wait at the port already\n")
     elif r == -22:
         _say(": no such port (edit, music, run, files, notify)\n")
     else:

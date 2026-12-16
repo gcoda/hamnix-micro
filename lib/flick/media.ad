@@ -155,11 +155,15 @@ def md_drained() -> uint32:
 # each (2 ms up, a decay, 2 ms down), about -12 dB, made here and written
 # to /dev/audio, which mixes it over Music or a book (its own stream at
 # 44100 Hz; 5292 frames fit a stream's ring, so the write does not wait).
+# `rate 44100 mix`: flick's loop is not to wait for the output either (a
+# plain `rate` stops an output that runs at another rate with nothing
+# playing -- Music paused on a 22050 Hz file -- and waits for its ramp
+# down: 0.1 s on the board, 0.5 s in the kit's emulator until 2026-12-16).
 md_cbuf: Array[256, uint32]             # 256 frames at a time
 
 
 def md_chime():
-    md_ctl("rate 44100")
+    md_ctl("rate 44100 mix")
     fd: int32 = sys_open_mode("/dev/audio", 1)
     if fd < 0:
         return
@@ -203,7 +207,7 @@ def md_chime():
 # not wait); flick writes one such burst every two seconds while it rings,
 # and /dev/audio mixes it over what plays.
 def md_ring():
-    md_ctl("rate 16000")
+    md_ctl("rate 16000 mix")
     fd: int32 = sys_open_mode("/dev/audio", 1)
     if fd < 0:
         return

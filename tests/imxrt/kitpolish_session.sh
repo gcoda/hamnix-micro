@@ -98,11 +98,14 @@ key f1
 # ---- the notifications under the now-playing card: six notes, the first
 # longer than a line; the sixth is not under "Clear all"; dragged: the
 # oldest comes into the box; a note pressed, then dismissed
-# (a second apart: the plumber's port holds one message, and with Music
-# paused flick is at times in its chime for more than 0.3 s; a note sent
-# meanwhile is refused, "the port's last message was not taken yet")
-sh 'for i in range(5): { echo notify Note number $i > /mnt/plumb/send ; sleep 1 }'
-sh 'echo notify This is a rather long notification text that should go on > /mnt/plumb/send; sleep 0.5'
+# (one after the other, no time between them, Music paused on a 22050 Hz
+# file: until 2026-12-16 the plumber's port held one message and flick was
+# in its chime for 0.5 s here, waiting for the output to stop for the
+# chime's rate; a note sent meanwhile was refused, "the port's last message
+# was not taken yet", and lost.  The port is a queue now and the chime does
+# not wait: every one is sent with status 0 and all six are there)
+sh 'for i in range(5): { echo notify Note number $i > /mnt/plumb/send ; echo note-sent $i $status }'
+sh 'echo notify This is a rather long notification text that should go on > /mnt/plumb/send; echo note-sent 5 $status; sleep 0.5'
 key f2
 frame po-notes
 touch_ swipe 160 350 160 250 5 60       # dragged up 100 pixels, slowly

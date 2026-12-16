@@ -56,7 +56,7 @@
 #                      little-endian.  Read: "fs F rem R te 0|1 mqs 0|1
 #                      frames N empty N unserved N overflow N badcfg N
 #                      dmairqs N irqs N fifoerr N dmaerr N captured N
-#                      ticks N bench N": fs is the rate the clock registers make by
+#                      ticks N bench N turns N": fs is the rate the clock registers make by
 #                      the model's own arithmetic (rem: millionths of a Hz
 #                      over), mqs 1 when the SAI, GPR2 (MQS on, divider 0)
 #                      and the clock gates are as MQS needs
@@ -99,7 +99,7 @@ from tests.imxrt.models.ft6336_model import ftm_reset, ftm_touch, ftm_lift, ftm_
 from soc.imxrt.reg import reg_rd
 from drivers.rtc.snvsdev import snvs_start
 from tests.imxrt.models.snvs_model import msn_reset, msn_clock_fn, msn_clock_set
-from soc.imxrt1062.mqs import mqs_init, mqs_start, mqs_stop, mqs_irqs, mqs_fifo_errors, mqs_dma_errors, MQS_BLOCK, MQS_RATE_MIN, MQS_RATE_MAX
+from soc.imxrt1062.mqs import mqs_init, mqs_start, mqs_stop, mqs_irqs, mqs_fifo_errors, mqs_dma_errors, mqs_turns, MQS_BLOCK, MQS_RATE_MIN, MQS_RATE_MAX
 from drivers.audio.audio import audio_init, audio_fill, au_s, au_cap, au_on, au_ring0, au_hw_rate, au_gain, AS_USED, AS_RING, AS_BOARD, AU_NS
 from tests.imxrt.models.sai_model import msa_tick, msa_fs, msa_mqs_ok, msa_out_fn, msa_out_set, msa_tcsr, msa_frames, msa_empty, msa_unserved, msa_overflow, msa_badcfg
 from tests.imxrt.models.edma_model import mdm_irq_fn, mdm_irq_set, mdm_irqs
@@ -685,9 +685,13 @@ def _k_start(rate: uint32) -> int32:
     return r
 
 
+# (The bit clock goes on while mqs_stop waits for its ramp down, as the
+# board's does: stopped first, as it was until 2026-12-16, the ramp never
+# moved and every stop by a thread took mqs_stop's whole 0.5 s bound.)
 def _k_stop() -> int32:
+    r: int32 = mqs_stop()
     mmio_write32(0x40000000, 0)
-    return mqs_stop()
+    return r
 
 
 def _audio_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
@@ -730,6 +734,8 @@ def _audio_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     dt_u(&o, kau_ticks)
     dt_s(&o, " bench ")
     dt_u(&o, kau_bench)
+    dt_s(&o, " turns ")
+    dt_u(&o, cast[uint64](mqs_turns))
     dt_c(&o, 10)
     return devtree_text(&t[0], o.n, buf, n, pos)
 

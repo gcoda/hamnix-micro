@@ -35,21 +35,29 @@
 #                      message.  Refused, with the reason, when the port
 #                      does not exist, when no application has read the
 #                      port in the last two seconds (ENOENT: nobody is
-#                      there to take it), or when the port's last message
-#                      was not taken yet (EBUSY)
+#                      there to take it), or when eight messages wait at
+#                      the port already (EBUSY).  A port is a queue: what
+#                      is sent while its reader is busy waits, in order
+#                      (until 2026-12-16 a port held one message and a
+#                      second one sent before it was read was refused: two
+#                      notifications a third of a second apart, and one
+#                      was lost)
 #   /mnt/plumb/edit, music, run, files, notify
 #                      the ports (a text or control file, a sound file, a
 #                      program, a directory; a line of text to show as a
-#                      notification, with a sound: flick).  A read gives the waiting message and a
-#                      newline, or nothing (end of file) when there is
-#                      none: an application polls its ports (flick does,
-#                      every turn of its loop) and so says it is there.
+#                      notification, with a sound: flick).  A read gives the oldest waiting
+#                      message and a newline, or nothing (end of file)
+#                      when there is none: an application polls its ports
+#                      (flick does, every turn of its loop, and reads a
+#                      port until it is empty) and so says it is there.
 #
-# RAM: from the kernel heap, a message from send until it is read, and the
-# rules' text once it was replaced; about 80 bytes of state besides.
+# RAM: from the kernel heap, a message (and 8 bytes) from send until it is
+# read, and the rules' text once it was replaced; about 120 bytes of state
+# besides.
 
 from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, dt_word, dt_fail
 from kernel.sched.core import sched_now
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.rt import rt_memcpy
 from mm.slab import kfree, kmalloc_c, KC_SMALL
 from fs.ns import ns_add, NS_BIND
@@ -58,12 +66,15 @@ PL_PORTS: uint32 = 5
 PL_MSG: uint32 = 160                # longest message (a path), with its end
 PL_RULES_MAX: uint32 = 1024
 PL_ALIVE_MS: uint64 = 2000          # a port read this long ago has no reader
+PL_QMAX: uint32 = 8                 # messages that wait at a port at most
+PL_HDR: uint64 = 8                  # a waiting message: the next one's address, its length, its bytes
 
-pl_buf: Array[5, uint32]            # address of the port's waiting message, 0 = none (from the
-                                    # kernel heap from send until it is read: the kernel's RAM
-                                    # is the heap's, and the kit has none to spare for buffers
+pl_head: Array[5, uint32]           # address of the port's oldest waiting message, 0 = none (each
+                                    # from the kernel heap from send until it is read: the kernel's
+                                    # RAM is the heap's, and the kit has none to spare for buffers
                                     # that mostly wait empty)
-pl_len: Array[5, uint32]            # bytes waiting, 0 = none
+pl_tail: Array[5, uint32]           # ... of its newest (when pl_head is not 0)
+pl_n: Array[5, uint32]              # messages waiting
 pl_read: Array[5, uint64]           # when the port was last read, + 1 (0: never)
 pl_rules: uint32 = 0                # the text written to rules, 0 = the built-in one
 pl_rules_len: uint32 = 0
@@ -134,31 +145,52 @@ def _send_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
         return dt_fail(-22, "plumb: a message is 1 to 159 bytes")
     if pl_read[p] == 0 or sched_now() + 1 - pl_read[p] > PL_ALIVE_MS:
         return dt_fail(-2, "plumb: no application reads that port")
-    if pl_len[p] != 0:
-        return dt_fail(-16, "plumb: the port's last message was not taken yet")
-    t: uint64 = kmalloc_c(e - a, KC_SMALL)
+    if pl_n[p] >= PL_QMAX:
+        return dt_fail(-16, "plumb: 8 messages wait at the port already")
+    t: uint64 = kmalloc_c(PL_HDR + e - a, KC_SMALL)
     if t == 0:
         return -12
-    pl_buf[p] = cast[uint32](t)
-    rt_memcpy(t, cast[uint64](buf) + a, e - a)
-    pl_len[p] = cast[uint32](e - a)
+    w: Ptr[uint32] = cast[Ptr[uint32]](t)
+    w[0] = 0
+    w[1] = cast[uint32](e - a)
+    rt_memcpy(t + PL_HDR, cast[uint64](buf) + a, e - a)
+    irq: uint32 = cpu_irq_save()        # (two senders, a sender and the reader: the queue's links)
+    if pl_n[p] >= PL_QMAX:
+        cpu_irq_restore(irq)            # (another sender took the last place meanwhile)
+        kfree(t)
+        return dt_fail(-16, "plumb: 8 messages wait at the port already")
+    if pl_head[p] == 0:
+        pl_head[p] = cast[uint32](t)
+    else:
+        cast[Ptr[uint32]](cast[uint64](pl_tail[p]))[0] = cast[uint32](t)
+    pl_tail[p] = cast[uint32](t)
+    pl_n[p] = pl_n[p] + 1
     pl_sent = pl_sent + 1
+    cpu_irq_restore(irq)
     return cast[int64](n)
 
 
 def _port_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     p: uint32 = cast[uint32](arg)
     pl_read[p] = sched_now() + 1
-    if pl_len[p] == 0 or n == 0:
+    if pl_head[p] == 0 or n == 0:
         return 0                        # (wherever the descriptor's offset is: a port is no text)
-    l: uint64 = cast[uint64](pl_len[p])
+    irq: uint32 = cpu_irq_save()
+    t: uint64 = cast[uint64](pl_head[p])
+    l: uint64 = 0
+    if t != 0:
+        l = cast[uint64](cast[Ptr[uint32]](t)[1])
+        if l + 1 <= n:
+            pl_head[p] = cast[Ptr[uint32]](t)[0]
+            pl_n[p] = pl_n[p] - 1
+    cpu_irq_restore(irq)
+    if t == 0:
+        return 0
     if l + 1 > n:
         return dt_fail(-22, "plumb: read a port with room for 160 bytes")
-    rt_memcpy(cast[uint64](buf), cast[uint64](pl_buf[p]), l)
+    rt_memcpy(cast[uint64](buf), t + PL_HDR, l)
     buf[l] = 10
-    kfree(cast[uint64](pl_buf[p]))
-    pl_buf[p] = 0
-    pl_len[p] = 0
+    kfree(t)
     return cast[int64](l + 1)
 
 
