@@ -933,11 +933,11 @@ hamsh$ ls -la /tmp/d1
 -rw-r--r-- hmicro 282	renamed
 drwxr-xr-x hmicro 0	sub2
 --- status 0
-@ 205 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made. An option a program does not have is an error since 2026-12-15: the program's name, the option, the usage line, status 2 (lib/cli.ad); 0.8 ignored it or said 'unknown flag'
+@ 205 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made. An option a program does not have is an error since 2026-12-15: the program's name, the option, the usage line, status 2 (lib/cli.ad); 0.8 ignored it or said 'unknown flag'. An option a program does not have is an error since 2026-12-15: the program's name, the option, the usage line, status 2 (lib/cli.ad); 0.8 ignored it or said 'unknown flag'
 === ls -z /tmp
 hamsh$ ls -z /tmp
 ls: unknown option -z
-usage: ls [-l] [-a] [-d] [-r] [-h] [PATH...]   (-l: long; -a: names with a dot too; -d: a directory itself; -r: reversed; -h: sizes with a unit)
+usage: ls [-l] [-a] [-d] [-r] [-h] [-U] [PATH...]   (-l: long; -a: names with a dot too; -d: a directory itself; -r: reversed; -h: sizes with a unit; -U: not sorted)
 --- status 2
 @ 206 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04). Since 2026-12-08 the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it): the root has mnt, and the namespace one more line. Ls sorts the names since 2026-12-15 (in the order of their bytes; it listed them in the directory's order); and the files are those the commands before it leave now
 === ls
@@ -1148,10 +1148,10 @@ N N run N proc N N N N ps
 hamsh$ help | wc
 24 221 1634
 --- status 0
-@ 234 | help has more lines: flash storage, installing new firmware, the everyday built-in commands and the robot device files. Since 2026-12-05 the restart and firmware lines name the Teensy's way (make BOARD=teensy41 flash, echo loader > /dev/power/ctl), not the retired Feather's (halt uf2, tools/hmflash.py). Help PROGRAM is PROGRAM --help since 2026-12-15 (0.8 printed the index for any argument)
+@ 234 | help has more lines: flash storage, installing new firmware, the everyday built-in commands and the robot device files. Since 2026-12-05 the restart and firmware lines name the Teensy's way (make BOARD=teensy41 flash, echo loader > /dev/power/ctl), not the retired Feather's (halt uf2, tools/hmflash.py). Help PROGRAM is PROGRAM --help since 2026-12-15 (0.8 printed the index for any argument). Help PROGRAM is PROGRAM --help since 2026-12-15 (0.8 printed the index for any argument)
 === help ls
 hamsh$ help ls
-usage: ls [-l] [-a] [-d] [-r] [-h] [PATH...]   (-l: long; -a: names with a dot too; -d: a directory itself; -r: reversed; -h: sizes with a unit)
+usage: ls [-l] [-a] [-d] [-r] [-h] [-U] [PATH...]   (-l: long; -a: names with a dot too; -d: a directory itself; -r: reversed; -h: sizes with a unit; -U: not sorted)
 --- status 0
 @ 247 | echo -n since 2026-12-15, in the shell and in /bin/echo (0.8 printed '-n')
 === echo -n abc ; echo

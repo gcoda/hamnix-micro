@@ -39,6 +39,12 @@ class Ses:
 
 
 s = Ses("line", "characters in one typed line")
+# The line editor paints the whole line again for every key: a line of n
+# characters is n*n/2 bytes to the terminal, half a megabyte for 1000 and
+# two for 2000.  On a busy PC (three gates at once, 2026-12-15) the line
+# of 1000 took more than the 20 s a command has by default, and the limit
+# was reported as 600: "LOWER".  It was time, not a limit.
+s.raw("!limit 90")
 for n in (100, 250, 400, 480, 500, 505, 510, 511, 600, 1000, 1500, 2000):
     s.cmd('x = "' + "a" * (n - 6) + '"')
     s.check(n, "n = len(x) ; echo LINE $n", r"^LINE %d$" % (n - 6))

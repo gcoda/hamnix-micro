@@ -1862,10 +1862,14 @@ column too far right for every `é` before it, and Backspace took half a
 character). Every character is counted one column wide; East Asian wide
 characters are not known.
 
-**A burst of keys is painted once** (2026-12-15): the line is painted when
-no further key waits, not after every key. A pasted line of 200
-characters was 20 KB of repaints (two seconds at 115200 baud), one of 1000
-half a megabyte; typed by hand, every key is painted at once as before.
+**Every key paints the whole line again.** That is simple and what every
+test of the tree reads; it also means n keys cost n*n/2 bytes: a pasted
+line of 200 characters is 20 KB to the terminal (two seconds at 115200
+baud), one of 1000 half a megabyte. A burst painted once (tried on
+2026-12-15) makes what the terminal receives depend on how fast the keys
+came, and the tests that compare a session's bytes with another run's
+(`tests/usb/usb_test.py`: a host that echoes everything back) then fail
+by chance; it was taken out again. Left as it was.
 
 **Tab** completes a command (first word), a path, an option of some
 commands, `$NAME` of the environment; a name with a blank or a quote in

@@ -290,20 +290,23 @@ hamsh$ def hd(n) { cat << E
 hamsh$ hd(7)
 in a function 7
 --- status 0
-=== !nowait cat << EOF &
+=== !nowait cat << EOF > /tmp/g/bg &
 === !nowait in the background
 === EOF
-hamsh$ cat << EOF &
+hamsh$ cat << EOF > /tmp/g/bg &
 > in the background
 > EOF
 [2] 49
-hamsh$ in the background
+--- status 0
+=== cat /tmp/g/bg ; rm /tmp/g/bg
+[2]+ Done cat
+hamsh$ cat /tmp/g/bg ; rm /tmp/g/bg
+in the background
 --- status 0
 === ls -a /tmp
-[2]+ Done cat
 hamsh$ ls -a /tmp
-g
 ex
+g
 --- status 0
 === echo 'cat << END' > /tmp/g/s1
 hamsh$ echo 'cat << END' > /tmp/g/s1
@@ -341,15 +344,6 @@ hamsh$ echo 'exit 3' >> /tmp/g/s1
 --- status 0
 === hamsh /tmp/g/s1
 hamsh$ hamsh /tmp/g/s1
-[hamsh:_start hit]
-[hamsh:stage-01] main-enter
-[hamsh:stage-02] arenas-ready
-[hamsh:stage-03] env-seeded
-[hamsh:stage-04] fd-ns-ready
-hamsh â Hamnix shell. Type 'help'.
-[hamsh] M16.35 shell ready
-[hamsh:stage-05] rc-open
-[hamsh] init: sourcing boot rc /tmp/g/s1
 line
 tabbed, a tab taken off, no expansion: $name
 two taken off
@@ -375,8 +369,8 @@ hamsh$ cat << EOF
 --- status 0
 === ls -a /tmp
 hamsh$ ls -a /tmp
-g
 ex
+g
 --- status 0
 === echo oom-none ; echo redirect-session-end
 hamsh$ echo oom-none ; echo redirect-session-end
@@ -418,19 +412,19 @@ hamsh$ for k in range(3) { echo v$k > /tmp/rw/k$k.svc }
 --- status 0
 === ls /tmp/rw ; cat /tmp/rw/k2.svc
 hamsh$ ls /tmp/rw ; cat /tmp/rw/k2.svc
-m7.svc
-n7.txt
-a,b
-q r.txt
-s t7
-x:y+z@w
-x.7.y
 [z]
-u=v
+a,b
 a-b-7
 k0.svc
 k1.svc
 k2.svc
+m7.svc
+n7.txt
+q r.txt
+s t7
+u=v
+x.7.y
+x:y+z@w
 v2
 --- status 0
 === ls /nonesuch 2> /tmp/rw/e$ri.log ; cat /tmp/rw/e7.log

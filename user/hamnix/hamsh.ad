@@ -13016,7 +13016,6 @@ ed_esc_state: int32 = 0
 ed_esc_param: uint64 = 0          # numeric parameter accumulated in CSI
 ed_esc_mod: uint64 = 0            # the second parameter (ESC [ 1 ; 5 D: 5 is Ctrl)
 ed_esc_semi: int32 = 0            # a ';' was seen: digits go to ed_esc_mod
-ed_dirty: int32 = 0               # characters put into the line that are not painted yet
 
 
 # TEMP_DEBUG_HEARTBEAT
@@ -13218,7 +13217,6 @@ def ed_readline() -> int64:
     ed_truncated = 0
     ed_esc_state = 0
     ed_esc_param = 0
-    ed_dirty = 0
     _ed_width()
     # Hamnix Micro: the supervisor's turn at every prompt, not only while
     # the keyboard is idle (below).  With the next line already typed (a
@@ -13232,12 +13230,6 @@ def ed_readline() -> int64:
         n: int64 = sys_read_nb(0, &rb[0], 1)
         if n < 0:
             return -1                         # true EOF / error
-        if ed_dirty != 0 and (n == 0 or rb[0] < 32 or rb[0] == 127 or ed_esc_state != 0):
-            # characters were put in and not painted yet, and no further
-            # one follows at once: the line is painted now (before a key
-            # that is no character is acted on: Enter, Tab, Ctrl-C)
-            ed_dirty = 0
-            _ed_redraw()
         if n == 0:
             # Stdin idle — fire the heartbeat if it's due, then yield.
             _hb_check_and_emit()
@@ -13459,15 +13451,7 @@ def ed_readline() -> int64:
             continue
         # Printable byte: insert at the cursor.
         _ed_insert_at_cursor(c)
-        # The line is painted again when no further key is waiting
-        # (2026-12-15).  Until then every key painted the whole line: n
-        # keys cost n*n/2 bytes, so a pasted line of 200 characters was 20
-        # KB to the terminal (two seconds at 115200 baud), one of 1000
-        # half a megabyte, and the tests that type long lines ran out of
-        # their time on a busy PC.  A key typed by hand finds nothing
-        # waiting and is painted at once, as before; what the screen shows
-        # at the end is the same either way.
-        ed_dirty = 1
+        _ed_redraw()
 
 
 def _ed_insert_at_cursor(c: uint8):

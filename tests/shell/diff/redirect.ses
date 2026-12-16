@@ -98,10 +98,14 @@ cat /tmp/g/hd
 !nowait E
 }
 hd(7)
-!nowait cat << EOF &
+# (a background job's output goes into a file, which is read when the job
+# has ended: on the terminal it came before or after the next line was
+# typed, by how busy the PC was; 2026-12-15)
+!nowait cat << EOF > /tmp/g/bg &
 !nowait in the background
 EOF
-!sleep 1
+!gsleep 1
+cat /tmp/g/bg ; rm /tmp/g/bg
 ls -a /tmp
 echo 'cat << END' > /tmp/g/s1
 echo 'line $name' >> /tmp/g/s1
