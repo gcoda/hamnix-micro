@@ -41,12 +41,21 @@ extern def sys_close(fd: int32) -> int32
 extern def sys_spawn(path: Ptr[uint8], argv: Ptr[uint64]) -> int32
 extern def sys_waitpid_nb_raw(pid: int32, flags: int64) -> int64
 
-MU_MAX: uint32 = 16                  # files listed
-MU_PATH: uint32 = 272                # bytes of a path, NUL included: "/sd/music/" and a name of 255 bytes, the
-                                     # longest the card's file systems keep
-MU_POOL: uint32 = 976                # the listed files' paths, one after the other (until 2026-12-16 sixteen
-                                     # places of 64 bytes: a file whose name had more than 53 bytes was left
-                                     # out of the list and nothing said so)
+# The list (2026-12-16): every sound file of the folders, however many, in
+# the memory sixteen paths had.  The files are in order of their names
+# (case ignored; names that are the same in their first 64 bytes: in the
+# folder's own order), and flick holds a WINDOW of that order: MU_WIN
+# entries around the rows on the screen, each the first 64 bytes of the
+# name, the folder and the place in the folder's listing.  When the rows
+# shown leave the window the folders are read again for the entries after
+# (or before) one the window has; the file that plays is kept beside it
+# (mu_now), and the one after it is found the same way.  A file's whole
+# name is read from the folder when it is played.  (Until then: sixteen
+# files; a seventeenth was left out and nothing said so.)
+MU_WIN: uint32 = 8                   # entries of the window (five rows show)
+MU_KEY: uint32 = 64                  # bytes of a name an entry keeps
+MU_ENT: uint32 = 67                  # an entry: the name's beginning, the folder (1 byte), the line of its listing (2)
+MU_PATH: uint32 = 272                # bytes of a path, NUL included: a folder and a name of 255 bytes
 MU_LIST_Y: int32 = 300               # the list's top in the window
 MU_LIST_H: int32 = 160               # ... to the window's end: four rows
 MU_ROW_H: int32 = 40                 # (32 until 2026-12-15: a finger wants 40)
@@ -56,15 +65,20 @@ MC_TXT: uint32 = 0xffffff
 MC_DIM: uint32 = 0x888899
 MC_TILE: uint32 = 0x8b5cf6           # the Music tile's violet
 
-mu_paths: Array[976, uint8]          # MU_POOL: the paths, each with its NUL
-mu_off: Array[16, uint16]            # where file i's path begins
-mu_used: uint32 = 0                  # bytes of mu_paths taken
-mu_left: uint32 = 0                  # sound files the last scan left out: no room for their names
-mu_n: uint32 = 0
+mu_win: Array[536, uint8]            # MU_WIN x MU_ENT: the window, in order
+mu_wn: uint32 = 0                    # entries in it
+mu_base: uint32 = 0                  # the place in the whole list of its first
+mu_now: Array[67, uint8]             # the entry that plays (mu_cur >= 0)
+mu_cand: Array[67, uint8]            # one entry more: the next file, a file asked for
+mu_dir: Array[256, uint8]            # the folder of a file played from Files (mu_one), else unused
+mu_one: uint32 = 0                   # the list is mu_dir's; 0: /sd/music and /music
+mu_total: uint32 = 0                 # a pass over the folders: sound files met
+mu_below: uint32 = 0                 # ... and those in front of what was asked for
+mu_n: uint32 = 0                     # sound files in all, as last counted
 mu_sel: int32 = 0                    # the chosen row
 mu_sc: Scroll                        # the list's place (lib/flick/scroll.ad: drag, fling)
 mu_shown: int32 = -1                 # the chosen row the list was last scrolled to
-mu_cur: int32 = -1                   # the file playing (or paused), -1 none
+mu_cur: int32 = -1                   # the place in the list of the file playing (or paused), -1 none
 mu_pid: int32 = -1                   # its play process, until reaped
 mu_state: uint32 = 0                 # 0 stopped, 1 playing, 2 paused
 mu_dev: Array[16, uint8]             # audioctl's state word
@@ -83,130 +97,269 @@ mu_start: uint32 = 0                 # ms into the file where the play process s
 mu_resume: uint32 = 0                # paused by the other app: ms to start at again
 
 
-def _path(i: uint32) -> Ptr[uint8]:
-    return &mu_paths[mu_off[i]]
-
-
 def _lower(c: uint8) -> uint8:
     if c >= 65 and c <= 90:
         return c + 32
     return c
 
 
-# The name to show: no directory, no ".wav".
-def mu_name(i: uint32, out: Ptr[uint8], cap: uint32):
-    p: Ptr[uint8] = _path(i)
-    s: uint32 = 0
+def _ent(i: uint32) -> Ptr[uint8]:
+    return &mu_win[i * MU_ENT]
+
+
+def _ecopy(d: Ptr[uint8], e: Ptr[uint8]):
     k: uint32 = 0
-    while p[k] != 0:
-        if p[k] == 47:
-            s = k + 1
+    while k < MU_ENT:
+        d[k] = e[k]
         k = k + 1
-    e: uint32 = k
-    if k >= s + 4 and p[k - 4] == 46:
-        e = k - 4                       # no ".wav", ".mp3"
+
+
+# Entry a against b: by name (case ignored), then the folder, then the place
+# in the folder.
+def _ecmp(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
+    i: uint32 = 0
+    while i < MU_KEY:
+        ca: uint8 = _lower(a[i])
+        cb: uint8 = _lower(b[i])
+        if ca != cb:
+            return cast[int32](ca) - cast[int32](cb)
+        if ca == 0:
+            break
+        i = i + 1
+    if a[64] != b[64]:
+        return cast[int32](a[64]) - cast[int32](b[64])
+    return (cast[int32](a[65]) | (cast[int32](a[66]) << 8)) - (cast[int32](b[65]) | (cast[int32](b[66]) << 8))
+
+
+# The name to show: no ".wav" (of a name the entry has whole).
+def _ename(e: Ptr[uint8], out: Ptr[uint8], cap: uint32):
+    l: uint32 = 0
+    while l < MU_KEY and e[l] != 0:
+        l = l + 1
+    if l < MU_KEY and l > 4 and e[l - 4] == 46:
+        l = l - 4                       # no ".wav", ".mp3"
     n: uint32 = 0
-    while s < e and n + 1 < cap:
-        out[n] = p[s]
+    while n < l and n + 1 < cap:
+        out[n] = e[n]
         n = n + 1
-        s = s + 1
     out[n] = 0
 
 
-def _cmp(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
-    i: uint32 = 0
-    while a[i] != 0 and _lower(a[i]) == _lower(b[i]):
-        i = i + 1
-    return cast[int32](_lower(a[i])) - cast[int32](_lower(b[i]))
+def _folder(d: uint32) -> Ptr[uint8]:
+    if mu_one != 0:
+        return &mu_dir[0]
+    if d == 0:
+        return "/sd/music"
+    return "/music"
 
 
-# The .wav files of directory d (its listing is "NAME\n" lines).
-def _scan(d: Ptr[uint8]):
-    fd: int32 = sys_open(cast[Ptr[char]](d))
-    if fd < 0:
-        return
-    dl: uint32 = slen(d)
-    have: uint32 = 0                    # bytes of the listing in mu_buf: whole lines, then the beginning of one
-    eof: uint32 = 0
-    while mu_n < MU_MAX:
-        # the listing is read to its end, 511 bytes at a time (until
-        # 2026-12-16 its first 511 bytes were all of it: sixteen names of
-        # 31 bytes, fewer when they are longer)
-        if eof == 0:
+def _sound(p: Ptr[uint8], l: uint32) -> uint32:
+    if l < 5 or p[l - 4] != 46:
+        return 0
+    a: uint8 = _lower(p[l - 3])
+    b: uint8 = _lower(p[l - 2])
+    c: uint8 = _lower(p[l - 1])
+    return cast[uint32]((a == 119 and b == 97 and c == 118) or (a == 109 and b == 112 and c == 51))
+
+
+# One sound file met by a pass (name p[0..l), folder d, line o of its
+# listing).  1: the pass is done.
+PS_AFTER: uint32 = 0                 # the first `cap` entries after `key` (no key: of all), into out
+PS_BEFORE: uint32 = 1                # the last `cap` entries before `key`
+PS_FIND: uint32 = 2                  # the entry of the file named name[0..nl)
+PS_PATH: uint32 = 3                  # the path of entry `key` into name (nl bytes of room)
+ps_cnt: uint32 = 0
+
+
+def _ps_one(mode: uint32, key: Ptr[uint8], out: Ptr[uint8], cap: uint32, name: Ptr[uint8], nl: uint32, p: Ptr[uint8], l: uint32, d: uint32, o: uint32) -> uint32:
+    t: Array[67, uint8]
+    k: uint32 = 0
+    if mode == PS_FIND:
+        if l != nl:
+            return 0
+        while k < l and p[k] == name[k]:
+            k = k + 1
+        if k < l:
+            return 0
+    elif mode == PS_PATH:
+        if d != cast[uint32](key[64]) or o != (cast[uint32](key[65]) | (cast[uint32](key[66]) << 8)):
+            return 0
+        while k < l and k < MU_KEY and p[k] == key[k]:
+            k = k + 1
+        if (k < l and k < MU_KEY) or (l < MU_KEY and key[l] != 0):
+            return 1                    # another file is there now: none
+        f: Ptr[uint8] = _folder(d)
+        fl: uint32 = slen(f)
+        if fl + l + 2 > nl:
+            return 1
+        k = 0
+        while k < fl:
+            name[k] = f[k]
+            k = k + 1
+        if fl > 1:
+            name[fl] = 47
+            fl = fl + 1
+        k = 0
+        while k < l:
+            name[fl + k] = p[k]
+            k = k + 1
+        name[fl + l] = 0
+        ps_cnt = 1
+        return 1
+    # its entry
+    k = 0
+    while k < MU_KEY:
+        if k < l:
+            t[k] = p[k]
+        else:
+            t[k] = 0
+        k = k + 1
+    t[64] = cast[uint8](d)
+    t[65] = cast[uint8](o)
+    t[66] = cast[uint8](o >> 8)
+    if mode == PS_FIND:
+        _ecopy(out, &t[0])
+        ps_cnt = 1
+        return 1
+    mu_total = mu_total + 1
+    c: int32 = 1
+    if key != cast[Ptr[uint8]](0):
+        c = _ecmp(&t[0], key)
+    if mode == PS_AFTER:
+        if c <= 0:
+            mu_below = mu_below + 1
+            return 0
+        if ps_cnt == cap:
+            if cap == 0 or _ecmp(&t[0], &out[(cap - 1) * MU_ENT]) >= 0:
+                return 0
+            ps_cnt = ps_cnt - 1
+    else:
+        if c >= 0:
+            return 0
+        mu_below = mu_below + 1
+        if ps_cnt == cap:
+            if cap == 0 or _ecmp(&t[0], out) <= 0:
+                return 0
+            k = MU_ENT
+            while k < cap * MU_ENT:
+                out[k - MU_ENT] = out[k]
+                k = k + 1
+            ps_cnt = ps_cnt - 1
+    q: uint32 = ps_cnt
+    while q > 0 and _ecmp(&t[0], &out[(q - 1) * MU_ENT]) < 0:
+        _ecopy(&out[q * MU_ENT], &out[(q - 1) * MU_ENT])
+        q = q - 1
+    _ecopy(&out[q * MU_ENT], &t[0])
+    ps_cnt = ps_cnt + 1
+    return 0
+
+
+# A pass over the folders' listings ("NAME\n" lines, read 511 bytes at a
+# time).  What it found (see PS_*); mu_total and mu_below for PS_AFTER and
+# PS_BEFORE.
+def _pass(mode: uint32, key: Ptr[uint8], out: Ptr[uint8], cap: uint32, name: Ptr[uint8], nl: uint32) -> uint32:
+    ps_cnt = 0
+    mu_total = 0
+    mu_below = 0
+    d: uint32 = 0
+    stop: uint32 = 0
+    while stop == 0 and (d == 0 or (d == 1 and mu_one == 0)):
+        fd: int32 = sys_open(cast[Ptr[char]](_folder(d)))
+        o: uint32 = 0
+        have: uint32 = 0
+        while fd >= 0 and stop == 0:
             n: int64 = sys_read(fd, &mu_buf[have], cast[uint64](511 - have))
             if n <= 0:
-                eof = 1
-            else:
-                have = have + cast[uint32](n)
-        mu_buf[have] = 0
-        if have == 0:
-            break
-        used: uint32 = _scan_lines(d, dl, eof)
-        if used == 0:
-            if eof != 0 or have >= 511:
-                break                   # (a line longer than the buffer: no name is)
-            continue
-        k2: uint32 = 0
-        while used + k2 < have:
-            mu_buf[k2] = mu_buf[used + k2]
-            k2 = k2 + 1
-        have = k2
-    sys_close(fd)
-
-
-# The whole lines of mu_buf (a text; all of them when `last`: the listing
-# has ended) into the list; the bytes they took.
-def _scan_lines(d: Ptr[uint8], dl: uint32, last: uint32) -> uint32:
-    a: uint32 = 0
-    while mu_buf[a] != 0 and mu_n < MU_MAX:
-        b: uint32 = a
-        while mu_buf[b] != 0 and mu_buf[b] != 10:
-            b = b + 1
-        if mu_buf[b] == 0 and last == 0:
-            return a                    # the beginning of a line: with the next read
-        l: uint32 = b - a
-        wav: uint32 = cast[uint32](l > 4 and mu_buf[b - 4] == 46 and _lower(mu_buf[b - 3]) == 119 and _lower(mu_buf[b - 2]) == 97 and _lower(mu_buf[b - 1]) == 118)
-        mp3: uint32 = cast[uint32](l > 4 and mu_buf[b - 4] == 46 and _lower(mu_buf[b - 3]) == 109 and _lower(mu_buf[b - 2]) == 112 and mu_buf[b - 1] == 51)
-        if (wav != 0 or mp3 != 0) and mu_used + l + dl + 2 > MU_POOL:
-            mu_left = mu_left + 1       # (mu_scan says so)
-        elif wav != 0 or mp3 != 0:
-            mu_off[mu_n] = cast[uint16](mu_used)
-            mu_used = mu_used + l + dl + 2
-            p: Ptr[uint8] = _path(mu_n)
+                break
+            have = have + cast[uint32](n)
+            a: uint32 = 0
+            while stop == 0:
+                b: uint32 = a
+                while b < have and mu_buf[b] != 10:
+                    b = b + 1
+                if b == have:
+                    break               # the beginning of a line: with the next read
+                if _sound(&mu_buf[a], b - a) != 0:
+                    stop = _ps_one(mode, key, out, cap, name, nl, &mu_buf[a], b - a, d, o)
+                o = o + 1
+                a = b + 1
+            if a == 0 and have >= 511:
+                a = have                # (a line longer than the buffer: no name is)
             k: uint32 = 0
-            while k < dl:
-                p[k] = d[k]
+            while a + k < have:
+                mu_buf[k] = mu_buf[a + k]
                 k = k + 1
-            p[k] = 47
-            j: uint32 = 0
-            while j < l:
-                p[k + 1 + j] = mu_buf[a + j]
-                j = j + 1
-            p[k + 1 + l] = 0
-            # sorted by name, ignoring case
-            i: uint32 = mu_n
-            while i > 0 and _cmp(&_path(i)[dl + 1], &_path(i - 1)[dl + 1]) < 0:
-                t: uint16 = mu_off[i]
-                mu_off[i] = mu_off[i - 1]
-                mu_off[i - 1] = t
-                i = i - 1
-            mu_n = mu_n + 1
-        if mu_buf[b] == 0:
-            return b
-        a = b + 1
-    return a
+            have = k
+        if fd >= 0:
+            sys_close(fd)
+        d = d + 1
+    return ps_cnt
+
+
+def _load_after(key: Ptr[uint8]):
+    mu_wn = _pass(PS_AFTER, key, &mu_win[0], MU_WIN, cast[Ptr[uint8]](0), 0)
+    mu_base = mu_below
+    mu_n = mu_total
+
+
+def _load_before(key: Ptr[uint8]):
+    mu_wn = _pass(PS_BEFORE, key, &mu_win[0], MU_WIN, cast[Ptr[uint8]](0), 0)
+    mu_base = mu_below - mu_wn
+    mu_n = mu_total
+
+
+# The window from place s of the list on.
+def _win_to(s: int32):
+    key: Array[67, uint8]
+    tries: uint32 = 0
+    while tries < 200:
+        tries = tries + 1
+        # (mu_n is what the last pass counted: the folder may have changed)
+        if s + cast[int32](MU_WIN) > cast[int32](mu_n):
+            s = cast[int32](mu_n) - cast[int32](MU_WIN)
+        if s < 0:
+            s = 0
+        b: int32 = cast[int32](mu_base)
+        w: int32 = cast[int32](mu_wn)
+        if w > 0 and s == b:
+            return
+        if s == 0 or w == 0:
+            _load_after(cast[Ptr[uint8]](0))
+            if s == 0 or mu_wn == 0:
+                return
+        elif s > b and s <= b + w:
+            _ecopy(&key[0], _ent(cast[uint32](s - 1 - b)))
+            _load_after(&key[0])
+            return
+        elif s > b + w:
+            _ecopy(&key[0], _ent(mu_wn - 1))
+            _load_after(&key[0])
+        elif s + cast[int32](MU_WIN) >= b and s + cast[int32](MU_WIN) < b + w:
+            _ecopy(&key[0], _ent(cast[uint32](s + cast[int32](MU_WIN) - b)))
+            _load_before(&key[0])
+            return
+        else:
+            _ecopy(&key[0], _ent(0))
+            _load_before(&key[0])
+
+
+# The entry at place i of the list (the window is moved there if need be),
+# or none.
+def _at(i: int32) -> Ptr[uint8]:
+    if i < 0 or i >= cast[int32](mu_n):
+        return cast[Ptr[uint8]](0)
+    if i < cast[int32](mu_base) or i >= cast[int32](mu_base + mu_wn):
+        _win_to(i - 1)
+    if i < cast[int32](mu_base) or i >= cast[int32](mu_base + mu_wn):
+        return cast[Ptr[uint8]](0)
+    return _ent(cast[uint32](i) - mu_base)
 
 
 def mu_scan():
     if mu_cur >= 0:
         return                          # the list stays while something plays
-    mu_n = 0
-    mu_used = 0
-    mu_left = 0
-    _scan("/sd/music")
-    _scan("/music")
-    if mu_left != 0:
-        _note2("Music: names too long, ", "not all files listed")   # (976 bytes of paths in all)
+    mu_one = 0
+    _load_after(cast[Ptr[uint8]](0))
     if mu_sel >= cast[int32](mu_n):
         mu_sel = 0
     mu_shown = -1                       # a new list: scrolled to the chosen row
@@ -306,11 +459,11 @@ def _note2(a: Ptr[uint8], b: Ptr[uint8]):
     mu_note_new = mu_note_new + 1
 
 
-# Play file i from ms into it: what plays now is ended and flushed, then a
-# play process starts on the file.  0, or -1.
-def mu_play_at(i: int32, ms: uint32) -> int32:
-    if i < 0 or i >= cast[int32](mu_n):
-        return -1
+# Play the file of mu_now from ms into it: what plays now is ended and
+# flushed, then a play process starts on the file.  0, or -1.
+def _play_now(ms: uint32) -> int32:
+    path: Array[272, uint8]
+    nm: Array[40, uint8]
     md_claim(MD_MUSIC)
     _kill()
     _ctl("flush")
@@ -318,30 +471,51 @@ def mu_play_at(i: int32, ms: uint32) -> int32:
     mu_spid = -1
     mu_played = 0
     mu_rate = 0
-    pid: int32 = md_play(_path(cast[uint32](i)), cast[uint64](ms), 100)
+    pid: int32 = -1
+    _ename(&mu_now[0], &nm[0], 40)
+    if _pass(PS_PATH, &mu_now[0], cast[Ptr[uint8]](0), 0, &path[0], MU_PATH) != 0:
+        pid = md_play(&path[0], cast[uint64](ms), 100)
     if pid <= 0:
         mu_state = 0
         mu_cur = -1
-        _note2("Music: cannot start play", "")
+        _note2("Music: cannot start ", &nm[0])
         return -1
     mu_pid = pid
     mu_spid = pid
-    mu_cur = i
-    mu_sel = i
     mu_state = 1
     mu_fed = 0
     mu_start = ms
     mu_el = ms / 1000
-    mu_secs = _length(_path(cast[uint32](i)))
+    mu_secs = _length(&path[0])
     if ms == 0:
-        nm: Array[40, uint8]
-        mu_name(cast[uint32](i), &nm[0], 40)
         _note2("Now playing: ", &nm[0])
     return 0
 
 
+# Play the file at place i of the list.
 def mu_play(i: int32) -> int32:
-    return mu_play_at(i, 0)
+    e: Ptr[uint8] = _at(i)
+    if e == cast[Ptr[uint8]](0):
+        return -1
+    _ecopy(&mu_now[0], e)
+    mu_cur = i
+    mu_sel = i
+    return _play_now(0)
+
+
+# The file after the one that plays becomes the one that plays (after the
+# last, with `wrap`, the first).  1, or 0 when there is none.
+def _advance(wrap: uint32) -> uint32:
+    if _pass(PS_AFTER, &mu_now[0], &mu_cand[0], 1, cast[Ptr[uint8]](0), 0) != 0:
+        mu_cur = cast[int32](mu_below)
+    elif wrap != 0 and _pass(PS_AFTER, cast[Ptr[uint8]](0), &mu_cand[0], 1, cast[Ptr[uint8]](0), 0) != 0:
+        mu_cur = 0
+    else:
+        return 0
+    mu_n = mu_total
+    _ecopy(&mu_now[0], &mu_cand[0])
+    mu_sel = mu_cur
+    return 1
 
 
 # The Audiobooks app takes the sound: Music stops where it is, paused (play
@@ -372,7 +546,7 @@ def mu_toggle():
         _ctl("pause")
         mu_state = 2
     elif mu_state == 2 and mu_pid <= 0:
-        mu_play_at(mu_cur, mu_resume)       # paused by the other app
+        _play_now(mu_resume)                # paused by the other app
     elif mu_state == 2:
         _ctl("resume")
         mu_state = 1
@@ -383,12 +557,13 @@ def mu_toggle():
 def mu_next():
     if mu_n == 0:
         return
-    n: int32 = mu_cur + 1
     if mu_cur < 0:
-        n = mu_sel + 1
-    if n >= cast[int32](mu_n):
-        n = 0
-    mu_play(n)
+        n: int32 = mu_sel + 1
+        if n >= cast[int32](mu_n):
+            n = 0
+        mu_play(n)
+    elif _advance(1) != 0:
+        _play_now(0)
 
 
 def mu_vol_step(d: int32):
@@ -418,7 +593,7 @@ def mu_title(out: Ptr[uint8], cap: uint32):
     if mu_cur < 0:
         out[0] = 0
         return
-    mu_name(cast[uint32](mu_cur), out, cap)
+    _ename(&mu_now[0], out, cap)
 
 
 # Once a second (and after a gesture): the device's state, the play
@@ -435,10 +610,10 @@ def mu_refresh() -> uint32:
             mu_pid = -1
             if r != 0 and mu_fed == 0:
                 nm: Array[40, uint8]
-                mu_name(cast[uint32](mu_cur), &nm[0], 40)
+                _ename(&mu_now[0], &nm[0], 40)
                 _note2("Music: cannot play ", &nm[0])
-                if mu_cur + 1 < cast[int32](mu_n):
-                    mu_play(mu_cur + 1)
+                if _advance(0) != 0:
+                    _play_now(0)
                 else:
                     mu_stop()
                 return 1
@@ -449,8 +624,8 @@ def mu_refresh() -> uint32:
     if mu_rate != 0:
         mu_el = (mu_start + cast[uint32](mu_played * 1000 / cast[uint64](mu_rate))) / 1000
     if mu_fed != 0 and mu_state == 1 and md_drained() != 0:     # its stream played out
-        if mu_cur + 1 < cast[int32](mu_n):
-            mu_play(mu_cur + 1)
+        if _advance(0) != 0:
+            _play_now(0)
         else:
             mu_state = 0
             mu_cur = -1
@@ -492,7 +667,7 @@ def mu_draw(x0: int32, y0: int32, focus: uint32):
     op_rfill(x0 + 24, y0 + 26, 64, 64, 14, MC_TILE)
     op_icon(x0 + 40, y0 + 42, "music", MC_TXT)
     if mu_cur >= 0:
-        mu_name(cast[uint32](mu_cur), &t[0], 48)
+        _ename(&mu_now[0], &t[0], 48)
         sb_ell(&t[0], 16)               # twice the font: 16 characters to the card's edge
         op_big(x0 + 100, y0 + 30, 2, &t[0], MC_TXT)
     else:
@@ -559,18 +734,24 @@ def mu_draw(x0: int32, y0: int32, focus: uint32):
     if clipped != 0:
         op_clip(x0, y0 + MU_LIST_Y, 320, MU_LIST_H)
     i: int32 = mu_sc.pos / MU_ROW_H
+    # the rows shown (five at the most) lie in the window: it follows them
+    if mu_n > 0 and i < cast[int32](mu_base):
+        _win_to(i - 3)
+    elif mu_n > 0 and i + 4 >= cast[int32](mu_base + mu_wn) and mu_base + mu_wn < mu_n:
+        _win_to(i - 1)
     while i < cast[int32](mu_n):
         ry: int32 = MU_LIST_Y + i * MU_ROW_H - mu_sc.pos
         if ry >= MU_LIST_Y + MU_LIST_H:
             break
-        if clipped != 0 or (ry >= MU_LIST_Y and ry + MU_ROW_H <= MU_LIST_Y + MU_LIST_H):
+        if i >= cast[int32](mu_base) and i < cast[int32](mu_base + mu_wn) and (clipped != 0 or (ry >= MU_LIST_Y and ry + MU_ROW_H <= MU_LIST_Y + MU_LIST_H)):
             y: int32 = y0 + ry
+            e: Ptr[uint8] = _ent(cast[uint32](i) - mu_base)
             if (i == mu_sel and focus != 0) or sb_pressed(x0 + 12, y, 296, MU_ROW_H) != 0:
                 op_rfill(x0 + 12, y + 2, 296, MU_ROW_H - 4, 8, MC_SURF)
-            mu_name(cast[uint32](i), &t[0], 48)
+            _ename(e, &t[0], 48)
             sb_ell(&t[0], 42)
             c: uint32 = MC_TXT
-            if i == mu_cur:
+            if mu_cur >= 0 and _ecmp(e, &mu_now[0]) == 0:
                 c = MC_PRI
                 op_icon(x0 + 20, y + 12, "music16", MC_PRI)
             op_text(x0 + 44, y + 14, &t[0], c)
@@ -655,43 +836,34 @@ def mu_sub(out: Ptr[uint8]):
     put_s(out, &o[0], &nm[0])
 
 
-# Play `path` (Files' tap on a sound file): the list becomes the sound
-# files of its folder and that one plays; a file the list cannot hold is
-# listed alone.  0, or -1.
+# Play `path` (Files' tap on a sound file, a sound file plumbed): the list
+# becomes the sound files of its folder and that one plays.  0, or -1 (no
+# such sound file there).
 def mu_open(path: Ptr[uint8]) -> int32:
     mu_stop()
     n: uint32 = slen(path)
     k: uint32 = n
     while k > 0 and path[k - 1] != 47:
         k = k - 1
-    mu_n = 0
-    mu_used = 0
-    mu_left = 0
-    if k > 1 and k < 64:
-        d: Array[64, uint8]
-        j: uint32 = 0
-        while j + 1 < k:
-            d[j] = path[j]
-            j = j + 1
-        d[j] = 0
-        _scan(&d[0])
-    i: uint32 = 0
-    while i < mu_n:
-        p: Ptr[uint8] = _path(i)
-        e: uint32 = 0
-        while p[e] != 0 and p[e] == path[e]:
-            e = e + 1
-        if p[e] == 0 and path[e] == 0:
-            return mu_play(cast[int32](i))
-        i = i + 1
-    if n + 1 > MU_PATH:
+    if k == 0 or k > 255:
         return -1
-    mu_n = 1
-    mu_off[0] = 0
-    mu_used = n + 1
-    q: Ptr[uint8] = _path(0)
-    i = 0
-    while i <= n:
-        q[i] = path[i]
-        i = i + 1
-    return mu_play(0)
+    mu_one = 1
+    j: uint32 = 0
+    while j + 1 < k:
+        mu_dir[j] = path[j]
+        j = j + 1
+    if k == 1:
+        mu_dir[0] = 47
+        j = 1
+    mu_dir[j] = 0
+    mu_wn = 0
+    mu_n = 0
+    if _pass(PS_FIND, cast[Ptr[uint8]](0), &mu_cand[0], 1, &path[k], n - k) == 0:
+        return -1
+    _ecopy(&mu_now[0], &mu_cand[0])
+    _pass(PS_BEFORE, &mu_now[0], &mu_cand[0], 0, cast[Ptr[uint8]](0), 0)
+    mu_n = mu_total
+    mu_cur = cast[int32](mu_below)
+    mu_sel = mu_cur
+    mu_shown = -1
+    return _play_now(0)

@@ -538,8 +538,24 @@ the card; the next file.)
   only the keys reached the others. A name longer than its place ends in
   "..." (in the head at 16 characters, in the list at 42).
 
-Not done: a previous button, seeking, shuffle, folders below `/sd/music`,
-more than 16 files.
+- **Every sound file** of the folders is in the list, however many (since
+  2026-12-16, emulator only; it listed 16 and left a seventeenth out
+  without a word). The list is in order of the names (case ignored; names
+  alike in their first 64 bytes: in the folder's own order). flick does
+  not hold it: it holds a window of eight entries around the rows shown
+  (each the first 64 bytes of the name, the folder and the place in the
+  folder's listing: 536 bytes), and reads the folders again for the
+  entries after or before one it has when the rows shown leave the window
+  (every fourth or fifth row scrolled; a jump of n rows takes n/8 such
+  readings). The file that plays is kept beside the window, the one after
+  it is found by one reading when it ends, and a file's whole name (255
+  bytes at most) is read from the folder when it is played. The memory is
+  what sixteen paths took: flick's block is the same 80 KB. A file plumbed
+  or tapped in Files makes its folder the list (any folder, a path of 255
+  bytes). Tested with 20 files in `/sd/music` and a folder of 40 played
+  through (`tests/imxrt/kitlists.sh`).
+
+Not done: a previous button, seeking, shuffle, folders below `/sd/music`.
 
 ## 6c. The Audiobooks app
 
@@ -580,7 +596,19 @@ with the place; the book opened there.)
   order ("2 Two" before "10 Ten", case ignored), or one file. One file
   with ID3 chapter frames (CHAP, which ffmpeg and audiobook tools write)
   has those chapters (their titles, their start times). Up to 12 books, 48
-  chapters each. The library lists each with its place ("Chapter 3 of 3 at
+  files (or 32 chapter marks) each; a name may be as long as the file
+  system lets it be, the names lie one after the other in 1000 bytes (the
+  books') and 3256 bytes (the open book's files). What has no room is not
+  listed and a notification says how many ("Audiobooks: 2 more books not
+  listed", "12 more files", "more chapters"): since 2026-12-16, emulator
+  only; until then a book whose name had 40 bytes or more and a file whose
+  name had 48 or more were left out without a word, as were a thirteenth
+  book, a forty-ninth file, a thirty-third chapter mark, whatever a
+  folder's listing had after its first 2 KB (1 KB for the library), and in
+  the resume file the places after its first 1900 bytes (it is written
+  and read a line at a time now, any length; a save that fails is said
+  once). Not done: more than 12 books or 48 files by reading the
+  listing as it is shown, as Music does. The library lists each with its place ("Chapter 3 of 3 at
   0:15, 2:00 in all") or "Not started"; tap one to open it.
 - **The place** (chapter and time) of every book is kept on the card in
   `/sd/books/RESUME0.TXT` and `RESUME1.TXT`, written in turn, each with a
@@ -724,7 +752,13 @@ without `-a` (since 2026-12-12); there is no switch to show them:
   is a copy and a remove).
 - **Keys**: up/down choose, Enter or right opens, backspace or left goes
   up, `m` the menu.
-- The listing holds 64 entries (and says how many more there are).
+- The listing holds 64 entries and 1216 bytes of names (and says how many
+  more there are). A name is whole (255 bytes; 63 were kept until
+  2026-12-16 and a longer name was shown cut, a name no file has); a path
+  is 127 bytes at most, and a folder or a file beyond that is refused with
+  "path too long" (delete, rename and copy said nothing then). The editor
+  refuses a path of more than 127 bytes too (it cut it, and Save wrote a
+  file of the cut name).
 - Since 2026-12-15: a name longer than the row ends in "..." (44
   characters); the date is the system zone's time, as the bar's clock and
   `ls -l` show it (it was UTC: 20:30 beside the bar's 14:30); back is a
@@ -833,7 +867,7 @@ grow into: tried, and left.)
 | since the phone's polish and the polish pass (both 2026-12-15) | the block is 80 KB at home and 96 KB with Files or the editor (section 6f has the arithmetic) |
 | `/bin/edit` | 1.2 KB of flash; a 10 KB block for the moment it runs |
 | icons (2 at 32 pixels, 12 at 16) | 2.9 KB of the kernel's flash |
-| kernel heap | nothing kept. Reading a folder takes the kernel's listing snapshot (8 KB) for a moment; `fs/hvfs.ad` now takes a quarter of that, down to 512 bytes, when the heap has no 8 KB piece (with the terminal open it has a few KB, in pieces), so folders list then too |
+| kernel heap | nothing kept. Reading a folder takes the kernel's listing window (8 KB; the handbook's section 17, "How large a directory may be") for a moment; `fs/hvfs.ad` takes a quarter of that, down to 512 bytes, when the heap has no 8 KB piece (with the terminal open it has a few KB, in pieces), so folders list then too |
 
 Files written to `/tmp` live in the kernel heap: with the terminal open a
 few KB there leave no room for a third process (section 8), so the test
@@ -1065,7 +1099,8 @@ and left a file with a longer one out of its list, and read only the first
 511 bytes of the folder's listing; the paths lie one after the other in
 the same memory now (976 bytes of paths), a name may have 255 bytes,
 sixteen files as before, and when the names do not fit a notification
-says that not all files are listed; flick's memory is what it was).
+says that not all files are listed; flick's memory is what it was. Later
+that day the sixteen went too: section 6b, "Every sound file").
 
 Looked at and left (proposals, with mock pictures, in the handoff of
 2026-12-15): every terminal started posts a notification. Two more of them

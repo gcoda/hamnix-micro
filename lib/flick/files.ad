@@ -362,7 +362,8 @@ def _list(keep: Ptr[uint8]):
         _fail("cannot list")
         return
     rb: Array[256, uint8]
-    nm: Array[64, uint8]
+    nm: Array[256, uint8]               # a whole name (2026-12-16: 63 bytes of it were kept, and a longer name was
+                                        # shown cut: a name no file has, so a tap on it found nothing)
     nn: uint32 = 0
     while 1 == 1:
         got: int64 = sys_read(fd, &rb[0], 256)
@@ -374,7 +375,7 @@ def _list(keep: Ptr[uint8]):
             if c == 10:
                 _add(&nm[0], nn)
                 nn = 0
-            elif nn < 63:
+            elif nn < 255:
                 nm[nn] = c
                 nn = nn + 1
             i = i + 1
@@ -437,6 +438,9 @@ def fx_open() -> int32:
 
 # The folder `path` shown (a directory plumbed to the port files).
 def fx_goto(path: Ptr[uint8]):
+    if slen(path) > 127:
+        _msg("path longer than 127 bytes: not shown", "", 1)    # (it was cut, and another folder shown)
+        return
     _cpy(&fx_path[0], path, 128)
     if fx_tmp != cast[Ptr[uint8]](0):
         _list(cast[Ptr[uint8]](0))
@@ -466,6 +470,9 @@ def fx_close():
 
 # Go to directory `path` (from outside: the editor's Save as, a test).
 def fx_go(path: Ptr[uint8]):
+    if slen(path) > 127:
+        _msg("path longer than 127 bytes: not shown", "", 1)    # (it was cut, and another folder shown)
+        return
     _cpy(&fx_path[0], path, 128)
     _list(cast[Ptr[uint8]](0))
 
@@ -616,6 +623,7 @@ def _delete(k: uint32):
     if _refuse_ro() != 0:
         return
     if _join(&fx_tmp[0], 192, &fx_path[0], fx_name(k)) == 0:
+        _msg("path too long", "", 1)
         return
     if sys_remove(&fx_tmp[0]) != 0:
         _fail("cannot delete")
@@ -667,6 +675,7 @@ def _name_done():
     elif fx_in_op == MI_RENAME and fx_ent >= 0:
         src: Array[128, uint8]
         if _join(&src[0], 128, &fx_path[0], fx_name(cast[uint32](fx_ent))) == 0:
+            _msg("path too long", "", 1)
             return
         if sys_rename(&src[0], &dst[0]) != 0:
             if fx_type(cast[uint32](fx_ent)) == T_DIR:
@@ -724,6 +733,7 @@ def _item(it: uint32):
     elif (it == MI_COPY or it == MI_CUT) and k >= 0:
         p: Array[128, uint8]
         if _join(&p[0], 128, &fx_path[0], fx_name(cast[uint32](k))) == 0:
+            _msg("path too long", "", 1)
             return
         kind: uint32 = CLIP_COPY
         if it == MI_CUT:

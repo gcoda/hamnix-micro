@@ -44,6 +44,7 @@ class Mp3Probe:
     artist: Array[48, uint8]
     album: Array[48, uint8]
     nchap: uint32
+    chap_more: uint32                # CHAP frames beyond the MP3_CHAPS kept (who shows the chapters says so)
     chap_ms: Array[32, uint32]
     chap_title: Array[1024, uint8]   # MP3_CHAPS x MP3_CHTXT
 
@@ -151,6 +152,8 @@ def _id3_frames(fd: int32, a: uint32, b: uint32, ver: uint32, p: Ptr[Mp3Probe], 
                 p[0].chap_title[k * MP3_CHTXT] = 0
                 p[0].nchap = k + 1
                 _id3_frames(fd, body + e + 17, body + sz, ver, p, cast[int32](k))
+        elif chap < 0 and _id(&h[0], "CHAP") != 0:
+            p[0].chap_more = p[0].chap_more + 1
         elif _id(&h[0], "TIT2") != 0 or (chap < 0 and (_id(&h[0], "TPE1") != 0 or _id(&h[0], "TALB") != 0)):
             n2: uint32 = sz
             if n2 > 200:
@@ -227,6 +230,7 @@ def mp3_probe(fd: int32, size: uint32, p: Ptr[Mp3Probe]) -> int32:
     p[0].artist[0] = 0
     p[0].album[0] = 0
     p[0].nchap = 0
+    p[0].chap_more = 0
     h: Array[10, uint8]
     if _pread(fd, 0, &h[0], 10) == 10 and h[0] == 73 and h[1] == 68 and h[2] == 51 and h[3] >= 3 and h[3] <= 4:
         tag: uint32 = _syncsafe(&h[6])

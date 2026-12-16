@@ -616,6 +616,14 @@ def ed_open(path: Ptr[uint8]) -> int32:
     if ed_on != 0 and ed_mod != 0:
         _msg("unsaved changes: save or close first", "", 1)
         return -2
+    pl: uint32 = 0
+    while path[pl] != 0:
+        pl = pl + 1
+    if pl > 127:
+        # (2026-12-16: the path was cut to the 127 bytes the editor keeps,
+        # and Save wrote a file of that cut name)
+        _msg("path longer than 127 bytes: not opened", "", 1)
+        return -1
     st: Array[128, uint8]
     size: uint32 = 0
     mode: uint32 = 0

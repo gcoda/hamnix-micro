@@ -325,6 +325,7 @@ def _wav_ms(buf: Ptr[uint8], n: int64) -> uint32:
 # md_pr.nchap is 0 for a WAV); 0 when it cannot tell.
 def md_probe(path: Ptr[uint8]) -> uint32:
     md_pr.nchap = 0
+    md_pr.chap_more = 0
     md_pr.title[0] = 0
     md_pr.artist[0] = 0
     fd: int32 = sys_open(cast[Ptr[char]](path))
