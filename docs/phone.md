@@ -79,6 +79,8 @@ files mounts it (`mount /srv/phone /phone`, after `mkdir /phone`); `phone`,
 | `/phone/sms/log` | every message, a line each, oldest first: `ID FLAG TIME NUMBER TEXT` | |
 | `/phone/sms/send` | | `to NUMBER`, a newline, the text: the message is queued and sent. One write is one message |
 | `/phone/sms/ctl` | | `read ID`, `seen NUMBER` (every unread message of that number is read), `delete ID`, `forget NUMBER` (every message of that number) |
+| `/phone/sms/threads` | the conversations, the newest first, 24 at most: `NUMBER UNREAD ID FLAG TIME TEXT`, the last four of its last message (TEXT its first 48 bytes) | |
+| `/phone/sms/thread` | where the messages of the number last written here begin in `sms/log`: a decimal number a line, the oldest first, the last 128 | a number: its conversation is looked up (section 5a) |
 | `/phone/at` | the answer to the last command written here, the modem's own lines | any AT command (120 characters): for the first days with a modem (`phone at 'AT+QNWINFO'`). The answer is there when the event `at` has come |
 
 **`/phone/ctl`**
@@ -89,6 +91,7 @@ files mounts it (`mount /srv/phone /phone`, after `mkdir /phone`); `phone`,
 | `answer` | takes the call that rings. With a call up and another waiting: ends the one and takes the other | `ATA`; `AT+CHLD=1` |
 | `hangup` | ends the call, or declines the one that rings. With another waiting, only the call that is up ends, and the other then rings as a call does | `AT+CHUP` (`ATH` if that is refused); `AT+CHLD=1<n>` |
 | `decline` | sends away the call that waits beside the call; without one, as `hangup` for a call that rings | `AT+CHLD=0` |
+| `seen` | the missed calls have been looked at: `missed` in the status is 0 again, and a line of the call log says when | |
 | `mute on\|off` | the microphone, at the modem | `AT+CMUT=1\|0` |
 | `speaker on\|off` | noted in `/phone/call`; with `audio on` also the modem's own switch (section 8) | vendor's |
 | `volume N` | how loud the other side is, 0 to 5, at the modem | `AT+CLVL=<n>` |
@@ -118,6 +121,7 @@ store ok               ok | full: the modem's own message store (a message that 
 profile Commercial-TMO_VoLTE   Quectel only: the carrier profile that is selected (- when none is)
 pcm 3,0,0,4,0,0,1,1    Quectel only: the digital audio interface, AT+QDAI?'s answer (section 7); - when the card has none
 unread 2               messages in the log that were not read
+missed 1               calls missed since `seen` was last written to ctl
 ```
 
 **`/phone/call`**
@@ -156,7 +160,9 @@ at                            the answer to the command written to /phone/at is 
 **The call log**, `/phone/log`: `TIME KIND NUMBER SECONDS`, TIME the second
 the call began (since 1970, ten digits; zeros while the system's clock is
 not set), KIND `out`, `in`, `missed` (the caller gave up) or `declined`
-(hung up here while it rang), SECONDS how long it was connected.
+(hung up here while it rang), SECONDS how long it was connected. A line
+whose KIND is `seen` (`1797266100 seen - 0`) is no call: the missed calls
+before it have been looked at.
 
 ```
 1797265812 out +15551234567 75
@@ -216,6 +222,8 @@ hamsh$ echo "exec: /bin/phoned"   >> /etc/services.d/phoned.svc
 hamsh$ echo "restart: on-failure" >> /etc/services.d/phoned.svc
 hamsh$ svc start phoned
 ```
+
+**As a service: section 3b.**
 
 **The modem's lines** (where the serial line has a ctl file: the
 Teensy's, section 3a). A modem that has stopped answering (`modem absent`:
@@ -325,6 +333,47 @@ and phoned's reader takes bytes as they come (the kit's whole test
 session: 4017 bytes in, the ring never fuller than 58). `overruns` and
 `dropped` on the board will say whether that holds; `/etc/phone.conf` can
 turn flow control on (section 3).
+
+## 3b. phoned as a service
+
+The boot shell has a definition of phoned built in, as it has flick's
+([`services.md`](services.md)):
+
+```
+name: phoned
+ns: init
+exec: /bin/phoned
+restart: on-failure
+backoff_ms: 2000
+backoff_max_ms: 60000
+description: the phone
+runlevel: 3 5
+enabled: yes
+```
+
+It is there only on a board whose `/bin` has phoned **and where a modem's
+line is configured: `/etc/phone.conf` exists, or the card's
+`/sd/etc/phone.conf`**. No such file: no service, nothing is started, and
+`svc status` does not list it. With the file, phoned is started when the
+boot shell enters runlevel 3 or 5 (at every boot), started again 2 s after
+it died (then 4, 8 ... 60 s if it keeps dying), and stays down after `svc
+stop phoned`. A file `/etc/services.d/phoned.svc` takes the built-in
+one's place.
+
+```
+hamsh$ mkdir /sd/etc ; echo 'device /dev/eia2' > /sd/etc/phone.conf    # once; an empty file would do
+hamsh$ svc start phoned          # or restart the board
+hamsh$ svc status phoned
+phoned  state=running  ns=init  pid=7  restart=on-failure  restarts=0  uptime=3s  exec=/bin/phoned  desc=the phone
+```
+
+A program that uses the phone finds a phoned that was started again by
+itself (`phone`, `sms`, flick: they mount `/srv/phone` anew when `/phone`
+answers no more); a shell that mounted `/phone` by hand mounts it again.
+The supervisor is the boot shell and looks after its services while it
+waits at its prompt ([`services.md`](services.md), "When the supervisor
+looks"): a phoned that dies while a program runs in the foreground at the
+console is started when that program ends.
 
 ## 4. The AT state machine
 
@@ -455,6 +504,58 @@ a long message's parts, and its answers differ by vendor.
   come), cell broadcast (dropped), a validity period (the network's
   default), the service centre's number (the SIM's), MMS and RCS.
 
+## 5a. A long log: the conversations, a conversation, the power cut
+
+`sms.log` is one file that only grows (a flag is the one byte that ever
+changes). Three things follow from that.
+
+**The conversations and one conversation are phoned's to find.** A program
+that wants the list of conversations does not read the log through: it
+reads `/phone/sms/threads`, which phoned makes by reading `sms.log` itself
+(512 bytes a read of the card, no 9P message a piece): each number's last
+message and its count of unread ones, the 24 that spoke last, the newest
+first. A conversation's messages are found the same way: the number is
+written to `/phone/sms/thread`, and what is read back is where each of its
+messages begins in `/phone/sms/log` (the last 128); the reader takes the
+six or eight it shows from the log at those places, and others when the
+user moves back. Nothing is kept between two readings: no index file that
+could disagree with the log, no table that grows with it (2.4 KB for the
+conversations' text, 0.5 KB for the places).
+
+Measured in the emulator (QEMU, the card a RAM disk; the board's own
+clock), a log of **1000 messages** of 40 numbers, 111 KB:
+
+| | |
+|--|--|
+| phoned starts (it reads the log through once: the next ID, the unread count, what still waits to be sent) | 0.2 to 0.3 s |
+| a program reads the whole log through 9P (what Messages did until 2026-12-15) | 590 to 780 ms |
+| ... `/phone/sms/threads` | 175 to 195 ms |
+| ... one conversation: its places, and eight of its messages | 100 to 130 ms |
+
+On the Teensy the card is slower than a RAM disk and the processor
+faster: to be measured there (`time cat /phone/sms/threads > /dev/null`).
+While phoned reads the log it does nothing else (a third of a second at
+most here); what the modem says meanwhile waits in the serial line's ring.
+
+**The power may go at any moment.** A message's line is written with one
+`write` and the file closed; the modem's copy is removed only after that.
+A line the power cut short is found at the next start (the log's last line
+has no end): it gets its end and the flag `d`, and the message, which the
+modem still has, is taken again. So a message is in the log whole, or in
+the modem, or both (then it appears twice), never in neither. Tested: 40
+messages arriving, the emulator stopped dead when 30, 17 and 5 of them
+were still the modem's, each time a new emulator with the card as it was:
+every whole line of the log on the card is a message's line, and at the
+end all 120 are there (`tests/phone/biglog_test.py`). Where the card's own
+file system is mounted (`/n/card`, hmfs: a file's new content is there
+after its close or not at all), the stores are kept there by themselves
+(section 3, `store`).
+
+**The card full, or gone.** A message that cannot be written stays in the
+modem and is taken again half a minute later; `store full` in the status
+says when the modem's own store has filled meanwhile (Quectel's `+QIND:
+"smsfull"`), and the network keeps what the modem cannot take.
+
 ## 6. Flick
 
 `lib/flick/phone.ad`, `lib/flick/msgs.ad`; [`flick-micro.md`](flick-micro.md)
@@ -463,21 +564,72 @@ section 6e has the layout and the pictures. Both are files' users: they read
 `/phone/ctl`, `/phone/sms/send` and `/phone/sms/ctl`.
 
 - **Phone**: a keypad (a number is typed and dialled), the recent calls
-  (a tap puts the number on the keypad), and while a call is up the call:
-  the number, the time, Mute, Keys (DTMF), Speaker, and the red button.
+  (the last 32, seven on the screen, a flick moves them; a tap puts the
+  number on the keypad), and while a call is up the call: the name or
+  number, the time, Mute, Keys (DTMF), Speaker, and the red button. An
+  **Airplane** button beside the signal (`airplane on|off`). **Name** beside
+  a typed number gives it a name (in Messages, which has the keyboard).
 - **A call that comes in** takes the screen from whatever is on it (the
-  screen is turned on if it was off): the number, Answer, Decline. flick
-  reads `/phone/call` five times a second, so the screen is up 0.2 s after
-  phoned knows of the call (a second with the screen off). It **rings**: a
-  burst of four notes every two seconds through `/dev/audio`, which mixes
-  it over Music or a book ([`audio.md`](audio.md) A.11).
+  screen is turned on if it was off): the name or number, Answer, Decline.
+  flick reads `/phone/call` five times a second, so the screen is up 0.2 s
+  after phoned knows of the call (a second with the screen off). It
+  **rings**: a burst of four notes every two seconds through `/dev/audio`,
+  which mixes it over Music or a book ([`audio.md`](audio.md) A.11).
+- **A second call while one is up** takes the screen the same way: "Call
+  waiting", the caller, whom the call is with, **Decline** and **End +
+  answer** (the call that is up is ended and the other taken: this side
+  holds none).
+- **A call behind another screen.** Closing the Phone app, or going home,
+  does not end a call, and the call's own screen says so. While a call is
+  up and anything else is in front, the **whole status bar is green**:
+  `Call  Ada  0:42  - tap to return`; a tap on it brings the call's screen
+  back.
 - **Messages**: the conversations, the newest first, with their unread
-  counts; a conversation as bubbles with the line being written under it
-  (the on-screen keyboard is up); New, for a number typed.
+  counts, eight on the screen and a flick for the rest (from
+  `/phone/sms/threads`); a conversation as bubbles, a flick down for
+  older ones (their places from `/phone/sms/thread`); the text being
+  written on up to three rows, with what it takes beside it (`152/160  1
+  SMS`, `170/306  2 SMS`: the device's own plan of the message, section
+  5), 459 characters at most; New, for a number typed.
+- **Names** (section 6a): wherever a number is a contact, its name is
+  shown, the number under it: the call's screen, the incoming call, Recent,
+  the conversations, a conversation's head, the notification of a message
+  or a missed call.
+- **Counts on the tiles**: messages not read on Messages, calls missed
+  since Recent was last looked at on Phone (`unread`, `missed` of
+  `/phone/status`).
+- **Text is UTF-8 from end to end.** `/dev/draw` draws ASCII, Latin-1
+  (U+00A0 to U+00FF) and the dashes, curly quotes, bullet, ellipsis, euro
+  and trade mark signs with the panel font's own glyphs (misc-fixed 6x13
+  has them; 107 glyphs more, 1.6 KB of flash); **any other character, an
+  emoji, is a hollow box**, one cell wide, not a `?` a byte; joiners and
+  variation selectors take no room. The log keeps every message whole
+  whatever the screen can show.
 - **A message that arrives** is a notification with the chime, through the
   plumber's `notify` port as any program's ([`handbook.md`](handbook.md)
-  12b): phoned sends `notify NUMBER: the text's beginning`. A missed call
-  and the network's answer to a USSD code are notifications too.
+  12b): phoned sends `notify NAME-OR-NUMBER: the text's beginning`. A
+  missed call and the network's answer to a USSD code are notifications
+  too.
+
+## 6a. Contacts
+
+`/home/phone/contacts`, a plain text file, a line a contact:
+
+```
++15551234567 Ada Lovelace
+5550100 The office
+```
+
+the number, a blank, the name (the rest of the line, UTF-8). Any editor
+changes it. In flick: the pencil in a conversation's head (Messages) asks
+for a name for that number, changes it, or with an empty line takes it
+away; **Name** beside a number typed on the Phone app's keypad leads
+there. Two numbers are the same when their digits are, or when both have
+ten digits or more and their last ten are the same (`+15551234567` is
+`5551234567`). The file is read whole (2 KB, about 80 contacts; a longer
+one is read that far and not written by the apps) by whoever needs a
+name: flick, and phoned for its notifications (`lib/phone/contacts.ad`).
+`/phone/log` and `/phone/sms/log` hold numbers only.
 
 ## 7. Call audio: the design (not built)
 
@@ -655,9 +807,10 @@ from the device's, from the same specifications.
 |--|--|--|
 | `tests/phone/smspdu.py` | `make test` | the PC's codec: known PDUs, packing, round trips of every kind of text (36 checks) |
 | `tests/phone/host_test.py` | `make test` | `lib/phone` compiled for the PC (`tests/phone/host.sh`), the modem at its other end, in a time of the test's own. The codec: known PDUs, and 317 texts encoded and decoded by both sides, byte for byte. 88 checks of scenarios on the generic modem: calls both ways and every way they end, messages (alphabets, parts in any order, a part that never comes, `+CMT`, a full store at the start, a message that cannot be kept), garbage, a lost command, a slow modem, answers a byte at a time, a restart in a call and a silent one, no modem, no SIM, a PIN, no service, roaming, power off and on, both vendors. **On each of the three personalities** (31 checks each): a call out with the list asked for at the modem's reports and every 10 s (Quectel: 4 to 10 times in 35 s) or every second (the others), calls in answered, missed and declined, messages of every kind, the network's time, a restart in a call, the SIM out and in, service lost and found within 5 s, airplane mode, a raw command. **A second call** on two of them (11 each): declined, taken, the first hung up, the caller giving up. **The EG25-G's own** (31): the port of unsolicited lines, nothing asked for 280 s and one round at 300, a signal change with no command, `+CREG: 0` with `+CEREG: 1`, the data connection in the list, a restart's lines and the set-up made once more after `SMS DONE`, VoLTE and the carrier profile across restarts, the SIM's own report, the store full and emptied, power down with and without `POWERED DOWN`, no time from the network yet. **1000 fuzzed runs** on a personality drawn each time: noise and unsolicited lines between the lines of every answer, lost commands and restarts at random, calls and messages both ways; afterwards every message that came is there once and whole, every message sent went out once or was said to have failed, no call is left and the status is the modem's |
-| `tests/phone/phone_test.py` | `make test` (the generic modem), `make test-m4` (**the EG25-G**) | phoned in the system, the modem on `/dev/eia2`: the files, `phone` and `sms`, the clock set from the network's time, `phone at`, calls, a second call declined, airplane mode, messages, events, marking and deleting, phoned killed and started again (a queued message is sent), the modem restarting, a restart of the whole system with the card kept (47 checks) |
+| `tests/phone/phone_test.py` | `make test` (the generic modem), `make test-m4` (**the EG25-G**) | phoned in the system, the modem on `/dev/eia2`: the files, `phone` and `sms`, the clock set from the network's time, `phone at`, calls, the missed count and `seen`, a second call declined, airplane mode, messages, events, marking and deleting, phoned killed and started again (a queued message is sent), the modem restarting, a restart of the whole system with the card kept (48 checks) |
+| `tests/phone/biglog_test.py` | `make test`, `make test-m4` | section 5a: phoned on a log of 1000 messages (the conversations, a conversation's places, how long each takes against reading the whole log), and the emulator stopped dead three times while 40 messages are being taken from the modem (10 checks) |
 | `tests/imxrt/drvtest.sh` (`test_eia`) | `make test-teensy` | the Teensy's line driver against the LPUART's register model: start, receive, an overrun of the FIFO, a full ring, RTS at three quarters and a half, the transmit ring and its interrupt, CTS away and back, another baud rate (15 checks) |
-| `tests/imxrt/kitphone.sh` | `make test-teensy` | **on the Teensy's line driver**: `/dev/eia2` is `drivers/tty/lpuart_eia.ad` over the LPUART model, whose wire is an emulated UART with the emulated modem (as an EG25-G) behind it; the reset line and DTR reach the modem (`modem.py --lines`). The Teensy's image with flick: dial from the Phone app, the screen of a call that comes in, answer, hang up, a message that arrives shown in Messages with its notification, a message written on the on-screen keyboard received by the modem; the ring's sound |
+| `tests/imxrt/kitphone.sh` | `make test-teensy` | **on the Teensy's line driver, phoned started by the boot shell** (the card has `etc/phone.conf`: `poll 20`, `sleep on`): `/dev/eia2` is `drivers/tty/lpuart_eia.ad` over the LPUART model, whose wire is an emulated UART with the emulated modem (as an EG25-G) behind it; the reset line, the supply and DTR reach the modem (`modem.py --lines`). The Teensy's image with flick, by touch (126 checks): dial from the Phone app, the screen of a call that comes in, answer, hang up, a message that arrives shown in Messages with its notification, a message written on the on-screen keyboard received by the modem, the ring's sound; a name given to a number and shown everywhere; a text of two rows and its count; accents and a box for an emoji; a conversation and a list longer than the screen, flicked; the tiles' counts; the green bar of a call behind the home screen and the tap that returns; a second call declined; airplane mode; the modem hung (its reset line pulsed), powered off and on (its supply switched), asleep between questions (DTR; no byte lost); phoned killed and started again by the boot shell, flick finding it |
 
 The fuzzed runs found what the scenarios did not: an answer that comes
 after its command was given up was taken for the next command's (a whole
@@ -667,8 +820,7 @@ the message store reused before its clearing was confirmed.
 
 ## 10. What is left
 
-- **The modem's line on the board**: built and model-tested (section 3a),
-  never run with a modem.
+- **Everything on the board with the modem**: section 13.
 - **RI as a wake-up source** for the tablet's own sleep
   ([`power.md`](power.md)): the line is read (`ri` in `/dev/eia2ctl`), no
   interrupt is taken from it yet.
@@ -702,15 +854,25 @@ the message store reused before its clearing was confirmed.
   more often than every 5 s; nothing asked while it is off. The antenna
   connector is the card's third (GNSS); an active antenna needs the
   module's bias, another setting to find.
-- **flick**: contacts (names for numbers), scrolling a long conversation
-  and the list of calls, the call that waits (phoned has it: `waiting`,
-  `decline`), airplane mode, conference calls and holding a call, the ring
-  silenced by a key, a ring tone from a file.
+- **flick**: lists that follow the finger while it moves (they move when
+  it lifts: a flick, not a drag), conference calls and holding a call, the
+  ring silenced by a key, a ring tone from a file, a softer sound for a
+  call that waits (it rings as a call does), a contacts list of its own
+  (names are given from a conversation or the keypad; the file is plain
+  text), a draft kept when Messages is left.
+- **A modem that restarts is set up twice** where its SMS commands were
+  refused the first time (section 4): `modem starting` shows for a second
+  or two more, and a call is refused in that time.
+- **A service is looked after while the boot shell is at its prompt**: a
+  phoned that died is started again 2 s later at the earliest, and after
+  the foreground program at the console has ended at the latest
+  (section 3b).
 - **VoLTE's state by itself.** No unsolicited line for the IMS
   registration is in Quectel's manual: `volte` is asked every round.
-- **A large message log** is read through by Messages each time it is
-  opened (section 6); an index in phoned (the conversations, and where each
-  one's last messages are) is the answer when that is slow.
+- **A log beyond some thousands of messages**: phoned reads it through for
+  the conversations and for a conversation (section 5a: a third of a
+  second for 1000 in the emulator). Past that the answer is a second file
+  of places written beside the log, not more reading.
 
 ## 11. What it costs
 
@@ -721,13 +883,15 @@ clock and the modem's lines in it:
 
 | | Flash | RAM while it runs |
 |--|--|--|
-| `phoned` | 55.5 KB (43.0 KB on 2026-12-14) | 24 KB of program memory (16.6 KB of buffers and tables, of which the settings file's text 0.5 KB, the answer to `/phone/at` 0.8 KB, the list of calls and the second call 0.3 KB; a 4 KB stack) and **15 KB of the kernel heap** (its process and its reader thread, each with a kernel stack; the 9P connection and the mount) |
+| `phoned` | 59.5 KB (43.0 KB on 2026-12-14) | 28 KB of program memory (24.0 KB of buffers and tables, of which the conversations' text 2.4 KB and a conversation's places 1.9 KB, the contacts file 2.1 KB, the settings file's text 0.5 KB, the answer to `/phone/at` 0.8 KB; a 4 KB stack) and **15 KB of the kernel heap** (its process and its reader thread, each with a kernel stack; the 9P connection and the mount) |
 | `phone`, `sms` | 3.1 KB, 3.7 KB | while they run |
-| flick: Phone, Messages, the ring | 16.7 KB (its code 115,530 -> 132,268 bytes) | 4.0 KB of its data (the tables of 8 conversations, 6 messages, 7 calls); one more open file (`/phone/call`) |
+| flick: Phone, Messages, the ring | 26.3 KB (its code 115,530 -> 141,784 bytes; 16.7 KB of it on 2026-12-14) | 15.1 KB of its data (24 conversations, eight messages of 600 bytes, 32 calls, the contacts file, the text being written; 4.0 KB on 2026-12-14); one more open file (`/phone/call`) |
 | six icons | 2.9 KB in the kernel's flash | |
 
-The image grows by 69 KB (2,224,116 -> 2,293,188 bytes of the 8 MB), and a
-board without a modem pays that and nothing else. The 15 KB of kernel heap
+The image grew by 69 KB on 2026-12-14 (2,224,116 -> 2,293,188 bytes of
+the 8 MB) and is 2,331,700 bytes on 2026-12-15 (39 KB more: the line's
+driver 8.6, phoned 16.5, flick 9.5, the glyphs 1.6, `phone` 0.4); a board
+without a modem pays that and nothing else. The 15 KB of kernel heap
 are a tenth of what the Teensy has (160 KB): 6 KB of it is the reader
 thread, which a read of the serial line that does not wait would save. On
 the QEMU boards, which copy programs into RAM, phoned's block is 64 KB.

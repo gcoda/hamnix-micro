@@ -39,6 +39,7 @@ pd_total: uint32 = 0
 pd_seq: uint32 = 0
 pd_bin: Array[184, uint8]
 pl_ucs2: uint32 = 0
+pl_units: uint32 = 0                # pdu_plan: what the text takes (septets, or UTF-16 units)
 pdu_tpdu_len: uint32 = 0
 
 # TS 23.038 6.2.1: the default alphabet (0x1B is the escape to the extension table)
@@ -435,6 +436,7 @@ def pdu_plan(text: Ptr[uint8], n: uint32) -> int32:
             parts = parts + 1
             used = 0
         used = used + u
+    pl_units = total
     if total <= one:
         return 1
     if parts > 255:

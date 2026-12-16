@@ -155,6 +155,12 @@ hamsh$ init default 5            # this board boots to 5 from now on (below)
   console's text. `on-failure`: a flick that dies or is killed is started
   again after 1 s (then 2, 4 ... 30 s if it keeps dying within a minute);
   one stopped by `svc stop` or by leaving level 5 stays down.
+* **phoned's definition** (2026-12-15) is built in the same way, on a
+  board whose `/bin` has phoned and only where a modem's line is
+  configured: `/etc/phone.conf` or the card's `/sd/etc/phone.conf` exists
+  ([`phone.md`](phone.md) 3b). Runlevels 3 and 5, `restart: on-failure`,
+  2 s then up to 60 s between tries. Without that file there is no such
+  service.
 * **When the supervisor looks.** Only while the boot shell waits at its
   prompt (and between the commands of a typed line it does not). While a
   foreground program runs there (`vi`, a long `sleep`, a nested shell)

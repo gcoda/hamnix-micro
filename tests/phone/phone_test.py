@@ -43,7 +43,7 @@ PROFILE = os.environ.get("PHONE_TEST_PROFILE") or ("generic" if len(sys.argv) < 
 Q = PROFILE == "quectel"
 # /phone/status with nothing going on
 STATUS = ["modem ready", "model Quectel, EG25" if Q else "model Emulated Modem, HM-AT1", "sim ready", "reg home", "operator T-Mobile", "signal 4 -73 dBm", "volte yes" if Q else "volte unknown",
-          "battery 87 3950 mV", "airplane off", "store ok"] + (["profile Commercial-TMO_VoLTE", "pcm 3,0,0,4,0,0,1,1"] if Q else []) + ["unread 0"]
+          "battery 87 3950 mV", "airplane off", "store ok"] + (["profile Commercial-TMO_VoLTE", "pcm 3,0,0,4,0,0,1,1"] if Q else []) + ["unread 0", "missed 0"]
 fails = 0
 
 
@@ -126,8 +126,8 @@ def main():
     check(o[-len(STATUS):] == STATUS, "phoned started, /srv/phone mounted at /phone: /phone/status is %r" % o[-len(STATUS):])
     o = sh("ls -l /phone /phone/sms")
     want = ["/phone:", "-rw-rw-rw- phone 0\tctl", "-r--r--r-- phone 0\tstatus", "-r--r--r-- phone 0\tcall", "-r--r--r-- phone 0\tevent", "-r--r--r-- phone 0\tlog",
-            "dr-xr-xr-x phone 0\tsms", "-rw-rw-rw- phone 0\tat", "/phone/sms:", "--w--w--w- phone 0\tctl", "-r--r--r-- phone 0\tlog", "--w--w--w- phone 0\tsend"]
-    check(o == want, "ls -l /phone /phone/sms: ctl, status, call, event, log, at, sms/ctl, sms/log, sms/send (%r)" % o)
+            "dr-xr-xr-x phone 0\tsms", "-rw-rw-rw- phone 0\tat", "/phone/sms:", "--w--w--w- phone 0\tctl", "-r--r--r-- phone 0\tlog", "--w--w--w- phone 0\tsend", "-r--r--r-- phone 0\tthreads", "-rw-rw-rw- phone 0\tthread"]
+    check(o == want, "ls -l /phone /phone/sms: ctl, status, call, event, log, at, sms/ctl, sms/log, sms/send, sms/threads, sms/thread (%r)" % o)
     o = sh("phone ; cat /phone/call ; cat /phone/ctl")
     n = len(STATUS)
     check(o[:n] == STATUS and o[n] == "state idle" and o[n + 1] == "state idle" and o[n + 2].startswith("dial N | answer | hangup | decline") and "airplane on|off" in o[n + 2],
@@ -220,6 +220,9 @@ def main():
     lg = [l.split(" ") for l in o[2:]]
     check([l[1:3] for l in lg] == [["out", "+15551234567"], ["in", "+15557654321"], ["missed", "+15550002222"], ["declined", "+15550003333"]] and int(lg[1][3]) >= 2 and all(re.match(r"^17972\d{5}$", l[0]) for l in lg),
           "the call log: out, in (with its seconds), missed, declined (%r)" % [" ".join(l[1:]) for l in lg])
+    o = sh("grep missed /phone/status ; echo seen > /phone/ctl ; grep missed /phone/status ; phone log | tail -1")
+    check(o[0] == "missed 1" and o[1] == "missed 0" and re.match(r"^\d{10} seen - 0$", o[2] if len(o) > 2 else ""),
+          "/phone/status: missed 1; `seen` written to /phone/ctl: missed 0, and a line of the call log says when (%r)" % o)
     # a second call while one is up: it waits; decline sends it away
     sh("phone dial 5550111")
     until("cat /phone/call", lambda o: "state dialing" in o)

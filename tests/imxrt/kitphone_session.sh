@@ -34,8 +34,19 @@ ktype() {
     done
 }
 
-sh 'phoned -p 3000 &'
-sh 'mkdir /phone; sleep 3; mount /srv/phone /phone; echo kp-status; cat /phone/status'
+# the n-th line of the modem's log that matches $1 (waited for, 60 s)
+mlogn() { local i=0; while [ "$(grep -c -- "$1" $B/modem.log 2>/dev/null)" -lt "$2" ]; do i=$((i+1)); [ $i -gt 600 ] && { bad "the modem never logged /$1/ $2 times"; return 1; }; sleep 0.1; done; }
+# /phone/status has the line $1 (asked of the shell until it does, 60 s)
+statis() { local i=0; while :; do sh "echo ss-$i; cat /phone/status"; sed 's/\r//g' $B/shell.out | awk -v m="ss-$i" '$0 == m { on = 1; next } on && /^mark-/ { exit } on' | grep -q "^$1\$" && return 0; i=$((i+1)); [ $i -gt 120 ] && { bad "/phone/status never said $1"; return 1; }; sleep 0.3; done; }
+
+# the modem is set up and registered, and stays so for 3 s (a module that
+# restarted is set up twice: once more after its SMS DONE)
+settled() { statis 'reg home'; sleep 3; statis 'reg home'; statis 'modem ready'; }
+
+# phoned was started by the boot shell: the card has etc/phone.conf (kitsys.sh)
+sh 'mkdir /phone; mount /srv/phone /phone; echo kp-svc; svc status phoned'
+statis 'volte yes'
+sh 'echo kp-status; cat /phone/status'
 sh 'flick -d 0 -o 0 &'
 sh 'sleep 2'
 frame kp-home
@@ -136,13 +147,129 @@ frame kp-msgs2
 touch_ tap 272 43                       # New
 sh 'sleep 1'
 frame kp-new
+# ---- contacts: a name for the conversation's number (Messages has the keyboard)
+touch_ tap 26 41                        # back to the conversations
+touch_ tap 160 92                       # the conversation
+sh 'sleep 1'
+touch_ tap 250 41                       # the pencil: its name
+ktype 'ada'
+frame kp-naming
+touch_ tap 285 262                      # done (Send's place)
+sh 'sleep 1; echo kp-contacts; cat /home/phone/contacts'
+frame kp-named
+# ---- a longer text: what it takes
+ktype 'the quick brown fox jumps over the lazy dog and runs on and on'
+frame kp-long
+touch_ tap 285 262                      # Send
+mlog '^sent +15551112222 the quick brown fox'
+# ---- UTF-8: accents drawn, a box for what the font has not
+modem 'sms +15551112222 caf\u00e9 d\u00e9j\u00e0 vu \U0001F600 ok'
+sh 'sleep 5'
+frame kp-utf8
+# ---- a conversation longer than the screen: a flick down shows older messages
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do modem "sms +15551112222 number $i"; sleep 0.4; done
+sh 'sleep 8; echo kp-count; grep -c . /phone/sms/log'
+frame kp-many
+touch_ swipe 160 100 160 220 6 20
+sh 'sleep 1'
+frame kp-older
+# ---- more conversations than the screen has rows: a flick up moves the list
+touch_ tap 26 41
+for i in 1 2 3 4 5 6 7 8 9; do modem "sms +1555000010$i hello $i"; sleep 0.4; done
+sh 'sleep 8'
+frame kp-list
+touch_ swipe 160 400 160 150 6 20
+sh 'sleep 1'
+frame kp-list2
+# ---- the tiles' counts: messages not read, calls missed; the caller's name
+touch_ swipe 160 478 160 200 8 20       # home
+sh 'sleep 1.5; echo kp-unread; grep unread /phone/status'
+frame kp-badge
+modem ring +15551112222
+callis ringing
+sh 'sleep 1.5'
+frame kp-ring-name
+modem remote hangup
+callis idle
+sh 'sleep 2'
+frame kp-badge2
+touch_ tap 266 276                      # Phone
+touch_ tap 236 65                       # Recent: the missed calls are seen
+sh 'sleep 1.5; echo kp-seen2; grep missed /phone/status; cat /phone/log; echo kp-seen2-end'
+frame kp-recent2
+# ---- a call behind another screen: the bar says so, and a tap on it returns
+touch_ tap 84 65                        # Keypad
+for d in 1 2 3 4 5 6 7 8; do touch_ tap 256 420; done   # (what was typed before: off)
+for d in 5 5 5 0 1 7 7; do pkey $d; done
+touch_ tap 160 420
+callis dialing
+modem remote answer
+callis active
+touch_ swipe 160 478 160 200 8 20       # home
+sh 'sleep 1.5'
+frame kp-bar
+touch_ tap 160 8                        # the bar
+sh 'sleep 1'
+frame kp-bar2
+# ---- a second call while one is up: it waits; Decline sends it away
+modem ring +15558887777
+sh 'sleep 3'
+frame kp-waiting
+touch_ tap 88 402                       # Decline
+mlog '^chld 0$'
+sh 'sleep 2; echo kp-waitlog; cat /phone/log; echo kp-waitlog-end'
+frame kp-waiting2
+touch_ tap 160 420                      # the red button
+callis idle
+# ---- airplane mode, from the Phone app
+sh 'sleep 1'
+touch_ tap 218 34
+mlog '^cmd AT+CFUN=4$'
+sh 'sleep 2; echo kp-air; grep -e airplane -e reg /phone/status'
+frame kp-air
+touch_ tap 218 34
+settled
 # ---- the line: the Teensy's LPUART driver on the model (drivers/tty/lpuart_eia.ad)
 sh 'echo kp-line; cat /dev/eia2ctl; cat /dev/model/eia'
 sh 'echo reset > /dev/eia2ctl'          # the modem's reset line, pulsed: it restarts, phoned sets it up again
 mlog '^line reset$'
-sh 'sleep 8; echo kp-reset; cat /phone/status; cat /dev/model/eia; cat /dev/eia2ctl'
-sh 'echo flow on > /dev/eia2ctl; echo dtr off > /dev/eia2ctl; echo kp-flow; cat /dev/eia2ctl; phone; echo dtr on > /dev/eia2ctl; echo flow off > /dev/eia2ctl'
-mlog '^line dtr 1$'
+settled
+sh 'echo kp-reset; cat /phone/status; cat /dev/model/eia; cat /dev/eia2ctl'
+sh 'echo flow on > /dev/eia2ctl; echo kp-flow; cat /dev/eia2ctl; phone at AT+CSQ; echo flow off > /dev/eia2ctl'
+# ---- the modem stops answering: phoned pulses its reset line
+modem hang
+sh 'phone at AT'
+mlogn '^line reset$' 2
+settled
+sh 'echo kp-hang; cat /phone/status; cat /dev/model/eia'
+# ---- power off: the module powers down, then its supply goes; and on again
+sh 'phone power off'
+mlog '^poweroff$'
+mlog '^line power 0$'
+sh 'echo kp-off; cat /phone/status; cat /dev/model/eia'
+sh 'phone power on'
+mlog '^line power 1$'
+settled
+sh 'echo kp-on; cat /phone/status; cat /dev/model/eia'
+# ---- phoned dies: the boot shell starts it again, and flick finds it again
+kpid="$(sed 's/\r//g' $B/shell.out | sed -n 's/^phoned  state=running .* pid=\([0-9]*\) .*/\1/p' | tail -1)"
+sh "kill ${kpid:-0}"
+sleep 6                                 # (the PC's time: the boot shell looks after its services while it waits at its prompt)
+sh 'echo kp-again0; svc status phoned'
+sleep 6
+sh 'echo kp-again; svc status phoned'
+sh 'mount /srv/phone /phone; cat /phone/status'
+settled
+touch_ swipe 160 478 160 200 8 20       # home
+touch_ tap 266 276                      # Phone
+sh 'sleep 3'
+frame kp-again
+modem ring +15550009999
+callis ringing
+sh 'sleep 1'
+frame kp-ring3
+touch_ tap 88 402                       # Decline
+callis idle
 # ---- what it costs
 sh 'echo kp-blocks; cat /proc/blocks; echo kp-ps; ps; echo kp-mem; cat /proc/meminfo'
 sh 'echo kp-end'

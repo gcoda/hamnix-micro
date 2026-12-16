@@ -1,0 +1,186 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the phone's contacts (docs/phone.md 6a): the plain text
+# file /home/phone/contacts, a line a contact,
+#
+#     +15551234567 Ada Lovelace
+#
+# the number, a blank, the name (the rest of the line, UTF-8).  Edited with
+# any editor, or from flick's Messages and Phone.
+#
+#   ct_load()                    the file read (again): before the first ct_find,
+#                                and when it may have changed
+#   ct_find(number, out, cap)    the name of a number: 1 when it has one
+#   ct_put(number, name)         a contact added or renamed; an empty name
+#                                takes it out.  0, or -1 (the file cannot be
+#                                written, or is full)
+#
+# Two numbers are the same when their digits are, or when both have ten
+# digits or more and their last ten are the same: "+15551234567" is
+# "5551234567" and "(555) 123-4567".  The whole file is held while it is
+# used: CT_CAP bytes, about 80 contacts; a longer file is read as far as
+# that and never written (ct_put refuses).
+
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_mkdir(path: Ptr[uint8]) -> int32
+extern def sys_remove(path: Ptr[uint8]) -> int32
+
+CT_CAP: uint32 = 2048
+ct_buf: Array[2112, uint8]          # the file, and room for one more line
+ct_n: uint32 = 0
+ct_full: uint32 = 0                 # the file is longer than is held
+
+
+def ct_load():
+    ct_n = 0
+    ct_full = 0
+    fd: int32 = sys_open_mode("/home/phone/contacts", 0)
+    if fd < 0:
+        return
+    while ct_n < CT_CAP:
+        r: int64 = sys_read(fd, &ct_buf[ct_n], cast[uint64](CT_CAP - ct_n))
+        if r <= 0:
+            break
+        ct_n = ct_n + cast[uint32](r)
+    if ct_n >= CT_CAP:
+        ct_full = 1
+        while ct_n > 0 and ct_buf[ct_n - 1] != 10:
+            ct_n = ct_n - 1                 # whole lines only
+    sys_close(fd)
+    ct_buf[ct_n] = 0
+
+
+# The last ten digits of a number (fewer when it has fewer) into d: how many
+# digits it has in all.
+def _digits(s: Ptr[uint8], d: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    i: uint32 = 0
+    while s[i] != 0 and s[i] != 32 and s[i] != 10:
+        if (s[i] >= 48 and s[i] <= 57) or s[i] == 42 or s[i] == 35:
+            if n >= 10:
+                k: uint32 = 1
+                while k < 10:
+                    d[k - 1] = d[k]
+                    k = k + 1
+                d[9] = s[i]
+            else:
+                d[n] = s[i]
+            n = n + 1
+        i = i + 1
+    return n
+
+
+def _same(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
+    da: Array[10, uint8]
+    db: Array[10, uint8]
+    na: uint32 = _digits(a, &da[0])
+    nb: uint32 = _digits(b, &db[0])
+    if na == 0 or nb == 0:
+        return 0
+    if na != nb and (na < 10 or nb < 10):
+        return 0
+    m: uint32 = na
+    if m > 10:
+        m = 10
+    i: uint32 = 0
+    while i < m:
+        if da[i] != db[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+# Where the line of `number` begins in ct_buf, or -1.
+def _line_of(number: Ptr[uint8]) -> int32:
+    i: uint32 = 0
+    while i < ct_n:
+        if _same(&ct_buf[i], number) != 0:
+            return cast[int32](i)
+        while i < ct_n and ct_buf[i] != 10:
+            i = i + 1
+        i = i + 1
+    return -1
+
+
+def ct_find(number: Ptr[uint8], out: Ptr[uint8], cap: uint32) -> uint32:
+    out[0] = 0
+    l: int32 = _line_of(number)
+    if l < 0:
+        return 0
+    i: uint32 = cast[uint32](l)
+    while i < ct_n and ct_buf[i] != 32 and ct_buf[i] != 10:
+        i = i + 1
+    while i < ct_n and ct_buf[i] == 32:
+        i = i + 1
+    o: uint32 = 0
+    while i < ct_n and ct_buf[i] != 10 and ct_buf[i] != 13 and o + 1 < cap:
+        out[o] = ct_buf[i]
+        o = o + 1
+        i = i + 1
+    if i < ct_n and (ct_buf[i] & 0xC0) == 0x80:
+        # cut inside a character: it goes whole
+        while o > 0 and (out[o - 1] & 0xC0) == 0x80:
+            o = o - 1
+        if o > 0:
+            o = o - 1
+    out[o] = 0
+    return cast[uint32](o != 0)
+
+
+def ct_put(number: Ptr[uint8], name: Ptr[uint8]) -> int32:
+    ct_load()
+    if ct_full != 0:
+        return -1
+    l: int32 = _line_of(number)
+    if l >= 0:
+        # its old line out
+        a: uint32 = cast[uint32](l)
+        b: uint32 = a
+        while b < ct_n and ct_buf[b] != 10:
+            b = b + 1
+        if b < ct_n:
+            b = b + 1
+        while b < ct_n:
+            ct_buf[a] = ct_buf[b]
+            a = a + 1
+            b = b + 1
+        ct_n = a
+    if name[0] != 0:
+        if ct_n != 0 and ct_buf[ct_n - 1] != 10:
+            ct_buf[ct_n] = 10
+            ct_n = ct_n + 1
+        i: uint32 = 0
+        while number[i] != 0 and i < 23 and ct_n + 2 < CT_CAP:
+            ct_buf[ct_n] = number[i]
+            ct_n = ct_n + 1
+            i = i + 1
+        ct_buf[ct_n] = 32
+        ct_n = ct_n + 1
+        i = 0
+        while name[i] != 0 and i < 31 and ct_n + 2 < CT_CAP:
+            if name[i] >= 32:
+                ct_buf[ct_n] = name[i]
+                ct_n = ct_n + 1
+            i = i + 1
+        ct_buf[ct_n] = 10
+        ct_n = ct_n + 1
+        if ct_n + 2 >= CT_CAP:
+            ct_load()
+            return -1                       # no room for one more
+    ct_buf[ct_n] = 0
+    sys_mkdir("/home/phone")
+    sys_remove("/home/phone/contacts")
+    fd: int32 = sys_open_write("/home/phone/contacts")     # (made anew)
+    if fd < 0:
+        ct_load()
+        return -1
+    r: int64 = sys_write(fd, &ct_buf[0], cast[uint64](ct_n))
+    sys_close(fd)
+    if r != cast[int64](ct_n):
+        ct_load()
+        return -1
+    return 0

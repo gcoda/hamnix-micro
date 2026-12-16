@@ -17,6 +17,18 @@
 #   fp_draw / fp_tap / fp_key / fp_sub      the app's window (320 x 460)
 #   fp_ring_draw / fp_ring_tap / fp_ring_key   the incoming call's screen
 #   fp_dial(number)      dial from elsewhere (Messages)
+#   fp_scroll(dy)        a vertical flick in the window: the recent calls move
+#   fp_bar(out)          a call is up and the app is not in front: the
+#                        status bar's words ("Call Ada 0:42"); a tap on the
+#                        bar opens the app (flick.ad)
+#   fp_missed            calls missed since Recent was last looked at (the
+#                        tile's badge); fp_save: a number the user wants to
+#                        name (flick opens Messages' name line and clears it)
+#
+# Names are the contacts' (lib/phone/contacts.ad): shown wherever there is
+# one, the number under it.  A second call that waits beside the call takes
+# the screen as a call that rings does: Decline, or End + answer (this side
+# holds no call: docs/phone.md 12).
 #
 # The window is one of three things: the keypad (a number is typed and
 # dialled), the recent calls (/phone/log's last lines, the newest first; a tap
@@ -27,6 +39,7 @@
 
 from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textc, op_textn, op_big, op_bigc, op_icon, put_u, put_s, slen
 from lib.phone.client import ph_mount, ph_write, ph_read, ph_val, ph_err
+from lib.phone.contacts import ct_load, ct_find
 
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -46,6 +59,7 @@ FP_DIALING: uint32 = 1
 FP_ALERTING: uint32 = 2
 FP_RINGING: uint32 = 3
 FP_ACTIVE: uint32 = 4
+FP_HELD: uint32 = 5
 
 fp_up: uint32 = 0                   # /phone is there
 fp_state: uint32 = 0
@@ -66,14 +80,25 @@ fp_oper: Array[24, uint8]
 fp_bars: uint32 = 0
 fp_reg: uint32 = 0                  # 1 registered
 fp_modem: Array[12, uint8]
-fp_buf: Array[420, uint8]
-# recent calls, the newest first
-FP_LOG: uint32 = 7
-fp_lkind: Array[7, uint8]           # o i m d
-fp_lnum: Array[168, uint8]          # 7 x 24
-fp_lsecs: Array[7, uint32]
+fp_buf: Array[520, uint8]
+fp_name: Array[32, uint8]           # the other side's name, if it is a contact
+fp_wait: Array[32, uint8]           # a second call waits: its number ("" none)
+fp_wname: Array[32, uint8]
+fp_wquiet: uint32 = 0               # ... it was declined here: no screen for it
+fp_air: uint32 = 0                  # airplane mode
+fp_missed: uint32 = 0
+fp_save: Array[24, uint8]
+fp_unread: uint32 = 0               # messages not read (the Messages tile's badge)
+# recent calls, the newest first: the last FP_LOG of the log, FP_ROWS on the screen
+FP_LOG: uint32 = 32
+FP_ROWS: uint32 = 7
+fp_lkind: Array[32, uint8]          # o i m d
+fp_lnum: Array[768, uint8]          # 32 x 24
+fp_lname: Array[768, uint8]         # 32 x 24: the contact's name ("" none)
+fp_lsecs: Array[32, uint32]
 fp_ln: uint32 = 0
 fp_ltot: uint32 = 0                 # lines of the log read: entry i (0 the newest) is _lat(i)
+fp_lscroll: uint32 = 0              # the first row shown
 
 
 def _eq(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
@@ -101,7 +126,9 @@ def _cpy(d: Ptr[uint8], s: Ptr[uint8], cap: uint32):
 
 
 def fp_ringing() -> uint32:
-    return cast[uint32](fp_state == FP_RINGING and fp_quiet == 0)
+    if fp_state == FP_RINGING and fp_quiet == 0:
+        return 1
+    return cast[uint32](fp_wait[0] != 0 and fp_wquiet == 0)
 
 
 def fp_incall() -> uint32:
@@ -159,6 +186,8 @@ def fp_poll(ms: uint64) -> uint32:
         st = FP_RINGING
     elif _eq(&v[0], "active") != 0:
         st = FP_ACTIVE
+    elif _eq(&v[0], "held") != 0:
+        st = FP_HELD
     ch: uint32 = cast[uint32](st != fp_state or fp_up == 0)
     fp_up = 1
     if st != fp_state:
@@ -171,6 +200,19 @@ def fp_poll(ms: uint64) -> uint32:
         ph_val(&fp_buf[0], "number", &v[0], 32)
         if _eq(&v[0], &fp_num[0]) == 0:
             _cpy(&fp_num[0], &v[0], 32)
+            ct_load()
+            ct_find(&fp_num[0], &fp_name[0], 24)
+            ch = 1
+        # a second call that waits beside this one
+        w: Array[32, uint8]
+        w[0] = 0
+        ph_val(&fp_buf[0], "waiting", &w[0], 32)
+        if _eq(&w[0], &fp_wait[0]) == 0:
+            _cpy(&fp_wait[0], &w[0], 32)
+            fp_wquiet = 0
+            fp_wname[0] = 0
+            if w[0] != 0:
+                ct_find(&fp_wait[0], &fp_wname[0], 24)
             ch = 1
         ph_val(&fp_buf[0], "secs", &v[0], 32)
         s: uint32 = _num(&v[0])
@@ -187,6 +229,9 @@ def fp_poll(ms: uint64) -> uint32:
             ch = 1
     else:
         ph_val(&fp_buf[0], "last", &fp_last[0], 32)
+        if fp_wait[0] != 0:
+            fp_wait[0] = 0
+            ch = 1
     return ch
 
 
@@ -197,9 +242,17 @@ def fp_refresh():
     fp_reg = 0
     fp_modem[0] = 0
     if fp_up == 0:
+        fp_missed = 0
+        fp_unread = 0
         return
     v: Array[32, uint8]
-    ph_read("/phone/status", &fp_buf[0], 420)
+    ph_read("/phone/status", &fp_buf[0], 520)
+    ph_val(&fp_buf[0], "airplane", &v[0], 32)
+    fp_air = cast[uint32](v[1] == 110)
+    ph_val(&fp_buf[0], "missed", &v[0], 32)
+    fp_missed = _num(&v[0])
+    ph_val(&fp_buf[0], "unread", &v[0], 32)
+    fp_unread = _num(&v[0])
     ph_val(&fp_buf[0], "modem", &fp_modem[0], 12)
     ph_val(&fp_buf[0], "reg", &v[0], 32)
     fp_reg = cast[uint32](_eq(&v[0], "home") != 0 or _eq(&v[0], "roaming") != 0)
@@ -249,6 +302,8 @@ def fp_readlog():
                 p = p + 1
             if row[p] != 32:
                 continue
+            if row[p + 1] == 115:
+                continue                    # "seen": the user looked at the missed calls then
             k: uint32 = tot % FP_LOG
             fp_lkind[k] = row[p + 1]
             p = p + 1
@@ -271,16 +326,70 @@ def fp_readlog():
     if fp_ln > FP_LOG:
         fp_ln = FP_LOG
     fp_ltot = tot
+    if fp_lscroll + FP_ROWS > fp_ln:
+        fp_lscroll = 0
+    ct_load()
+    q: uint32 = 0
+    while q < fp_ln:
+        ct_find(&fp_lnum[q * 24], &fp_lname[q * 24], 24)
+        q = q + 1
 
 
 def _lat(i: uint32) -> uint32:
     return (fp_ltot + FP_LOG * 2 - 1 - i) % FP_LOG
 
 
+# The recent calls are on the screen: the missed ones have been seen.
+def _seen():
+    if fp_missed != 0:
+        ph_write("/phone/ctl", "seen", 4)
+        fp_missed = 0
+
+
+# A vertical flick of dy pixels in the window: 1 when the list moved.
+def fp_scroll(dy: int32) -> uint32:
+    if fp_view == 0 or fp_incall() != 0 or fp_ln <= FP_ROWS:
+        return 0
+    n: int32 = (0 - dy) / 52
+    if n == 0:
+        if dy < 0:
+            n = 1
+        else:
+            n = -1
+    s: int32 = cast[int32](fp_lscroll) + n
+    if s < 0:
+        s = 0
+    if s > cast[int32](fp_ln - FP_ROWS):
+        s = cast[int32](fp_ln - FP_ROWS)
+    if cast[uint32](s) == fp_lscroll:
+        return 0
+    fp_lscroll = cast[uint32](s)
+    return 1
+
+
+# The status bar's words while a call is up behind another app.
+def fp_bar(out: Ptr[uint8]):
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(out, &o[0], "Call  ")
+    if fp_name[0] != 0:
+        put_s(out, &o[0], &fp_name[0])
+    else:
+        put_s(out, &o[0], &fp_num[0])
+    if fp_state == FP_ACTIVE:
+        put_s(out, &o[0], "  ")
+        put_u(out, &o[0], cast[uint64](fp_secs / 60), 1)
+        put_s(out, &o[0], ":")
+        put_u(out, &o[0], cast[uint64](fp_secs % 60), 2)
+    put_s(out, &o[0], "  - tap to return")
+
+
 def fp_open():
     fp_refresh()
     fp_readlog()
     fp_msg[0] = 0
+    if fp_view != 0:
+        _seen()
 
 
 def fp_dial(number: Ptr[uint8]) -> int32:
@@ -339,6 +448,8 @@ def _state_text() -> Ptr[uint8]:
         return "Ringing..."
     if fp_state == FP_RINGING:
         return "Incoming call"
+    if fp_state == FP_HELD:
+        return "On hold"
     return ""
 
 
@@ -352,14 +463,28 @@ def _round(x: int32, y: int32, icon: Ptr[uint8], word: Ptr[uint8], on: uint32):
     op_textc(x - 10, 92, y + 78, word, FP_DIM)
 
 
+# The other side: its name large and the number under it, or the number large.
+def _who(x0: int32, y: int32, name: Ptr[uint8], num: Ptr[uint8]):
+    if name[0] != 0:
+        op_bigc(x0, 320, y, 2, name, FP_TXT)
+        op_textc(x0, 320, y + 30, num, FP_DIM)
+    elif num[0] == 45 and num[1] == 0:
+        op_bigc(x0, 320, y, 2, "Unknown", FP_TXT)
+    else:
+        op_bigc(x0, 320, y, 2, num, FP_TXT)
+
+
 def _call_draw(x0: int32, y0: int32):
     t: Array[16, uint8]
-    op_bigc(x0, 320, y0 + 34, 2, &fp_num[0], FP_TXT)
+    _who(x0, y0 + 34, &fp_name[0], &fp_num[0])
+    ty: int32 = y0 + 74
+    if fp_name[0] != 0:
+        ty = y0 + 84                    # the number is under the name
     if fp_state == FP_ACTIVE:
         _mmss(&t[0], fp_secs)
-        op_bigc(x0, 320, y0 + 74, 3, &t[0], FP_OK)
+        op_bigc(x0, 320, ty, 3, &t[0], FP_OK)
     else:
-        op_textc(x0, 320, y0 + 84, _state_text(), FP_DIM)
+        op_textc(x0, 320, ty + 10, _state_text(), FP_DIM)
     if fp_keys != 0:
         _pad_draw(x0, y0, 128)
     else:
@@ -371,6 +496,8 @@ def _call_draw(x0: int32, y0: int32):
         op_textc(x0 + 20, 88, y0 + 394, "Hide keys", FP_TXT)
     op_rfill(x0 + 116, y0 + 372, 88, 56, 28, FP_ACC)
     op_icon(x0 + 144, y0 + 384, "phone-off", FP_TXT)
+    if fp_keys == 0:
+        op_textc(x0, 320, y0 + 436, "The call goes on when this app is closed", FP_DIM)
 
 
 def fp_draw(x0: int32, y0: int32, focus: uint32):
@@ -378,8 +505,15 @@ def fp_draw(x0: int32, y0: int32, focus: uint32):
         _call_draw(x0, y0)
         return
     # the network, in a line
+    ac: uint32 = FP_SURF
+    if fp_air != 0:
+        ac = FP_ACC
+    op_rfill(x0 + 176, y0 + 4, 84, 20, 8, ac)
+    op_textc(x0 + 176, 84, y0 + 8, "Airplane", FP_TXT)
     if fp_up == 0:
         op_text(x0 + 16, y0 + 8, "phoned is not running", FP_ACC)
+    elif fp_air != 0:
+        op_text(x0 + 16, y0 + 8, "Airplane mode", FP_ACC)
     elif fp_reg != 0:
         op_text(x0 + 16, y0 + 8, &fp_oper[0], FP_DIM)
     elif fp_oper[0] != 0:
@@ -410,9 +544,18 @@ def fp_draw(x0: int32, y0: int32, focus: uint32):
     op_textc(x0 + 12, 144, y0 + 39, "Keypad", FP_TXT)
     op_rfill(x0 + 164, y0 + 30, 144, 30, 10, cb)
     op_textc(x0 + 164, 144, y0 + 39, "Recent", FP_TXT)
+    if fp_missed != 0 and fp_view == 0:
+        mt: Array[8, uint8]
+        mo: Array[1, uint32]
+        mo[0] = 0
+        put_u(&mt[0], &mo[0], cast[uint64](fp_missed), 1)
+        op_rfill(x0 + 278, y0 + 36, 24, 18, 9, FP_ACC)
+        op_textc(x0 + 278, 24, y0 + 39, &mt[0], FP_TXT)
     if fp_view == 0:
         if fp_ndig != 0:
             op_bigc(x0, 320, y0 + 74, 2, &fp_dig[0], FP_TXT)
+            op_rfill(x0 + 262, y0 + 100, 46, 20, 8, FP_SURF)
+            op_textc(x0 + 262, 46, y0 + 104, "Name", FP_TXT)
         elif fp_msg[0] == 0:
             op_textc(x0, 320, y0 + 82, "Enter a number", FP_DIM)
         if fp_msg[0] != 0:
@@ -428,8 +571,8 @@ def fp_draw(x0: int32, y0: int32, focus: uint32):
     if fp_ln == 0:
         op_textc(x0, 320, y0 + 120, "No calls yet", FP_DIM)
     i: uint32 = 0
-    while i < fp_ln:
-        k: uint32 = _lat(i)
+    while i < FP_ROWS and fp_lscroll + i < fp_ln:
+        k: uint32 = _lat(fp_lscroll + i)
         y: int32 = y0 + 72 + cast[int32](i) * 52
         op_rfill(x0 + 12, y, 296, 46, 10, FP_SURF)
         kd: uint8 = fp_lkind[k]
@@ -449,10 +592,15 @@ def fp_draw(x0: int32, y0: int32, focus: uint32):
             col = FP_DIM
             ic = "x16"
         op_icon(x0 + 24, y + 15, ic, col)
-        op_text(x0 + 52, y + 8, &fp_lnum[k * 24], FP_TXT)
-        t2: Array[40, uint8]
+        t2: Array[64, uint8]
         o2: Array[1, uint32]
         o2[0] = 0
+        if fp_lname[k * 24] != 0:
+            op_text(x0 + 52, y + 8, &fp_lname[k * 24], FP_TXT)
+            put_s(&t2[0], &o2[0], &fp_lnum[k * 24])
+            put_s(&t2[0], &o2[0], "  ")
+        else:
+            op_text(x0 + 52, y + 8, &fp_lnum[k * 24], FP_TXT)
         put_s(&t2[0], &o2[0], w)
         if fp_lsecs[k] != 0:
             put_s(&t2[0], &o2[0], "  ")
@@ -461,6 +609,11 @@ def fp_draw(x0: int32, y0: int32, focus: uint32):
             put_u(&t2[0], &o2[0], cast[uint64](fp_lsecs[k] % 60), 2)
         op_text(x0 + 52, y + 26, &t2[0], col)
         i = i + 1
+    if fp_ln > FP_ROWS:
+        # where the rows shown are in the list
+        th: int32 = 364 * cast[int32](FP_ROWS) / cast[int32](fp_ln)
+        ty: int32 = 364 * cast[int32](fp_lscroll) / cast[int32](fp_ln)
+        op_rfill(x0 + 312, y0 + 72 + ty, 4, th, 2, FP_DIM)
 
 
 def _digit(c: uint8):
@@ -476,6 +629,8 @@ def _call_go():
         return
     if _ctl("dial ", &fp_dig[0]) == 0:
         _cpy(&fp_num[0], &fp_dig[0], 32)
+        ct_load()
+        ct_find(&fp_num[0], &fp_name[0], 24)
         fp_state = FP_DIALING       # (shown at once; the next read says how it goes)
         fp_secs = 0
         fp_ndig = 0
@@ -519,12 +674,26 @@ def fp_tap(x: int32, y: int32) -> uint32:
                 _ctl("speaker on", "")
             return 1
         return 0
+    if y < 26 and x >= 170 and x < 266:
+        if fp_air != 0:
+            _ctl("airplane off", "")
+        else:
+            _ctl("airplane on", "")
+        if fp_msg[0] == 0:
+            fp_air = 1 - fp_air             # (shown at once; the next look at the status says how it went)
+        return 1
     if y >= 26 and y < 64:
         fp_view = cast[uint32](x >= 160)
         if fp_view != 0:
+            fp_refresh()
             fp_readlog()
+            fp_lscroll = 0
+            _seen()
         return 1
     if fp_view == 0:
+        if fp_ndig != 0 and y >= 96 and y < 124 and x >= 256:
+            _cpy(&fp_save[0], &fp_dig[0], 24)   # a name for this number: Messages has the keyboard
+            return 1
         k = _pad_hit(x, y, 128)
         if k >= 0:
             _digit(_pad_keys()[k])
@@ -541,8 +710,8 @@ def fp_tap(x: int32, y: int32) -> uint32:
                 fp_msg[0] = 0
             return 1
         return 0
-    if y >= 72 and y < 72 + cast[int32](fp_ln) * 52:
-        i: uint32 = _lat(cast[uint32]((y - 72) / 52))
+    if y >= 72 and y < 72 + cast[int32](FP_ROWS) * 52 and fp_lscroll + cast[uint32]((y - 72) / 52) < fp_ln:
+        i: uint32 = _lat(fp_lscroll + cast[uint32]((y - 72) / 52))
         if fp_lnum[i * 24] != 45:
             _cpy(&fp_dig[0], &fp_lnum[i * 24], 21)
             fp_ndig = slen(&fp_dig[0])
@@ -602,35 +771,59 @@ def fp_sub(out: Ptr[uint8]):
 
 
 # ---- a call comes in: the whole screen (screen coordinates, below the bar) ------
+# Also for a second call that waits while one is up: "Call waiting", and
+# the green button ends the call that is up and takes the other.
 def fp_ring_draw():
     op_fill(0, 20, 320, 460, FP_BG)
     op_rfill(124, 70, 72, 72, 36, FP_SURF)
     op_icon(144, 90, "phone", FP_OK)
-    op_textc(0, 320, 160, "Incoming call", FP_DIM)
-    if fp_num[0] == 45 and fp_num[1] == 0:
-        op_bigc(0, 320, 190, 2, "Unknown", FP_TXT)
+    wt: uint32 = cast[uint32](fp_wait[0] != 0 and fp_state != FP_RINGING)
+    if wt != 0:
+        op_textc(0, 320, 160, "Call waiting", FP_DIM)
+        _who(0, 190, &fp_wname[0], &fp_wait[0])
+        t: Array[64, uint8]
+        o: Array[1, uint32]
+        o[0] = 0
+        put_s(&t[0], &o[0], "in a call with ")
+        if fp_name[0] != 0:
+            put_s(&t[0], &o[0], &fp_name[0])
+        else:
+            put_s(&t[0], &o[0], &fp_num[0])
+        op_textc(0, 320, 250, &t[0], FP_DIM)
     else:
-        op_bigc(0, 320, 190, 2, &fp_num[0], FP_TXT)
+        op_textc(0, 320, 160, "Incoming call", FP_DIM)
+        _who(0, 190, &fp_name[0], &fp_num[0])
     op_rfill(36, 350, 104, 64, 32, FP_ACC)
     op_icon(72, 366, "phone-off", FP_TXT)
     op_textc(36, 104, 422, "Decline", FP_DIM)
     op_rfill(180, 350, 104, 64, 32, FP_OK)
     op_icon(216, 366, "phone", FP_TXT)
-    op_textc(180, 104, 422, "Answer", FP_DIM)
+    if wt != 0:
+        op_textc(170, 124, 422, "End + answer", FP_DIM)
+    else:
+        op_textc(180, 104, 422, "Answer", FP_DIM)
 
 
 # 1: answered (flick opens the Phone app), 2: declined, 0: not a button.
 def fp_ring_tap(x: int32, y: int32) -> uint32:
     if y < 340 or y >= 440:
         return 0
+    wt: uint32 = cast[uint32](fp_wait[0] != 0 and fp_state != FP_RINGING)
     if x >= 170 and x < 294:
         if _ctl("answer", "") == 0:
-            fp_state = FP_ACTIVE
-            fp_secs = 0
+            if wt != 0:
+                fp_wquiet = 1               # (until the list says it is the call)
+            else:
+                fp_state = FP_ACTIVE
+                fp_secs = 0
         return 1
     if x >= 26 and x < 150:
-        _ctl("hangup", "")
-        fp_quiet = 1
+        if wt != 0:
+            _ctl("decline", "")
+            fp_wquiet = 1
+        else:
+            _ctl("hangup", "")
+            fp_quiet = 1
         return 2
     return 0
 

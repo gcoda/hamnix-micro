@@ -723,8 +723,10 @@ handles; more than 64 entries listed; files over 16 KB edited (only read).
 
 ## 6e. Phone and Messages
 
-Status (2026-12-14): emulator-tested (`make test-teensy`, step `kitphone`,
-against an emulated modem); no modem exists, so never used. Two more
+Status (2026-12-15): emulator-tested (`make test-teensy`, step `kitphone`,
+against an emulated modem); the modem is not here yet, so never used.
+Polished on 2026-12-15 (names, lists that move, counts, the call's bar, a
+call that waits, airplane mode, UTF-8): the list after the pictures. Two more
 tiles, the ninth and tenth: **Phone** (green, Lucide's `phone`) and
 **Messages** (pink, `message-square`), `lib/flick/phone.ad` and
 `lib/flick/msgs.ad`. The phone itself is `phoned`, a file server
@@ -740,6 +742,16 @@ running".
 and Speaker on; a call that comes in while the Clock is on the screen; the
 recent calls; Messages' conversations, one unread; the conversation, the
 keyboard up; a message sent.)
+
+![a call behind the home screen](img/flick-phone-bar.png) ![a second call waits](img/flick-phone-waiting.png) ![a contact calls](img/flick-phone-ring-name.png) ![recent, with a name](img/flick-phone-recent-names.png)
+![a name for a number](img/flick-msgs-name.png) ![two rows and their count](img/flick-msgs-long.png) ![accents, and a box](img/flick-msgs-utf8.png) ![ten conversations](img/flick-msgs-list.png)
+
+(2026-12-15: a call is up and the home screen in front: the bar is green
+and a tap on it returns, the Messages tile counts what is unread; a second
+call while one is up; a contact calls; Recent with a name; a name being
+given to a conversation's number; a text of two rows with what it takes;
+accents drawn and a box for an emoji; ten conversations, eight on the
+screen.)
 
 ```
  ┌──────────────────────────────┐     ┌──────────────────────────────┐
@@ -799,20 +811,46 @@ keyboard up; a message sent.)
 - **A message that arrives** is a notification with the chime, as any
   program's (phoned sends it to the plumber's `notify` port), and Messages
   reads the log again.
-- **Limits.** The panel's font is ASCII: other characters show as `?`
-  (they are whole in `/phone/sms/log` and at the other end). A bubble
-  shows four rows of 46 characters; a conversation the messages that fit
-  the window (three to six), with no scrolling; a message written here is
-  300 characters at most. Messages reads the whole log when it opens
-  ([`phone.md`](phone.md) section 10).
-- **Cost**: flick grows by 16.7 KB of code (115,530 to 132,268 bytes, run
-  in place from flash) and 4.0 KB of data (the two apps' tables); six
-  icons (phone at 32 and 16 pixels, phone-off, message-square, mic-off,
-  volume-2 at 32) add 2.9 KB to the kernel's flash. No kernel heap; one
-  more open file while phoned runs (`/phone/call`).
+- **Since 2026-12-15** ([`phone.md`](phone.md) 6, 6a):
+  - **Names.** A number that is a line of `/home/phone/contacts` shows its
+    name, the number under it: the call, the incoming call, Recent, the
+    conversations, a conversation's head. The pencil in a conversation's
+    head gives its number a name (or another, or none); **Name** beside a
+    number typed on the keypad leads there (Messages has the keyboard).
+  - **Lists move.** A vertical flick moves Recent (the last 32 calls,
+    seven on the screen), the conversations (24, eight on the screen) and
+    a conversation (three messages older or newer; "3 newer below" says
+    where it is). The list moves when the finger lifts; a thin bar at the
+    right says where the rows shown are.
+  - **Counts on the tiles**: messages not read, calls missed since Recent
+    was last looked at; the Recent tab has the missed count too.
+  - **A call behind another screen**: the whole status bar is green,
+    `Call  Ada  0:42  - tap to return`, and a tap on it brings the call's
+    screen back, which says "The call goes on when this app is closed".
+  - **A second call while one is up** takes the screen as a call does:
+    "Call waiting", the caller, "in a call with ...", **Decline** and
+    **End + answer**.
+  - **Airplane**, a button beside the signal in the Phone app.
+  - **Writing**: up to three rows of the text are shown, and beside Send
+    what it takes: `62/160  1 SMS`, `170/306  2 SMS` (459 characters at
+    most).
+  - **UTF-8**: accents (Latin-1), dashes, curly quotes, the euro sign are
+    drawn; an emoji or any character the font has not is a hollow box, one
+    cell wide. A bubble shows up to thirteen rows of 46 characters.
+- **Limits.** Lists move by a flick, not under the finger. No list of
+  contacts of its own, no draft kept when the app is left, one waiting
+  call. A character outside the font is a box (it is whole in
+  `/phone/sms/log` and at the other end).
+- **Cost** (2026-12-15): flick's code 141,784 bytes (115,530 before the
+  phone, 132,268 with its first two apps), run in place from flash; its
+  data and tables 68,956 bytes (53,816 before the phone): the
+  conversations (24), eight messages of 600 bytes, 32 calls, the contacts
+  file (2 KB), the text being written. The glyphs for Latin-1 and the
+  signs: 1.6 KB of the kernel's flash. No kernel heap; one more open file
+  while phoned runs (`/phone/call`).
 
-Tested in `kitphone` (`tests/imxrt/kitphone.sh`, 70 checks in
-`kitphone_check.py`): the two tiles; the keypad, a number typed and
+Tested in `kitphone` (`tests/imxrt/kitphone.sh`, 126 checks in
+`kitphone_check.py`; the list of 2026-12-15 in [`phone.md`](phone.md) 9): the two tiles; the keypad, a number typed and
 corrected, dialled (the emulated modem gets `ATD`); Dialing, Ringing, the
 call's time counting; Mute and Speaker lit and in `/phone/call`; the keys
 in the call (`AT+VTS`); the red button; Recent and a tap on it; a call

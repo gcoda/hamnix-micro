@@ -193,21 +193,126 @@ def main(fdir, font, shell, mlog, audio):
     if f:
         check(K.text_at(f, 56, 26, 'To:', DIM), 'Messages: New: a number is asked for')
 
+    # ---- the apps' polish: names, counts, UTF-8, lists that move, the call bar, a call that waits
+    BAR_OK = K.c565(0x4ade80)
+    f = frame('kp-naming')
+    if f:
+        check(K.text_at(f, 56, 26, 'Name:', DIM) and K.text_at(f, 98, 29, 'ada', TXT) and K.text_at(f, 56, 48, 'for +15551112222, then Enter', DIM),
+              'Messages: the pencil in a conversation asks for a name for its number; "ada" typed')
+    ct = part('kp-contacts', 3)
+    check(ct[:1] == ['+15551112222 ada'], 'the name is a line of /home/phone/contacts: "NUMBER NAME" (%r)' % ct[:1])
+    f = frame('kp-named')
+    if f:
+        check(K.text_at(f, 56, 22, 'ada', TXT, 2) and K.text_at(f, 56, 48, '+15551112222', DIM), 'Messages: the conversation is headed by the name, the number under it')
+    f = frame('kp-long')
+    long = 'the quick brown fox jumps over the lazy dog and runs on and on'
+    if f:
+        cnt = '%d/160  1 SMS' % len(long)
+        check(K.text_at(f, 16, 242, long[:38], TXT) and K.text_at(f, 16, 256, long[38:], TXT), 'Messages: a text longer than a row is written on two (38 characters a row)')
+        check(K.text_at(f, 312 - 6 * len(cnt), 219, cnt, DIM), 'Messages: ... and what it takes is beside it: "%s" (the device\'s own SMS plan)' % cnt)
+    check(('sent +15551112222 ' + long) in modem, '... sent whole')
+    f = frame('kp-utf8')
+    if f:
+        u = 'caf\u00e9 d\u00e9j\u00e0 vu \ufffd ok'
+        check(K.text_at(f, 16, 223, u, TXT), 'Messages: "caf\u00e9 d\u00e9j\u00e0 vu" with its accents (the font\'s Latin-1), and a hollow box where the emoji is, one cell wide')
+    nlog = part('kp-count', 2)
+    f = frame('kp-many')
+    if f:
+        check(K.text_at(f, 16, 223, 'number 12', TXT) and K.text_at(f, 16, 201, 'number 11', TXT), 'Messages: twelve more messages: the newest at the bottom (%s lines in the log)' % (nlog[:1] or ['?'])[0])
+    f = frame('kp-older')
+    if f:
+        check(K.text_at(f, 16, 223, 'number 9', TXT) and cen(f, 0, 320, 60, '3 newer below', DIM), 'Messages: a flick down: three messages older ("3 newer below"); they are read from the log by their places')
+    f = frame('kp-list')
+    if f:
+        check(K.text_at(f, 24, 77, '+15550000109', TXT) and K.text_at(f, 24, 95, 'hello 9', TXT) and K.text_at(f, 24, 77 + 7 * 50, '+15550000102', TXT) and f.at(313, 80) == DIM,
+              'Messages: ten conversations: the newest eight on the screen, a bar at the right says where they are in the list')
+    f = frame('kp-list2')
+    if f:
+        check(K.text_at(f, 24, 77, '+15550000107', TXT) and K.text_at(f, 24, 77 + 7 * 50, 'ada', TXT) and K.text_at(f, 24, 95 + 7 * 50, 'number 12', TXT),
+              'Messages: a flick up: the list moves to its end; the conversation with a name shows the name')
+    un = part('kp-unread', 2)
+    nun = int(un[0].split()[1]) if un and un[0].startswith('unread ') else -1
+    f = frame('kp-badge')
+    if f:
+        check(nun >= 20 and f.at(68, 351) == ACC and cen(f, 66, 26, 345, str(nun), TXT), 'home: the Messages tile has the count of messages not read: %d' % nun)
+        check(f.at(280, 247) != ACC, 'home: the Phone tile has no count')
+    f = frame('kp-ring-name')
+    if f:
+        check(cen(f, 0, 320, 160, 'Incoming call', DIM) and big(f, 190, 'ada', TXT) and cen(f, 0, 320, 220, '+15551112222', DIM), 'a call from a contact: the name large, the number under it')
+    f = frame('kp-badge2')
+    if f:
+        check(f.at(280, 247) == ACC and cen(f, 278, 26, 241, '1', TXT), 'home: the caller gave up: the Phone tile says 1 missed')
+    sn = part('kp-seen2', 40)
+    sn = sn[:sn.index('kp-seen2-end')] if 'kp-seen2-end' in sn else sn
+    check(sn[:1] == ['missed 0'] and len(sn) > 2 and re.match(r'^\d{10} seen - 0$', sn[-1]) and re.match(r'^\d{10} missed \+15551112222 0$', sn[-2]),
+          'Recent opened: the missed calls are seen: missed 0, and a line of the log after the missed call says when (%r)' % sn[-2:])
+    f = frame('kp-recent2')
+    if f:
+        check(K.text_at(f, 52, 100, 'ada', TXT) and K.text_at(f, 52, 118, '+15551112222  Missed', ACC), 'Recent: the newest first: the contact\'s name, the number and "Missed" under it')
+    f = frame('kp-bar')
+    if f:
+        bars = ['Call  5550177  0:%02d  - tap to return' % s_ for s_ in range(0, 30)]
+        check(f.at(318, 18) == BAR_OK and any(K.text_at(f, K.textc_x(12, 308, b), 4, b, BG) for b in bars),
+              'a call is up and the home screen is in front: the whole status bar is green: "Call  5550177  0:0N  - tap to return"')
+    f = frame('kp-bar2')
+    if f:
+        check(big(f, 54, '5550177', TXT) and timer(f) >= 0 and cen(f, 0, 320, 456, 'The call goes on when this app is closed', DIM), 'a tap on the bar: the Phone app with the call, which says that closing it does not end the call')
+    f = frame('kp-waiting')
+    if f:
+        check(cen(f, 0, 320, 160, 'Call waiting', DIM) and big(f, 190, '+15558887777', TXT) and cen(f, 0, 320, 250, 'in a call with 5550177', DIM) and cen(f, 170, 124, 422, 'End + answer', DIM),
+              'a second call during the call: "Call waiting", its number, Decline and End + answer')
+    wl = part('kp-waitlog', 40)
+    wl = wl[:wl.index('kp-waitlog-end')][-1:] if 'kp-waitlog-end' in wl else []
+    f = frame('kp-waiting2')
+    if f:
+        check(big(f, 54, '5550177', TXT) and timer(f) >= 0 and 'chld 0' in modem and wl[:1] and re.match(r'^\d{10} declined \+15558887777 0$', wl[0]),
+              'Decline -> AT+CHLD=0: the call goes on, the one that waited is in the log as declined')
+    ar = part('kp-air', 3)
+    f = frame('kp-air')
+    if f:
+        check(K.text_at(f, 16, 28, 'Airplane mode', ACC) and f.at(180, 34) == ACC and 'cmd AT+CFUN=4' in modem and 'airplane on' in ar and 'reg none' in ar,
+              'Phone: the Airplane button -> AT+CFUN=4: "Airplane mode", not registered')
+    check(modem.count('cmd AT+CFUN=1') >= 1, '... and tapped again: AT+CFUN=1')
     # the line: the Teensy's LPUART driver, the LPUART model, the emulated modem behind it
     ln = part('kp-line', 5)
     m = re.match(r'^rx (\d+) tx (\d+) overruns (\d+) dropped (\d+) errors (\d+) peak (\d+) throttled (\d+) stalled (\d+) irqs (\d+)$', ln[2] if len(ln) > 2 else '')
-    check(len(ln) > 3 and ln[0] == 'baud 115200 flow off up 1' and ln[1] == 'rts on cts on dtr on ri off reset off power on', '/dev/eia2ctl: 115200 baud, up, the lines (%r)' % ln[:2])
+    check(len(ln) > 3 and ln[0] == 'baud 115200 flow off up 1' and re.match(r'^rts on cts on dtr (on|off) ri off reset off power on$', ln[1]), '/dev/eia2ctl: 115200 baud, up, the lines (%r)' % ln[:2])
     check(bool(m) and int(m.group(1)) > 1000 and int(m.group(2)) > 300 and m.group(3, 4, 5) == ('0', '0', '0') and int(m.group(9)) > 500,
           'the whole session went over the interrupt-driven line: %s' % (ln[2] if len(ln) > 2 else '?'))
     if m:
         print('info: /dev/eia2: the fullest the 2048-byte receive ring has been: %s bytes' % m.group(6))
-    check(len(ln) > 3 and ln[3].startswith('rts on dtr on reset off power on cts on ri off resets 0 '), 'the model\'s lines before the reset (%r)' % (ln[3] if len(ln) > 3 else '?'))
-    rs = part('kp-reset', 14)
-    check('line reset' in modem and modem.count('restart') >= 1 and 'modem ready' in rs and any(l.startswith('rts on dtr on reset off power on cts on ri off resets 1 ') for l in rs),
+    check(len(ln) > 3 and re.match(r'^rts on dtr (on|off) reset off power on cts on ri off resets 0 ', ln[3]), 'the model\'s lines before the reset (%r)' % (ln[3] if len(ln) > 3 else '?'))
+    rs = part('kp-reset', 18)
+    check('line reset' in modem and modem.count('restart') >= 1 and 'modem ready' in rs and any(re.match(r'^rts on dtr (on|off) reset off power on cts on ri off resets 1 ', l) for l in rs),
           '"reset" written to /dev/eia2ctl: the reset line pulsed once, the modem restarted, phoned set it up again (modem ready)')
     fl = part('kp-flow', 14)
-    check(len(fl) > 2 and fl[0] == 'baud 115200 flow on up 1' and fl[1] == 'rts on cts on dtr off ri off reset off power on' and 'modem ready' in fl and 'line dtr 0' in modem and 'line dtr 1' in modem,
-          'flow on, dtr off: shown in /dev/eia2ctl, DTR reaches the modem, the phone goes on with RTS/CTS in use')
+    check(len(fl) > 2 and fl[0] == 'baud 115200 flow on up 1' and '+CSQ: 20,99' in fl and 'OK' in fl,
+          'flow on: shown in /dev/eia2ctl, and the modem answers with RTS/CTS in use (phone at AT+CSQ)')
+    # phoned as a service, and the modem's lines in its hands
+    sv = part('kp-svc', 3)
+    check(len(sv) > 0 and re.match(r'^phoned  state=running  ns=init  pid=\d+  restart=on-failure  restarts=0 .* exec=/bin/phoned', sv[0]),
+          'phoned was started by the boot shell, as a service: the card has etc/phone.conf (%r)' % sv[:1])
+    st0 = part('kp-status', 14)
+    check(st0[:8] == ['modem ready', 'model Quectel, EG25', 'sim ready', 'reg home', 'operator T-Mobile', 'signal 4 -73 dBm', 'volte yes', 'battery 87 3950 mV'] and 'profile Commercial-TMO_VoLTE' in st0 and 'pcm 3,0,0,4,0,0,1,1' in st0,
+          '/phone/status of the emulated EG25-G: ready, home, volte yes, its carrier profile and digital audio interface')
+    check('qsclk 1' in modem and 'line dtr 0' in modem and 'line dtr 1' in modem and not any(l.startswith('asleep') for l in modem),
+          'sleep on (phone.conf): AT+QSCLK=1 in the set-up; DTR was taken away %d times and given back before every word to the modem: it never lost a byte asleep' % modem.count('line dtr 0'))
+    hg = part('kp-hang', 16)
+    check(modem.count('line reset') >= 2 and 'modem ready' in hg and any(' resets 2 ' in l for l in hg), 'the modem stops answering (hang): phoned pulses its reset line, it restarts and is set up again')
+    of = part('kp-off', 16)
+    on = part('kp-on', 16)
+    check('poweroff' in modem and 'line power 0' in modem and modem.index('poweroff') < modem.index('line power 0') and 'modem off' in of and any('power off' in l for l in of),
+          'phone power off: AT+QPOWD=1, POWERED DOWN, then the supply is switched off; modem off')
+    check('line power 1' in modem and 'modem ready' in on and 'reg home' in on and any('power on' in l for l in on), 'phone power on: the supply on, a reset pulse: found, set up, home')
+    ag = part('kp-again', 3)
+    print('info: 6 s after the kill: %r' % part('kp-again0', 2)[:1])
+    check(len(ag) > 0 and re.match(r'^phoned  state=running .* restarts=1 ', ag[0]), 'phoned killed: the boot shell started it again (%r)' % ag[:1])
+    f = frame('kp-again')
+    if f:
+        check(K.text_at(f, 16, 28, 'T-Mobile', DIM) and not K.text_at(f, 16, 28, 'phoned is not running', ACC), '... and flick\'s Phone app found it again: the operator, not "phoned is not running"')
+    f = frame('kp-ring3')
+    if f:
+        check(cen(f, 0, 320, 160, 'Incoming call', DIM) and big(f, 190, '+15550009999', TXT), '... a call that comes in afterwards takes the screen as before')
     # what it costs, for docs/phone.md
     blk = [l for l in part('kp-blocks', 14) if re.search(r' (phoned|flick)( |$)', l)]
     for l in blk:

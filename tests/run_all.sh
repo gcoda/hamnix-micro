@@ -1866,7 +1866,14 @@ fi
 python3 -I tests/phone/phone_test.py $B $MACHINE > $B/phone-test.txt 2>&1; ptrc=$?
 cat $B/phone-test.txt
 npt="$(grep -c '^\[phone\] ok: ' $B/phone-test.txt)"
-[ $ptrc -eq 0 ] && [ "$npt" = 47 ] && ok "phone: phoned in the system: $npt checks" || bad "phone: phoned in the system: status $ptrc, $npt of 47 checks ok"
+[ $ptrc -eq 0 ] && [ "$npt" = 48 ] && ok "phone: phoned in the system: $npt checks" || bad "phone: phoned in the system: status $ptrc, $npt of 48 checks ok"
+# ... with a log of 1000 messages (the conversations and one conversation
+# from phoned's index, timed against the whole log), and with the emulator
+# stopped dead three times while messages are taken from the modem
+python3 -I tests/phone/biglog_test.py $B $MACHINE > $B/phone-biglog.txt 2>&1; pbrc=$?
+cat $B/phone-biglog.txt
+npb="$(grep -c '^\[biglog\] ok: ' $B/phone-biglog.txt)"
+[ $pbrc -eq 0 ] && [ "$npb" = 10 ] && ok "phone: a log of 1000 messages, and the power cut while messages arrive: $npb checks" || bad "phone: the big log and the power cuts: status $pbrc, $npb of 10 checks ok"
 fi
 echo
 if [ $fails -eq 0 ]; then echo "[test] ALL TESTS PASSED"; exit 0; fi

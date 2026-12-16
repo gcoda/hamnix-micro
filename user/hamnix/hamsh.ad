@@ -10019,6 +10019,8 @@ def svc_load_all_defs():
     # it); a file of the same name in /etc/services.d replaces it below
     if svc_lookup(cast[Ptr[uint8]]("flick")) < 0:
         svc_def_load(cast[Ptr[uint8]]("flick"))
+    if svc_lookup(cast[Ptr[uint8]]("phoned")) < 0:
+        svc_def_load(cast[Ptr[uint8]]("phoned"))
     nlist: int64 = _dir_listing("/etc/services.d", &soff, 1)
     if nlist <= 0:
         return
@@ -10781,6 +10783,19 @@ def _svc_builtin_text(name: Ptr[uint8]) -> Ptr[uint8]:
         if ffd >= 0:
             sys_close(ffd)
             return cast[Ptr[uint8]]("name: flick\nns: init\nexec: /bin/flick\nrestart: on-failure\nrelease: /dev/draw/ctl console\nbackoff_ms: 1000\nbackoff_max_ms: 30000\ndescription: Flick, the touch shell\nrunlevel: 5\nenabled: yes\n")
+    if cstr_eq(name, "phoned") != 0:
+        # the phone (docs/phone.md 3b), on a board whose /bin has phoned and
+        # where a modem's line is configured: /etc/phone.conf, or the card's
+        # /sd/etc/phone.conf.  Without that file there is no such service.
+        pfd: int32 = sys_open(cast[Ptr[char]]("/bin/phoned"))
+        if pfd >= 0:
+            sys_close(pfd)
+            cfd: int32 = sys_open(cast[Ptr[char]]("/etc/phone.conf"))
+            if cfd < 0:
+                cfd = sys_open(cast[Ptr[char]]("/sd/etc/phone.conf"))
+            if cfd >= 0:
+                sys_close(cfd)
+                return cast[Ptr[uint8]]("name: phoned\nns: init\nexec: /bin/phoned\nrestart: on-failure\nbackoff_ms: 2000\nbackoff_max_ms: 60000\ndescription: the phone\nrunlevel: 3 5\nenabled: yes\n")
     return cast[Ptr[uint8]](0)
 
 

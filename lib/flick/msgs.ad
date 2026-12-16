@@ -1,35 +1,45 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
 # Hamnix Micro -- flick's Messages app (docs/phone.md, docs/flick-micro.md
-# 6e): the text messages phoned keeps (user/progs/phoned.ad).  It reads
-# /phone/sms/log and writes to /phone/sms/send and /phone/sms/ctl, as `sms`
-# at the shell does.
+# 6e): the text messages phoned keeps (user/progs/phoned.ad).
 #
-#   fm_open()            the app comes to the front: the log is read
+#   fm_open()            the app comes to the front
 #   fm_changed()         a message came or went: read again at the next draw
 #   fm_draw(x0, y0, focus, h)   h: the window's height above the keyboard
-#   fm_tap / fm_key / fm_kb / fm_sub
+#   fm_tap / fm_key / fm_kb / fm_sub / fm_scroll(dy)
 #   fm_call              a number the user asked to call (flick dials it
 #                        through the Phone app and clears it)
+#   fm_name(number)      the name line for a number (asked from the Phone app)
 #
-# Two views.  The conversations: one row a number, the newest first, with the
-# last message's beginning and the count of unread ones; "New" begins a
-# message to a number typed.  A conversation: its last messages as bubbles
-# (theirs left, ours right; one that waits to be sent dimmed, one that was
-# not sent red), the newest at the bottom, and under them the line being
-# written and Send.  Opening a conversation marks its messages read ("seen
-# NUMBER" to /phone/sms/ctl).  Enter sends.
+# Two views.  The conversations: /phone/sms/threads, phoned's list of them
+# (the newest first, each with its last message's beginning and its count of
+# unread ones), eight rows on the screen, a flick moves them; "New" begins a
+# message to a number typed.  A conversation: phoned gives the places of its
+# messages in the log (a number written to /phone/sms/thread, the places
+# read back), and the FM_MSG that are on the screen are read from
+# /phone/sms/log at those places: a log of a thousand messages is not read
+# through here.  Bubbles (theirs left, ours right; one that waits to be
+# sent dimmed, one that was not sent red), the newest at the bottom; a
+# flick down shows older ones.  Under them the text being written, up to
+# three rows of it, with what it takes ("152/160  1 SMS") beside Send.
+# Opening a conversation marks its messages read.  Enter sends.
 #
-# The log is read through each time (FM_CONV conversations and the FM_MSG
-# last messages of one are kept, nothing else): with thousands of messages
-# that is slow, and the answer is an index in phoned, not a cache here.
-# Characters outside ASCII show as "?": the panel's font has no others.
+# A number that is a contact shows its name (lib/phone/contacts.ad); the
+# header's name button gives the number a name, changes it, or with an
+# empty line takes it away.
+#
+# Text is UTF-8 from end to end.  /dev/draw has glyphs for ASCII, Latin-1
+# and the punctuation of messages; anything else (an emoji) is a hollow box,
+# one cell wide.  Rows are counted in characters, not bytes.
 
 from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textc, op_textn, op_big, op_bigc, op_icon, put_u, put_s, slen
 from lib.phone.client import ph_mount, ph_write, ph_err
+from lib.phone.contacts import ct_load, ct_find, ct_put
+from lib.phone.pdu import pdu_plan, pl_ucs2, pl_units
 
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
 extern def sys_close(fd: int32) -> int32
 
 FM_BG: uint32 = 0x0a0a0f
@@ -41,31 +51,41 @@ FM_OK: uint32 = 0x22c55e
 FM_TXT: uint32 = 0xffffff
 FM_DIM: uint32 = 0x888899
 
-FM_CONV: uint32 = 8
-FM_MSG: uint32 = 6
-FM_MTEXT: uint32 = 188              # a message's text kept for its bubble: 4 rows of 46 and a NUL
+FM_CONV: uint32 = 24                # conversations kept (phoned gives no more)
+FM_ROWS: uint32 = 8                 # ... of them on the screen
+FM_MSG: uint32 = 8                  # messages of a conversation read at a time
+FM_MTEXT: uint32 = 600              # a message's text kept for its bubble: 13 rows of 46 characters, as UTF-8
 FM_COLS: uint32 = 46
+FM_MROWS: uint32 = 13
+FM_OFF: uint32 = 128
+FM_TEXT: uint32 = 460               # the text being written: 3 messages' worth
 
 fm_up: uint32 = 0
 fm_view: uint32 = 0                 # 0 the conversations, 1 one of them
 fm_stale: uint32 = 1                # the log changed: read before the next draw
-fm_cnum: Array[192, uint8]          # 8 x 24
-fm_ctext: Array[352, uint8]         # 8 x 44
-fm_cid: Array[8, uint32]
-fm_cflag: Array[8, uint8]
-fm_cunread: Array[8, uint32]
+fm_cnum: Array[576, uint8]          # 24 x 24
+fm_cname: Array[576, uint8]         # 24 x 24: the contact's name ("" none)
+fm_ctext: Array[1248, uint8]        # 24 x 52
+fm_cflag: Array[24, uint8]
+fm_cunread: Array[24, uint16]
 fm_nc: uint32 = 0
-fm_ord: Array[8, uint8]             # the rows, the newest first
+fm_cscroll: uint32 = 0
 fm_peer: Array[24, uint8]           # the conversation open
+fm_pname: Array[24, uint8]
 fm_newto: uint32 = 0                # ... its number is being typed (a new message)
-fm_mflag: Array[6, uint8]
-fm_mtext: Array[1128, uint8]        # 6 x 188
-fm_mtot: uint32 = 0                 # messages of the conversation seen (the last FM_MSG are kept)
-fm_text: Array[304, uint8]          # the line being written
+fm_naming: uint32 = 0               # ... its name is being typed
+fm_nm: Array[32, uint8]
+fm_off: Array[128, uint32]          # where its messages are in the log, the oldest first
+fm_noff: uint32 = 0
+fm_mscroll: uint32 = 0              # messages back from the newest
+fm_mflag: Array[8, uint8]           # the ones read: 0 the newest shown
+fm_mtext: Array[4800, uint8]        # 8 x 600
+fm_mn: uint32 = 0
+fm_text: Array[464, uint8]          # the text being written
 fm_ntext: uint32 = 0
 fm_note: Array[64, uint8]           # what went wrong, shown above the line
 fm_call: Array[24, uint8]
-fm_row: Array[260, uint8]
+fm_row: Array[724, uint8]
 fm_buf: Array[512, uint8]
 
 
@@ -84,100 +104,114 @@ def _cpy(d: Ptr[uint8], s: Ptr[uint8], cap: uint32):
     d[i] = 0
 
 
-# A line's text as it is shown: \n a blank, \\ a backslash, a character
-# outside ASCII one "?".  At most cap - 1 characters.
+# The characters of s (UTF-8).
+def _cps(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    i: uint32 = 0
+    while s[i] != 0:
+        if (s[i] & 0xC0) != 0x80:
+            n = n + 1
+        i = i + 1
+    return n
+
+
+# Where character k of s begins (its end when s is shorter).
+def _cpo(s: Ptr[uint8], k: uint32) -> uint32:
+    i: uint32 = 0
+    while s[i] != 0:
+        if (s[i] & 0xC0) != 0x80:
+            if k == 0:
+                return i
+            k = k - 1
+        i = i + 1
+    return i
+
+
+# A line's text as it is shown: \n a blank, \\ a backslash, UTF-8 kept
+# whole (a byte that is none dropped).  At most cap - 1 bytes; "..." where
+# it was cut.
 def _show(d: Ptr[uint8], s: Ptr[uint8], cap: uint32):
     o: uint32 = 0
     i: uint32 = 0
-    while s[i] != 0 and o + 1 < cap:
+    while s[i] != 0 and s[i] != 10:
         c: uint8 = s[i]
-        i = i + 1
-        if c == 92 and s[i] != 0:
-            c = s[i]
+        n: uint32 = 1
+        if c >= 0xF0:
+            n = 4
+        elif c >= 0xE0:
+            n = 3
+        elif c >= 0xC0:
+            n = 2
+        elif c >= 0x80:
             i = i + 1
+            continue
+        if o + n + 4 >= cap:
+            d[o] = 46
+            d[o + 1] = 46
+            d[o + 2] = 46
+            o = o + 3
+            break
+        if c == 92 and s[i + 1] != 0:
+            c = s[i + 1]
+            i = i + 2
             if c == 110:
                 c = 32
-        elif c >= 0x80:
-            while s[i] >= 0x80 and s[i] < 0xC0:
-                i = i + 1               # the rest of the character
-            c = 63
-        d[o] = c
-        o = o + 1
+            d[o] = c
+            o = o + 1
+            continue
+        k: uint32 = 1
+        while k < n and (s[i + k] & 0xC0) == 0x80:
+            k = k + 1
+        if k == n:
+            if c < 32:
+                c = 32
+            d[o] = c
+            k = 1
+            while k < n:
+                d[o + k] = s[i + k]
+                k = k + 1
+            o = o + n
+        i = i + n
     d[o] = 0
 
 
-# One line of the log (in fm_row): "ID FLAG TIME NUMBER TEXT".
-def _line(thread: uint32):
+# One line of /phone/sms/threads (in fm_row): "NUMBER UNREAD ID FLAG TIME TEXT".
+def _tline():
     r: Ptr[uint8] = &fm_row[0]
-    if r[6] != 32 or r[8] != 32 or r[7] == 100:
+    if fm_nc >= FM_CONV:
         return
-    id: uint32 = 0
-    i: uint32 = 0
-    while i < 6:
-        id = id * 10 + cast[uint32](r[i] - 48)
-        i = i + 1
-    p: uint32 = 9
-    while r[p] != 0 and r[p] != 32:
+    c: uint32 = fm_nc
+    p: uint32 = 0
+    while r[p] != 0 and r[p] != 32 and p < 23:
+        fm_cnum[c * 24 + p] = r[p]
         p = p + 1
-    if r[p] != 32:
+    fm_cnum[c * 24 + p] = 0
+    if r[p] != 32 or p == 0:
         return
     p = p + 1
-    nb: Array[24, uint8]
-    j: uint32 = 0
-    while r[p] != 0 and r[p] != 32 and j < 23:
-        nb[j] = r[p]
-        j = j + 1
+    u: uint32 = 0
+    while r[p] >= 48 and r[p] <= 57:
+        u = u * 10 + cast[uint32](r[p] - 48)
         p = p + 1
-    nb[j] = 0
+    fm_cunread[c] = cast[uint16](u)
+    if r[p] != 32 or r[p + 7] != 32 or r[p + 9] != 32:
+        return
+    fm_cflag[c] = r[p + 8]
+    p = p + 10
     while r[p] != 0 and r[p] != 32:
-        p = p + 1
+        p = p + 1                           # the time
     if r[p] == 32:
         p = p + 1
-    if thread != 0:
-        if _eq(&nb[0], &fm_peer[0]) == 0:
-            return
-        k: uint32 = fm_mtot % FM_MSG
-        fm_mflag[k] = r[7]
-        _show(&fm_mtext[k * FM_MTEXT], &r[p], FM_MTEXT)
-        fm_mtot = fm_mtot + 1
-        return
-    # the conversation of this number: found, or made (in place of the one
-    # whose last message is the oldest when the table is full)
-    c: uint32 = 0
-    old: uint32 = 0
-    while c < fm_nc:
-        if _eq(&nb[0], &fm_cnum[c * 24]) != 0:
-            break
-        if fm_cid[c] < fm_cid[old]:
-            old = c
-        c = c + 1
-    if c == fm_nc:
-        if fm_nc < FM_CONV:
-            fm_nc = fm_nc + 1
-        else:
-            c = old
-        _cpy(&fm_cnum[c * 24], &nb[0], 24)
-        fm_cunread[c] = 0
-    fm_cid[c] = id
-    fm_cflag[c] = r[7]
-    if r[7] == 117:
-        fm_cunread[c] = fm_cunread[c] + 1
-    _show(&fm_ctext[c * 44], &r[p], 44)
+    _show(&fm_ctext[c * 52], &r[p], 52)
+    ct_find(&fm_cnum[c * 24], &fm_cname[c * 24], 24)
+    fm_nc = fm_nc + 1
 
 
-# The log read through: the conversations (thread 0) or the open one's messages.
-def _scan(thread: uint32):
-    if thread != 0:
-        fm_mtot = 0
-    else:
-        fm_nc = 0
-    fm_up = 0
-    if ph_mount() < 0:
-        return
-    fd: int32 = sys_open_mode("/phone/sms/log", 0)
+# A file of lines read through, f called for each (in fm_row): 1 when it was there.
+def _lines(path: Ptr[uint8], threads: uint32) -> uint32:
+    fd: int32 = sys_open_mode(path, 0)
     if fd < 0:
-        return
-    fm_up = 1
+        return 0
     n: uint32 = 0
     while True:
         g: int64 = sys_read(fd, &fm_buf[0], 512)
@@ -189,29 +223,73 @@ def _scan(thread: uint32):
             i = i + 1
             if c == 10:
                 fm_row[n] = 0
-                if n >= 20:
-                    _line(thread)
+                if threads != 0:
+                    _tline()
+                elif n != 0 and fm_noff < FM_OFF:
+                    v: uint32 = 0
+                    k: uint32 = 0
+                    while fm_row[k] >= 48 and fm_row[k] <= 57:
+                        v = v * 10 + cast[uint32](fm_row[k] - 48)
+                        k = k + 1
+                    fm_off[fm_noff] = v
+                    fm_noff = fm_noff + 1
                 n = 0
             elif n < 258:
                 fm_row[n] = c
                 n = n + 1
     sys_close(fd)
-    if thread != 0:
+    return 1
+
+
+# The conversations.
+def _scan_list():
+    fm_nc = 0
+    fm_up = 0
+    if ph_mount() < 0:
         return
-    # the rows: the newest conversation first
-    k: uint32 = 0
-    while k < fm_nc:
-        fm_ord[k] = cast[uint8](k)
-        k = k + 1
-    k = 1
-    while k < fm_nc:
-        j: uint32 = k
-        while j > 0 and fm_cid[fm_ord[j]] > fm_cid[fm_ord[j - 1]]:
-            t: uint8 = fm_ord[j]
-            fm_ord[j] = fm_ord[j - 1]
-            fm_ord[j - 1] = t
-            j = j - 1
-        k = k + 1
+    ct_load()
+    fm_up = _lines("/phone/sms/threads", 1)
+    if fm_cscroll + FM_ROWS > fm_nc:
+        fm_cscroll = 0
+
+
+# The open conversation: where its messages are, and the FM_MSG that end
+# fm_mscroll back from the newest, read from the log.
+def _scan_thread():
+    fm_noff = 0
+    fm_mn = 0
+    fm_up = 0
+    if ph_mount() < 0:
+        return
+    if ph_write("/phone/sms/thread", &fm_peer[0], slen(&fm_peer[0])) < 0:
+        return
+    fm_up = _lines("/phone/sms/thread", 0)
+    if fm_mscroll >= fm_noff:
+        fm_mscroll = 0
+    fd: int32 = sys_open_mode("/phone/sms/log", 0)
+    if fd < 0:
+        return
+    while fm_mn < FM_MSG and fm_mscroll + fm_mn < fm_noff:
+        at: uint32 = fm_off[fm_noff - 1 - fm_mscroll - fm_mn]
+        sys_lseek(fd, cast[int64](at), 0)
+        g: int64 = sys_read(fd, &fm_row[0], 720)
+        if g < 12:
+            break
+        fm_row[g] = 0
+        # "ID FLAG TIME NUMBER TEXT"
+        p: uint32 = 9
+        while fm_row[p] != 0 and fm_row[p] != 32:
+            p = p + 1
+        if fm_row[p] == 32:
+            p = p + 1
+        while fm_row[p] != 0 and fm_row[p] != 32 and fm_row[p] != 10:
+            p = p + 1
+        if fm_row[p] == 32:
+            p = p + 1
+        fm_mflag[fm_mn] = fm_row[7]
+        _show(&fm_mtext[fm_mn * FM_MTEXT], &fm_row[p], FM_MTEXT)
+        fm_mn = fm_mn + 1
+    sys_close(fd)
 
 
 def fm_changed():
@@ -223,7 +301,7 @@ def fm_waiting() -> uint32:
     if fm_view != 1:
         return 0
     k: uint32 = 0
-    while k < FM_MSG and k < fm_mtot:
+    while k < fm_mn:
         if fm_mflag[k] == 113:
             return 1
         k = k + 1
@@ -241,11 +319,15 @@ def fm_kb() -> uint32:
 
 def _enter(number: Ptr[uint8]):
     _cpy(&fm_peer[0], number, 24)
+    ct_load()
+    ct_find(&fm_peer[0], &fm_pname[0], 24)
     fm_view = 1
     fm_newto = 0
+    fm_naming = 0
     fm_ntext = 0
     fm_text[0] = 0
     fm_note[0] = 0
+    fm_mscroll = 0
     fm_stale = 1
     # its messages are read now
     t: Array[40, uint8]
@@ -256,21 +338,29 @@ def _enter(number: Ptr[uint8]):
     ph_write("/phone/sms/ctl", &t[0], o[0])
 
 
+# The name line for a number (the Phone app asks: it has no keyboard).
+def fm_name(number: Ptr[uint8]):
+    _enter(number)
+    fm_naming = 1
+    _cpy(&fm_nm[0], &fm_pname[0], 24)
+
+
 def _send():
     if fm_ntext == 0 or fm_peer[0] == 0:
         return
     o: Array[1, uint32]
     o[0] = 0
-    put_s(&fm_buf[0], &o[0], "to ")
-    put_s(&fm_buf[0], &o[0], &fm_peer[0])
-    put_s(&fm_buf[0], &o[0], "\n")
-    put_s(&fm_buf[0], &o[0], &fm_text[0])
+    put_s(&fm_row[0], &o[0], "to ")
+    put_s(&fm_row[0], &o[0], &fm_peer[0])
+    put_s(&fm_row[0], &o[0], "\n")
+    put_s(&fm_row[0], &o[0], &fm_text[0])
     fm_note[0] = 0
-    if ph_mount() < 0 or ph_write("/phone/sms/send", &fm_buf[0], o[0]) < 0:
+    if ph_mount() < 0 or ph_write("/phone/sms/send", &fm_row[0], o[0]) < 0:
         _cpy(&fm_note[0], &ph_err[0], 52)
         return
     fm_ntext = 0
     fm_text[0] = 0
+    fm_mscroll = 0
     fm_stale = 1
 
 
@@ -279,9 +369,71 @@ def _fresh():
         return
     fm_stale = 0
     if fm_view == 1 and fm_newto == 0:
-        _scan(1)
+        _scan_thread()
     elif fm_view == 0:
-        _scan(0)
+        _scan_list()
+
+
+# A vertical flick of dy pixels: the conversations, or the messages, move.
+def fm_scroll(dy: int32) -> uint32:
+    if fm_view == 0:
+        if fm_nc <= FM_ROWS:
+            return 0
+        n: int32 = (0 - dy) / 50
+        if n == 0:
+            n = 1
+            if dy > 0:
+                n = -1
+        s: int32 = cast[int32](fm_cscroll) + n
+        if s < 0:
+            s = 0
+        if s > cast[int32](fm_nc - FM_ROWS):
+            s = cast[int32](fm_nc - FM_ROWS)
+        if cast[uint32](s) == fm_cscroll:
+            return 0
+        fm_cscroll = cast[uint32](s)
+        return 1
+    if fm_newto != 0 or fm_naming != 0 or fm_noff == 0:
+        return 0
+    # a flick down (dy > 0) shows older messages: three at a time
+    m: int32 = cast[int32](fm_mscroll)
+    if dy > 0:
+        m = m + 3
+    else:
+        m = m - 3
+    if m > cast[int32](fm_noff) - 1:
+        m = cast[int32](fm_noff) - 1
+    if m < 0:
+        m = 0
+    if cast[uint32](m) == fm_mscroll:
+        return 0
+    fm_mscroll = cast[uint32](m)
+    fm_stale = 1
+    return 1
+
+
+# What the text being written takes, as "152/160  1 SMS".
+def _count(t: Ptr[uint8]):
+    o: Array[1, uint32]
+    o[0] = 0
+    p: int32 = pdu_plan(&fm_text[0], fm_ntext)
+    if p < 0:
+        put_s(t, &o[0], "too long")
+        return
+    one: uint32 = 160
+    room: uint32 = 153
+    if pl_ucs2 != 0:
+        one = 70
+        room = 67
+    cap: uint32 = one
+    if p > 1:
+        cap = cast[uint32](p) * room
+    put_u(t, &o[0], cast[uint64](pl_units), 1)
+    put_s(t, &o[0], "/")
+    put_u(t, &o[0], cast[uint64](cap), 1)
+    put_s(t, &o[0], "  ")
+    put_u(t, &o[0], cast[uint64](p), 1)
+    put_s(t, &o[0], " SMS")
 
 
 def fm_draw(x0: int32, y0: int32, focus: uint32, h: int32):
@@ -298,11 +450,14 @@ def fm_draw(x0: int32, y0: int32, focus: uint32, h: int32):
         if fm_nc == 0:
             op_textc(x0, 320, y0 + 120, "No messages yet", FM_DIM)
         i: uint32 = 0
-        while i < fm_nc:
-            c: uint32 = cast[uint32](fm_ord[i])
+        while i < FM_ROWS and fm_cscroll + i < fm_nc:
+            c: uint32 = fm_cscroll + i
             y: int32 = y0 + 50 + cast[int32](i) * 50
             op_rfill(x0 + 12, y, 296, 44, 10, FM_SURF)
-            op_text(x0 + 24, y + 7, &fm_cnum[c * 24], FM_TXT)
+            if fm_cname[c * 24] != 0:
+                op_text(x0 + 24, y + 7, &fm_cname[c * 24], FM_TXT)
+            else:
+                op_text(x0 + 24, y + 7, &fm_cnum[c * 24], FM_TXT)
             col: uint32 = FM_DIM
             if fm_cunread[c] != 0:
                 col = FM_TXT
@@ -312,8 +467,13 @@ def fm_draw(x0: int32, y0: int32, focus: uint32, h: int32):
                 op_textc(x0 + 270, 26, y + 8, &t[0], FM_TXT)
             elif fm_cflag[c] == 102:
                 op_text(x0 + 240, y + 7, "not sent", FM_ACC)
-            op_textn(x0 + 24, y + 25, &fm_ctext[c * 44], slen(&fm_ctext[c * 44]), col)
+            s0: Ptr[uint8] = &fm_ctext[c * 52]
+            op_textn(x0 + 24, y + 25, s0, _cpo(s0, 44), col)
             i = i + 1
+        if fm_nc > FM_ROWS:
+            th: int32 = 400 * cast[int32](FM_ROWS) / cast[int32](fm_nc)
+            ty: int32 = 400 * cast[int32](fm_cscroll) / cast[int32](fm_nc)
+            op_rfill(x0 + 312, y0 + 50 + ty, 4, th, 2, FM_DIM)
         return
     # a conversation
     op_rfill(x0 + 8, y0 + 6, 36, 30, 10, FM_SURF)
@@ -324,52 +484,82 @@ def fm_draw(x0: int32, y0: int32, focus: uint32, h: int32):
         op_text(x0 + 90, y0 + 9, &fm_peer[0], FM_TXT)
         op_fill(x0 + 90 + cast[int32](slen(&fm_peer[0])) * 6, y0 + 8, 2, 14, FM_PRI)
         op_text(x0 + 56, y0 + 28, "the number, then Enter", FM_DIM)
+    elif fm_naming != 0:
+        op_text(x0 + 56, y0 + 6, "Name:", FM_DIM)
+        op_rfill(x0 + 92, y0 + 4, 172, 22, 6, FM_SURF)
+        op_text(x0 + 98, y0 + 9, &fm_nm[0], FM_TXT)
+        op_fill(x0 + 98 + cast[int32](_cps(&fm_nm[0])) * 6, y0 + 8, 2, 14, FM_PRI)
+        o[0] = 0
+        put_s(&t[0], &o[0], "for ")
+        put_s(&t[0], &o[0], &fm_peer[0])
+        put_s(&t[0], &o[0], ", then Enter")
+        op_text(x0 + 56, y0 + 28, &t[0], FM_DIM)
     else:
-        op_big(x0 + 56, y0 + 8, 2, &fm_peer[0], FM_TXT)
+        if fm_pname[0] != 0:
+            op_big(x0 + 56, y0 + 2, 2, &fm_pname[0], FM_TXT)
+            op_text(x0 + 56, y0 + 28, &fm_peer[0], FM_DIM)
+        else:
+            op_big(x0 + 56, y0 + 8, 2, &fm_peer[0], FM_TXT)
+        op_rfill(x0 + 232, y0 + 6, 36, 30, 10, FM_SURF)
+        op_icon(x0 + 242, y0 + 13, "pencil16", FM_TXT)
         op_rfill(x0 + 276, y0 + 6, 36, 30, 10, FM_SURF)
         op_icon(x0 + 286, y0 + 13, "phone16", FM_OK)
-    # the line being written, at the bottom, and Send
-    by: int32 = y0 + h - 34
-    op_rfill(x0 + 8, by, 244, 28, 8, FM_SURF)
-    n: uint32 = fm_ntext
-    a: uint32 = 0
-    if n > 38:
-        a = n - 38                      # its end is what is seen
-    if fm_newto == 0:
+    # the text being written, at the bottom: its last rows (three at most),
+    # what it takes, and Send
+    n: uint32 = _cps(&fm_text[0])
+    rows: uint32 = (n + 38) / 38
+    if rows > 3:
+        rows = 3
+    if fm_newto != 0 or fm_naming != 0:
+        rows = 1
+    bh: int32 = 14 + cast[int32](rows) * 14
+    by: int32 = y0 + h - 6 - bh
+    mtop: int32 = by                    # the bubbles end above this
+    op_rfill(x0 + 8, by, 244, bh, 8, FM_SURF)
+    if fm_newto == 0 and fm_naming == 0:
         if n == 0:
             op_text(x0 + 22, by + 8, "Message", FM_DIM)
+            op_fill(x0 + 16, by + 7, 2, 14, FM_PRI)
         else:
-            _show(&t[0], &fm_text[a], 40)
-            op_text(x0 + 16, by + 8, &t[0], FM_TXT)
-        op_fill(x0 + 16 + cast[int32](n - a) * 6, by + 7, 2, 14, FM_PRI)
+            all: uint32 = (n + 38) / 38     # rows of the whole text (the cursor has the place after it)
+            r0: uint32 = all - rows
+            q: uint32 = 0
+            while q < rows:
+                a: uint32 = _cpo(&fm_text[0], (r0 + q) * 38)
+                b: uint32 = _cpo(&fm_text[0], (r0 + q + 1) * 38)
+                op_textn(x0 + 16, by + 8 + cast[int32](q) * 14, &fm_text[a], b - a, FM_TXT)
+                q = q + 1
+            op_fill(x0 + 16 + cast[int32](n - (all - 1) * 38) * 6, by + 7 + cast[int32](rows - 1) * 14, 2, 14, FM_PRI)
+            _count(&t[0])
+            op_text(x0 + 312 - cast[int32](slen(&t[0])) * 6, by - 15, &t[0], FM_DIM)
+            mtop = by - 14
     sc: uint32 = FM_SURF
-    if n != 0 and fm_newto == 0:
+    if n != 0 and fm_newto == 0 and fm_naming == 0:
         sc = FM_PRI
-    op_rfill(x0 + 258, by, 54, 28, 8, sc)
-    op_textc(x0 + 258, 54, by + 8, "Send", FM_TXT)
+    op_rfill(x0 + 258, by + bh - 28, 54, 28, 8, sc)
+    op_textc(x0 + 258, 54, by + bh - 20, "Send", FM_TXT)
     if fm_note[0] != 0:
-        op_textc(x0, 320, by - 16, &fm_note[0], FM_ACC)
-        by = by - 18
+        op_textc(x0, 250, mtop - 16, &fm_note[0], FM_ACC)
+        mtop = mtop - 18
     # the messages, the newest lowest, as many as fit above the line
     k: uint32 = 0
-    y2: int32 = by - 6
-    while k < FM_MSG and k < fm_mtot and fm_newto == 0:
-        m: uint32 = (fm_mtot - 1 - k) % FM_MSG
-        s: Ptr[uint8] = &fm_mtext[m * FM_MTEXT]
-        l: uint32 = slen(s)
-        rows: uint32 = (l + FM_COLS - 1) / FM_COLS
-        if rows == 0:
-            rows = 1
-        bh: int32 = cast[int32](rows) * 14 + 8
-        if y2 - bh < y0 + 42:
+    y2: int32 = mtop - 6
+    while k < fm_mn and fm_newto == 0 and fm_naming == 0:
+        s: Ptr[uint8] = &fm_mtext[k * FM_MTEXT]
+        l: uint32 = _cps(s)
+        mr: uint32 = (l + FM_COLS - 1) / FM_COLS
+        if mr == 0:
+            mr = 1
+        mh: int32 = cast[int32](mr) * 14 + 8
+        if y2 - mh < y0 + 42:
             break
-        y2 = y2 - bh
+        y2 = y2 - mh
         w: int32 = cast[int32](l) * 6 + 16
-        if rows > 1:
+        if mr > 1:
             w = cast[int32](FM_COLS) * 6 + 16
         if w < 28:
             w = 28
-        f: uint8 = fm_mflag[m]
+        f: uint8 = fm_mflag[k]
         bx: int32 = x0 + 8
         bc: uint32 = FM_SURF
         tc: uint32 = FM_TXT
@@ -381,17 +571,22 @@ def fm_draw(x0: int32, y0: int32, focus: uint32, h: int32):
                 tc = FM_DIM
             elif f == 102:
                 bc = 0x7f1d1d           # was not sent
-        op_rfill(bx, y2, w, bh - 4, 8, bc)
-        q: uint32 = 0
-        while q < rows:
-            e: uint32 = l - q * FM_COLS
-            if e > FM_COLS:
-                e = FM_COLS
-            op_textn(bx + 8, y2 + 3 + cast[int32](q) * 14, &s[q * FM_COLS], e, tc)
-            q = q + 1
+        op_rfill(bx, y2, w, mh - 4, 8, bc)
+        q2: uint32 = 0
+        while q2 < mr:
+            a2: uint32 = _cpo(s, q2 * FM_COLS)
+            b2: uint32 = _cpo(s, (q2 + 1) * FM_COLS)
+            op_textn(bx + 8, y2 + 3 + cast[int32](q2) * 14, &s[a2], b2 - a2, tc)
+            q2 = q2 + 1
         k = k + 1
-    if fm_newto == 0 and fm_mtot == 0:
-        op_textc(x0, 320, y0 + 60, "No messages with this number yet", FM_DIM)
+    if fm_newto == 0 and fm_naming == 0:
+        if fm_noff == 0:
+            op_textc(x0, 320, y0 + 60, "No messages with this number yet", FM_DIM)
+        elif fm_mscroll != 0:
+            o[0] = 0
+            put_u(&t[0], &o[0], cast[uint64](fm_mscroll), 1)
+            put_s(&t[0], &o[0], " newer below")
+            op_textc(x0, 320, y0 + 40, &t[0], FM_DIM)
 
 
 # A tap at (x, y) in the window of height h: 1 when it did something.
@@ -399,32 +594,52 @@ def fm_tap(x: int32, y: int32, h: int32) -> uint32:
     if fm_view == 0:
         if y < 44 and x >= 228:
             fm_peer[0] = 0
+            fm_pname[0] = 0
             fm_view = 1
             fm_newto = 1
+            fm_naming = 0
             fm_ntext = 0
             fm_text[0] = 0
             fm_note[0] = 0
-            fm_mtot = 0
+            fm_mn = 0
+            fm_noff = 0
             return 1
-        if y >= 50 and y < 50 + cast[int32](fm_nc) * 50:
-            _enter(&fm_cnum[cast[uint32](fm_ord[(y - 50) / 50]) * 24])
+        if y >= 50 and y < 50 + cast[int32](FM_ROWS) * 50 and fm_cscroll + cast[uint32]((y - 50) / 50) < fm_nc:
+            _enter(&fm_cnum[(fm_cscroll + cast[uint32]((y - 50) / 50)) * 24])
             return 1
         return 0
     if y < 42 and x < 52:
         fm_view = 0
+        fm_naming = 0
         fm_stale = 1
         return 1
-    if y < 42 and x >= 268 and fm_newto == 0:
+    if y < 42 and x >= 268 and fm_newto == 0 and fm_naming == 0:
         _cpy(&fm_call[0], &fm_peer[0], 24)
+        return 1
+    if y < 42 and x >= 226 and x < 268 and fm_newto == 0 and fm_naming == 0:
+        fm_naming = 1
+        _cpy(&fm_nm[0], &fm_pname[0], 24)
         return 1
     if y >= h - 40 and x >= 252:
         if fm_newto != 0:
             if fm_peer[0] != 0:
                 _enter(&fm_peer[0])
+        elif fm_naming != 0:
+            _named()
         else:
             _send()
         return 1
     return 0
+
+
+# The name typed is kept (an empty one takes the contact away).
+def _named():
+    if ct_put(&fm_peer[0], &fm_nm[0]) < 0:
+        _cpy(&fm_note[0], "the contacts could not be written", 52)
+    fm_naming = 0
+    ct_load()
+    ct_find(&fm_peer[0], &fm_pname[0], 24)
+    fm_stale = 1
 
 
 # A key: 1 when it was the app's.
@@ -432,6 +647,9 @@ def fm_key(c: uint32) -> uint32:
     if fm_view == 0:
         return 0
     if c == 27:
+        if fm_naming != 0:
+            fm_naming = 0
+            return 1
         fm_view = 0
         fm_stale = 1
         return 1
@@ -447,15 +665,33 @@ def fm_key(c: uint32) -> uint32:
         else:
             return 0
         return 1
+    if fm_naming != 0:
+        m: uint32 = slen(&fm_nm[0])
+        if c == 13 or c == 10:
+            _named()
+        elif c == 8 or c == 127:
+            while m > 0 and (fm_nm[m - 1] & 0xC0) == 0x80:
+                m = m - 1
+            if m > 0:
+                m = m - 1
+            fm_nm[m] = 0
+        elif c >= 32 and c < 127 and m < 22:
+            fm_nm[m] = cast[uint8](c)
+            fm_nm[m + 1] = 0
+        else:
+            return 0
+        return 1
     if c == 13 or c == 10:
         _send()
         return 1
     if c == 8 or c == 127:
+        while fm_ntext > 0 and (fm_text[fm_ntext - 1] & 0xC0) == 0x80:
+            fm_ntext = fm_ntext - 1
         if fm_ntext > 0:
             fm_ntext = fm_ntext - 1
-            fm_text[fm_ntext] = 0
+        fm_text[fm_ntext] = 0
         return 1
-    if c >= 32 and c < 127 and fm_ntext < 300:
+    if c >= 32 and c < 127 and fm_ntext < FM_TEXT - 1:
         fm_text[fm_ntext] = cast[uint8](c)
         fm_ntext = fm_ntext + 1
         fm_text[fm_ntext] = 0
@@ -468,12 +704,15 @@ def fm_sub(out: Ptr[uint8]):
     o: Array[1, uint32]
     o[0] = 0
     if fm_view == 1 and fm_peer[0] != 0:
-        put_s(out, &o[0], &fm_peer[0])
+        if fm_pname[0] != 0:
+            put_s(out, &o[0], &fm_pname[0])
+        else:
+            put_s(out, &o[0], &fm_peer[0])
         return
     u: uint32 = 0
     i: uint32 = 0
     while i < fm_nc:
-        u = u + fm_cunread[i]
+        u = u + cast[uint32](fm_cunread[i])
         i = i + 1
     put_u(out, &o[0], cast[uint64](u), 1)
     put_s(out, &o[0], " unread")

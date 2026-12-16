@@ -1314,7 +1314,8 @@ class Link:
                     self.modem.advance(time.monotonic() - self.t0)
                     if self.lines:
                         data = self._lines(data)
-                    self.modem.feed(data)
+                    if data:
+                        self.modem.feed(data)
 
     def _lines(self, data):
         """Take the line changes (0xFF and a letter) out of the bytes; the rest."""
@@ -1322,7 +1323,8 @@ class Link:
         for b in data:
             if self.esc:
                 self.esc = False
-                self.modem.feed(bytes(out))
+                if out:
+                    self.modem.feed(bytes(out))
                 out = bytearray()
                 self.modem.line_change(chr(b))
             elif b == 0xFF:

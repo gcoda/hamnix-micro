@@ -30,6 +30,8 @@
 #                        phone and sms are in /bin (tests/imxrt/kitphone.sh);
 #                        the session's `modem` writes the modem's script,
 #                        $B/modem.log is its log
+#                        and the card has etc/phone.conf (poll 20, sleep on):
+#                        the boot shell starts phoned as a service
 #   KITSYS_MODEM=NAME    ... the modem's personality (generic, simcom,
 #                        quectel; default quectel)
 set -uo pipefail
@@ -98,6 +100,12 @@ mmd -i $B/card.img ::mp3/tbin || exit 1
 for p in thrtest p9test exportfs hello ptest; do mcopy -i $B/card.img $T/user/$p ::mp3/tbin/$p || exit 1; done
 if [ -n "${KITSYS_CARD_RUNLEVEL:-}" ]; then
     mmd -i $B/card.img ::etc && printf '%s\n' "$KITSYS_CARD_RUNLEVEL" > $B/runlevel.txt && mcopy -i $B/card.img $B/runlevel.txt ::etc/runlevel || exit 1
+fi
+if [ -n "${KITSYS_PHONE:-}" ]; then
+    # a modem's line is configured, on the card (the Teensy's /etc is memory):
+    # the boot shell starts phoned by itself (docs/phone.md 3b)
+    [ -n "${KITSYS_CARD_RUNLEVEL:-}" ] || mmd -i $B/card.img ::etc || exit 1
+    printf '# the kit test\x27s modem (tests/imxrt/kitphone.sh)\npoll 20\nsleep on\nwake 20\n' > $B/phone.conf && mcopy -i $B/card.img $B/phone.conf ::etc/phone.conf || exit 1
 fi
 mkdir -p $B/mp3ref && ${HOSTCC:-cc} -O2 -Ithird_party/minimp3 -o $B/mp3ref/mp3ref tests/imxrt/mp3ref.c || exit 1
 for f in $B/gen/mp3/*.mp3; do $B/mp3ref/mp3ref "$f" $B/mp3ref/$(basename "$f" .mp3).raw > /dev/null || exit 1; done
