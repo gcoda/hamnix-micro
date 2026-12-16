@@ -209,6 +209,13 @@ STRIP   ?= llvm-strip
 .SECONDARY:
 .PHONY: all test run size measure irqoff clean compiler test-teensy test-m4 flash
 all: $(IMAGES:%=$(B)/%.elf) $(BOARD_ALL)
+# The QEMU boards' card: `make` builds it with the image, as docs/hosted.md
+# and tools/hamnix say it does (until 2026-12-15 only `make test` and `make
+# run` did, and tools/hamnix after a plain `make` stopped with "no card
+# image ... run make").
+ifneq ($(filter qemu-mps2 qemu-m4,$(BOARD)),)
+all: $(B)/sd.img
+endif
 
 # Bootstrap the compiler in ITS tree if its binary is missing or older than
 # its sources (the Python seed compiles the self-hosted compiler; ~7 s).

@@ -36,7 +36,7 @@ How a line (or a statement inside a block) is read:
 | a name alone | the variable's value if it is one, else the command | `x`, `ls` |
 | a name and an operator with blanks (`a + b`, `a << 1`, `ls > out`) | the expression when the name is a variable, else the command | |
 | anything else | a command with arguments | `ls -l /tmp`, `grep x f \| wc -l &` |
-| `/`, `./`, `~/`, `$`, `>`, `<`, `\|`, `;`, `!`, a backquote | a command line | `./run.sh`, `> /tmp/empty` |
+| `/`, `./`, `~/`, `$`, `>`, `<`, `\|`, `;`, `!`, a backquote | a command line | `./run.sh`, `$cmd arg` (a redirection alone, `> /tmp/empty`, is "parse error: empty command": `echo -n > /tmp/empty`) |
 
 A command line is the shell's: pipes, redirections (`>`, `>>`, `<`,
 `2>`, `2>&1`), `&` and jobs, globs, here-documents (`<<`, `<<-`, quoted end
@@ -275,7 +275,8 @@ reading said errno 2.
 
 **`open(DIR)` opens a directory for reading**, as Plan 9 reads a
 directory as a file (CPython refuses with `IsADirectoryError`): `read()`
-gives the names in it, a line each, in the order `ls` shows them (a union
+gives the names in it, a line each, in the directory's own order, which
+`ls -U` shows (`ls` sorts since 2026-12-15) (a union
 directory: every member's names, each once); `readline()`, `readlines()`
 and iteration give a name at a time; `os.listdir` reads the same text.
 Opening a directory for writing or appending raises `OSError` 21 (`Is a

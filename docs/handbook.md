@@ -2046,7 +2046,8 @@ test` and `make test-m4`, section 8c). Emulator only.
   the device.
 * **What the programs gained** on the way, because a Linux user types
   it: `cat -n`, `-` and `--`; `ls` sorted (the names came in the
-  directory's order), `ls -d` (`ls -d DIR` and `ls -ld DIR` printed
+  directory's order; `ls -U` still shows that, and with it the order of a
+  union directory's members), `ls -d` (`ls -d DIR` and `ls -ld DIR` printed
   nothing), `-r`, `-h`; `cp SRC... DIR` and `mv SRC... DIR` (`cp a b dir`
   copied a onto b and said nothing), `cp -R`; `mv` of a directory where
   the kernel has a rename (files in memory, the flash file system:

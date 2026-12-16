@@ -512,6 +512,7 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'cp -r /tmp/dir /tmp/dtree'
     sh 'cat /tmp/dtree/f1'
     sh 'mv /tmp/dir /tmp/dmoved'
+    sh 'cat /tmp/dmoved/f1 | tr a-z A-Z | tr - _ ; ls -d /tmp/dir ; mv /tmp/dmoved /sd/dmoved'
     sh 'mv /tmp/copy /tmp/dtree'
     sh 'ls /tmp/dtree | sort | tr a-z A-Z'
     sh 'cp /tmp/dtree/f1 /tmp/dtree'
@@ -840,8 +841,8 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     # a union bind or mount at a directory nothing is bound at keeps the
     # directory as a member (Plan 9's rule, 2026-12-09); unmount restores it
     sh 'mkdir /tmp/pu ; echo mine > /tmp/pu/own ; mkdir /tmp/pv ; echo theirs > /tmp/pv/other ; echo theirs > /tmp/pv/own'
-    sh 'bind -a /tmp/pv /tmp/pu ; echo p9rule-a ; ls /tmp/pu ; cat /tmp/pu/own ; cat /proc/self/ns | grep /tmp/pu'
-    sh 'unmount /tmp/pu ; bind -b /tmp/pv /tmp/pu ; echo p9rule-b ; ls /tmp/pu ; cat /tmp/pu/own ; unmount /tmp/pu ; ls /tmp/pu'
+    sh 'bind -a /tmp/pv /tmp/pu ; echo p9rule-a ; ls -U /tmp/pu ; cat /tmp/pu/own ; cat /proc/self/ns | grep /tmp/pu'
+    sh 'unmount /tmp/pu ; bind -b /tmp/pv /tmp/pu ; echo p9rule-b ; ls -U /tmp/pu ; cat /tmp/pu/own ; unmount /tmp/pu ; ls /tmp/pu'
     sh 'bind -ac /tmp/pv /tmp/pu ; echo viac > /tmp/pu/created ; unmount /tmp/pu ; echo p9rule-c ; ls /tmp/pu ; cat /tmp/pv/created'
     sh 'bind -a /tmp/pv /tmp/pu ; touch /tmp/pu/new || echo p9rule-n ; echo more >> /tmp/pu/other ; cat /tmp/pv/other ; mkdir /tmp/pu/d ; ls /tmp/pu | wc ; unmount /tmp/pu'
     sh 'bind -c /tmp/pu /tmp/pu ; bind -a /tmp/pv /tmp/pu ; echo p9rule-s ; echo here > /tmp/pu/self ; unmount /tmp/pu ; cat /tmp/pu/self ; rm /tmp/pu/self ; ls /tmp/pv | wc ; echo theirs > /tmp/pv/other'
@@ -1155,7 +1156,9 @@ expect "ls -l of a program is its line, not the program" $S '^-r-xr-xr-x hmicro 
 expect "ls with several paths: the files, then each directory under its name" $S '^/tmp/dir:$'
 expect "cp refuses a directory without -r" $S '^cp: /tmp/dir is a directory \(not copied; cp -r copies it\)$'
 expect "cp -r copies a /tmp directory as a directory" $S '^in-dir$'
-expect "mv refuses a directory" $S '^mv: /tmp/dir is a directory \(not moved\)$'
+expect "mv renames a directory of / (the kernel's rename: nothing is copied)" $S '^IN_DIR$'
+expect "... the old name is gone" $S '^ls: /tmp/dir: no such file or directory$'
+expect "mv refuses to move a directory to another file system, with the reason" $S '^mv: /tmp/dmoved is a directory \(not moved: .*; cp -r and rm -r move one between file systems\)$'
 expect "mv of a file onto a directory puts it inside" $S '^COPY$'
 expect "cp of a file onto its own directory is refused" $S '^cp: /tmp/dtree/f1 and /tmp/dtree/f1 are the same file \(not copied\)$'
 expect "... and the file is not emptied" $S '^IN-DIR$'
@@ -1364,7 +1367,7 @@ seq_is p9-new 2 "through-the-mount appended " "9p: a file created through the mo
 seq_is p9-five 1 "9 9 18 " "9p: a program's output redirected onto the mount with > and >>, read back with <"
 seq_is p9-errs 1 "ls: /nonexistent: no such file or directory " "9p: > file 2>&1 onto the mount"
 expect "9p: a program copied to the mount runs from it" $S '^  arg: ran-from-9p$'
-seq_is p9-after 6 "renamed sub five errs hello made " "9p: mkdir, rm and mv through the mount"
+seq_is p9-after 6 "errs five hello made renamed sub " "9p: mkdir, rm and mv through the mount"
 expect "9p: a name the server does not have" $S '^cat: cannot open /n/ex/gone: .*file does not exist'
 seq_is p9-union 3 "7 7 39 local-file exported-deep " "9p: mount -a adds the server after a local directory: one listing, files of both"
 expect "9p: ... /proc/self/ns shows the flag" $S '^mount -a /srv/ex /tmp/u9$'

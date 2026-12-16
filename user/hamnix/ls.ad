@@ -28,7 +28,8 @@
 # Hamnix Micro, the QA pass of 2026-12-15: the names are sorted (they came
 # in the directory's order), -d lists a directory as itself (`ls -d DIR`
 # and `ls -ld DIR` printed nothing), -r reverses, -h prints sizes with a
-# unit, an option ls does not have is refused (it was ignored), and a line
+# unit, -U lists in the directory's own order (GNU's: a union directory
+# shows its members in the order they were bound), an option ls does not have is refused (it was ignored), and a line
 # is one write (lib/cli.ad).  The long line's form is unchanged: MODE
 # OWNER SIZE [DATE], a tab, the name.
 
@@ -281,6 +282,7 @@ ls_all: int32 = 0
 ls_rev: int32 = 0                   # -r
 ls_human: int32 = 0                 # -h
 ls_dirself: int32 = 0               # -d
+ls_unsorted: int32 = 0              # -U: the directory's own order (a union: its members' order)
 
 
 def ls_u32(o: uint64) -> uint32:
@@ -502,7 +504,9 @@ def ls_dir(target: Ptr[char], long_mode: int32) -> int32:
             cli_err("listing TRUNCATED (LS_LISTBUF bytes): the output is INCOMPLETE")
             ls_nomem = 0
             return 1
-    sorted: int32 = ls_index(total)
+    sorted: int32 = 0
+    if ls_unsorted == 0:
+        sorted = ls_index(total)
     pl: uint64 = 0
     if long_mode != 0 and ls_recs == 0:
         while target[pl] != 0 and pl < 250:
@@ -574,11 +578,11 @@ def ls_dir(target: Ptr[char], long_mode: int32) -> int32:
 # /tmp/t` printed the file's contents.)
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
     cli_prog = "ls"
-    cli_usage = "usage: ls [-l] [-a] [-d] [-r] [-h] [PATH...]   (-l: long; -a: names with a dot too; -d: a directory itself; -r: reversed; -h: sizes with a unit)"
+    cli_usage = "usage: ls [-l] [-a] [-d] [-r] [-h] [-U] [PATH...]   (-l: long; -a: names with a dot too; -d: a directory itself; -r: reversed; -h: sizes with a unit; -U: not sorted)"
     long_mode: int32 = 0
     cwd_buf: Array[256, uint8]
     while True:
-        c: int32 = cli_opt(argc, argv, "laAd1rh")
+        c: int32 = cli_opt(argc, argv, "laAd1rhU")
         if c == 0:
             break
         if c == 108:
@@ -591,6 +595,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             ls_rev = 1
         elif c == 104:
             ls_human = 1
+        elif c == 85:
+            ls_unsorted = 1
     npaths: int32 = argc - cli_i
     if npaths == 0 and ls_dirself == 0:
         target: Ptr[char] = cast[Ptr[char]]("/")
