@@ -47,6 +47,7 @@ from board.shell import (
 from lib.py.shell import (
     hpy_have, hpy_start, hpy_started, hpy_run_file, hpy_set_argv, hpy_path_add, hpy_run_string,
     hpy_rebase, hpy_rsize, hpy_run_text, hpy_exit_asked, hpy_set_status, hpy_interrupt, hpy_intr_take, hpy_trim, hpy_run_text_rel, hpy_ns_query, hpy_idle,
+    hpy_is_func, hpy_call_func, hpy_stage_broken,
 )
 
 # Memory measurement (empty functions unless built with SHMEM_STAT=1).
@@ -62,7 +63,7 @@ extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 from lib.p9 import (
     spawn, p9_note, p9_listdir, p9_is_dir_buf,
     spawn_pipeline_stage, p9_pipe_pins_release,
-    P9_PIPE_PIN_W, P9_PIPE_PIN_R, P9_PIPE_PIN_RA, P9_PIPE_PIN_RB,
+    P9_PIPE_PIN_W, P9_PIPE_PIN_R, P9_PIPE_PIN_RA, P9_PIPE_PIN_RB, P9_PIPE_PIN_XA, P9_PIPE_PIN_XB,
 )
 extern def sys_waitpid(pid: int32) -> int64
 
@@ -1251,6 +1252,8 @@ def cstr_eq(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
 # what it wrote beyond the pipe's 4096 bytes was dropped, status 0.
 # The bytes written, or the kernel's error.
 sh_out_lost: int32 = 0
+fn_stage_depth: int32 = 0               # a function of the language runs as a stage of a pipeline (_run_fn_stage)
+fn_stage_epipe: int32 = 0               # ... and its reader has gone (_hamsh_on_note): what fails now is not said
 
 
 def sh_write(fd: int32, buf: Ptr[uint8], n: uint64, quiet: int32) -> int64:
@@ -1258,6 +1261,9 @@ def sh_write(fd: int32, buf: Ptr[uint8], n: uint64, quiet: int32) -> int64:
     while done < n:
         r: int64 = sys_write(fd, cast[Ptr[uint8]](cast[uint64](buf) + done), n - done)
         if r <= 0:
+            if r == -32 and fn_stage_depth > 0:
+                fn_stage_epipe = 1
+                quiet = 1               # a function stage whose reader went away: ended without a word (_hamsh_on_note)
             if fd == 1 and sh_out_lost == 0 and quiet == 0:
                 sh_out_lost = 1
                 why: Array[128, uint8]
@@ -1809,11 +1815,15 @@ def _hd_walk(buf: Ptr[uint8], n: uint64, start: uint64, close: int32) -> uint64:
     return seen
 
 
+lex_gen: uint32 = 0                     # lex_line calls so far (_run_cmdline_inner: were its tokens replaced?)
+
+
 def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
     sb_ind_stack: Ptr[int32] = cast[Ptr[int32]](&sb_emerg[0])
     # Tokenize buf[0..n) into the tok_* arrays. Returns 0 on success,
     # -1 on a lexical error (unterminated quote/brace). A trailing
     # TK_EOF is always appended.
+    lex_gen = lex_gen + 1
     tok_count = 0
     lex_error = 0
     _lex_saw_sep = 1                          # first token is never "glued"
@@ -5083,6 +5093,8 @@ def _path_execable(path: Ptr[uint8]) -> int32:
 # sites below stay one-liners.
 sr_in_pipe:  int32 = -1
 sr_out_pipe: int32 = -1
+sr_in_kind:  int32 = 2                  # DEVFD_PIPE_R, or DEVFD_FILE / DEVFD_CHAN: a stage's spilled output (run_pipeline)
+sr_out_kind: int32 = 3                  # DEVFD_PIPE_W, or a file
 
 
 def _spawn_at(path: Ptr[char], argv: Ptr[uint64],
@@ -5097,7 +5109,7 @@ def _spawn_at(path: Ptr[char], argv: Ptr[uint64],
     # spawn_pipeline_stage header. The caller has already pinned the pipe
     # ends' refcounts at P9_PIPE_PIN_W / P9_PIPE_PIN_R.
     if sr_in_pipe >= 0 or sr_out_pipe >= 0:
-        return spawn_pipeline_stage(path, argv, sr_in_pipe, sr_out_pipe, envp)
+        return spawn_pipeline_stage(path, argv, sr_in_kind, sr_in_pipe, sr_out_kind, sr_out_pipe, envp)
     return spawn(path, argv, SPAWN_STDIO_NS, SPAWN_STDIO_NS, envp)
 
 
@@ -5678,6 +5690,9 @@ def builtin_export(argc: int32) -> int32:
 def _echo_failed() -> int32:
     # Hamnix Micro: the line could not be written (a device file that
     # refused the command, a full file system): say why, status 1.
+    if fn_stage_epipe != 0:
+        errstr_buf[0] = 0           # a function stage whose reader has gone: ended without a word
+        return 1
     why: Array[128, uint8]
     why[0] = 0
     sys_errstr(&why[0], 128)
@@ -7709,7 +7724,7 @@ def _builtin_dispatch_kind_check(cmd: Ptr[uint8]) -> int32:
 
 def run_builtin(cmd: Ptr[uint8], argc: int32) -> int32:
     rc: int32 = _builtin_dispatch(cmd, argc)
-    if rc > 0 and errstr_buf[0] != 0:
+    if rc > 0 and errstr_buf[0] != 0 and fn_stage_epipe == 0:
         # "cmd: reason" on the standard error, one write (2026-12-15: it
         # went to the standard output in four writes, and a reason that
         # names the command itself gave "read: read: usage: ...")
@@ -8163,7 +8178,8 @@ def _route_self_stdio(fdnum: int32, fdname: Ptr[char]):
 
 
 def _run_builtin_in_pipeline(cmdnode: int32, cmd: Ptr[uint8], argc: int32,
-                             in_pipe: int32, out_pipe: int32,
+                             in_kind: int32, in_pipe: int32,
+                             out_kind: int32, out_pipe: int32,
                              do_wait: int32) -> int32:
     # A builtin that is a PIPELINE STAGE must run as a real PROCESS.
     #
@@ -8175,10 +8191,15 @@ def _run_builtin_in_pipeline(cmdnode: int32, cmd: Ptr[uint8], argc: int32,
     #      with no writer, read instant EOF and printed 0. The left-hand
     #      side of a pipe silently bypassed the pipe.
     #
-    #   2. DEADLOCK. run_pipeline launches stages in order, so an inline
-    #      builtin runs to completion BEFORE its reader exists. Any
-    #      builtin whose output exceeds the pipe buffer would block
-    #      forever with nothing on the other end.
+    #   2. DEADLOCK. An inline builtin runs to completion before the
+    #      shell can start anything else.  run_pipeline therefore starts
+    #      the programs this stage writes to FIRST (since 2026-12-16; it
+    #      launched the stages in order, so the builtin ran before its
+    #      reader existed and could write the pipe's 4096 bytes at most),
+    #      and a stage the shell runs that feeds another one gets a file
+    #      (a spill) instead of a pipe.  The child, a vfork child, may then
+    #      sleep on a full pipe: the reader is running (fs/hvfs.ad lets a
+    #      vfork child sleep on a pipe whose reader is not its parent).
     #
     #   3. THE WAIT CONTRACT. run_pipeline stores what this function
     #      returns in pl_pids and sys_waitpid()s it. The inline arm
@@ -8209,9 +8230,9 @@ def _run_builtin_in_pipeline(cmdnode: int32, cmd: Ptr[uint8], argc: int32,
     # drop its own pin immediately afterwards. The count is >= 1 from
     # before the fork until the child exits and devfd_free_row runs.
     if out_pipe >= 0:
-        sys_fdbind(0, P9_PIPE_PIN_W, DEVFD_PIPE_W, out_pipe)
+        sys_fdbind(0, P9_PIPE_PIN_W, out_kind, out_pipe)
     if in_pipe >= 0:
-        sys_fdbind(0, P9_PIPE_PIN_R, DEVFD_PIPE_R, in_pipe)
+        sys_fdbind(0, P9_PIPE_PIN_R, in_kind, in_pipe)
     pid: int32 = sh_rfork(RFPROC | RFFDG_BIT | RFNAMEG)
     if pid < 0:
         # Drop the pins we just took; nothing inherited them.
@@ -8233,10 +8254,10 @@ def _run_builtin_in_pipeline(cmdnode: int32, cmd: Ptr[uint8], argc: int32,
         # process holds exactly one reference per end — otherwise the
         # writer count never reaches 0 and the reader never sees EOF.
         if in_pipe >= 0:
-            sys_fdbind(0, 0, DEVFD_PIPE_R, in_pipe)
+            sys_fdbind(0, 0, in_kind, in_pipe)
             _route_self_stdio(0, cast[Ptr[char]]("/fd/0"))
         if out_pipe >= 0:
-            sys_fdbind(0, 1, DEVFD_PIPE_W, out_pipe)
+            sys_fdbind(0, 1, out_kind, out_pipe)
             _route_self_stdio(1, cast[Ptr[char]]("/fd/1"))
         p9_pipe_pins_release()
         # An explicit redirect on the stage still wins over the pipe
@@ -8282,6 +8303,18 @@ def run_one_command_x(cmdnode: int32, in_pipe: int32, out_pipe: int32,
     # exec_statement already built argv to dispatch the exit/help
     # builtins, so a rebuild here would spawn the substitution twice.
     sh_out_lost = 0                     # (sh_out: a lost write is said once for a command)
+    # what in_pipe / out_pipe are: pipe slots, unless run_pipeline said
+    # otherwise for this one call (a spill file's slot)
+    ik: int32 = DEVFD_PIPE_R
+    ok: int32 = DEVFD_PIPE_W
+    if stage_in_kind != 0:
+        ik = stage_in_kind
+    if stage_out_kind != 0:
+        ok = stage_out_kind
+    fn_ok: int32 = stage_fn_ok
+    stage_in_kind = 0
+    stage_out_kind = 0
+    stage_fn_ok = 0
     argc: int32 = 0
     if prebuilt != 0:
         argc = cast[int32](argv_n)
@@ -8314,7 +8347,7 @@ def run_one_command_x(cmdnode: int32, in_pipe: int32, out_pipe: int32,
         # an exit status where a PID is required. Fork it.
         if in_pipe >= 0 or out_pipe >= 0:
             return _run_builtin_in_pipeline(cmdnode, cmd, argc,
-                                            in_pipe, out_pipe, do_wait)
+                                            ik, in_pipe, ok, out_pipe, do_wait)
         ctx: Array[3, int32]
         has_redir: int32 = _cmd_has_redirect(cmdnode)
         wire_rc: int32 = 0
@@ -8335,6 +8368,13 @@ def run_one_command_x(cmdnode: int32, in_pipe: int32, out_pipe: int32,
             _unwire_redirects_self(&ctx[0])
         return rc_builtin
 
+    # A function of the language as a stage of a pipeline (`f | wc -l`):
+    # run_pipeline found it one and runs it in its turn (fn_ok); the shell
+    # calls it itself, with its standard input and output those of the
+    # stage.
+    if fn_ok != 0 and (in_pipe >= 0 or out_pipe >= 0):
+        return _run_fn_stage(cmdnode, cmd, argc, ik, in_pipe, ok, out_pipe)
+
     if _cmd_has_redirect(cmdnode) != 0:
         if _redirects_check(cmdnode) != 0:
             if do_wait == 0:
@@ -8351,11 +8391,13 @@ def run_one_command_x(cmdnode: int32, in_pipe: int32, out_pipe: int32,
     # racing past a parent-side bind and writing to the inherited console.
     # See lib/p9.ad :: spawn_pipeline_stage for the full argument.
     if out_pipe >= 0:
-        sys_fdbind(0, P9_PIPE_PIN_W, DEVFD_PIPE_W, out_pipe)
+        sys_fdbind(0, P9_PIPE_PIN_W, ok, out_pipe)
     if in_pipe >= 0:
-        sys_fdbind(0, P9_PIPE_PIN_R, DEVFD_PIPE_R, in_pipe)
+        sys_fdbind(0, P9_PIPE_PIN_R, ik, in_pipe)
     sr_in_pipe = in_pipe
     sr_out_pipe = out_pipe
+    sr_in_kind = ik
+    sr_out_kind = ok
     pid: int32 = spawn_resolved(cmd, cast[Ptr[uint64]](&argv_ptr[0]))
     sr_in_pipe = -1
     sr_out_pipe = -1
@@ -8404,10 +8446,230 @@ def run_one_command(cmdnode: int32, in_pipe: int32, out_pipe: int32,
 # pipeline stage bookkeeping. PIPE_STAGE_MAX caps how many `|`-joined
 # stages one pipeline may have; parse_pipeline rejects more with a
 # clean parse error, and run_pipeline clamps defensively so a stage
-# count past the arrays can never corrupt memory.
+# count past the arrays can never corrupt memory.  A pipeline run inside
+# a function stage of another takes the entries above the other's
+# (pl_top): the two together have PIPE_STAGE_MAX.
 PIPE_STAGE_MAX: uint64 = 64
-pl_pids:  Array[64, int32]
-pl_pipe:  Array[64, int32]     # inter-stage pipe SLOT ids
+pl_pids:  Array[64, int32]     # each stage's process, -1 when none (or waited for: pl_st)
+pl_st:    Array[64, int32]     # ... and its status then
+pl_pipe:  Array[64, int32]     # each link (stage si to si + 1): a pipe SLOT id, or -2 - N: the spill file N
+pl_kind:  Array[64, uint8]     # each stage: PL_PROG, PL_BUILTIN, PL_FUNC
+pl_up:    Array[64, uint8]     # each stage: 1 once started (a stage of the shell: once run)
+pl_pinr:  Array[64, int8]      # each link: the /fd name pinning its read end, or -1
+pl_pinw:  Array[64, int8]      # ... its write end
+pl_top:   uint64 = 0
+pl_pinuse: Array[4, uint8]     # the four pin names (pl_pin_name) taken
+pl_spills: uint32 = 0          # spill files made (their numbers)
+pl_cur_base: uint64 = 0        # the stage run_one_command runs now (_run_fn_stage settles its pins)
+pl_cur_n: uint64 = 0
+pl_cur_si: uint64 = 0
+PL_PROG:    uint8 = 0          # a program: a process of its own, running beside the shell
+PL_BUILTIN: uint8 = 1          # a built-in command: a child of the shell that the shell waits for (rfork is vfork)
+PL_FUNC:    uint8 = 2          # a function of the language: the shell calls it
+# Set for one run_one_command call by run_pipeline: what in_pipe / out_pipe
+# are (0: pipe ends), and that the stage may be a function.
+stage_in_kind:  int32 = 0
+stage_out_kind: int32 = 0
+stage_fn_ok:    int32 = 0
+
+
+def pl_pin_name(i: uint64) -> int32:
+    if i == 0:
+        return P9_PIPE_PIN_RA
+    if i == 1:
+        return P9_PIPE_PIN_RB
+    if i == 2:
+        return P9_PIPE_PIN_XA
+    return P9_PIPE_PIN_XB
+
+
+def _pl_pin(kind: int32, slot: int32) -> int8:
+    # Pin an end of a pipe at a free pin name of the shell; the name, or -1.
+    i: uint64 = 0
+    while i < 4:
+        if pl_pinuse[i] == 0:
+            pl_pinuse[i] = 1
+            sys_fdbind(0, pl_pin_name(i), kind, slot)
+            return cast[int8](i)
+        i = i + 1
+    return -1
+
+
+def _pl_unpin(i: int8):
+    if i >= 0:
+        sys_fdbind(0, pl_pin_name(cast[uint64](i)), DEVFD_CONS, 0)
+        pl_pinuse[cast[uint64](i)] = 0
+
+
+def _pl_settle(base: uint64, n: uint64, si: uint64):
+    # The links of stage si whose two stages have both started hold their
+    # own references now: the shell's pins on them go.
+    if si > 0 and pl_up[base + si - 1] != 0 and pl_up[base + si] != 0:
+        _pl_unpin(pl_pinr[base + si - 1])
+        _pl_unpin(pl_pinw[base + si - 1])
+        pl_pinr[base + si - 1] = -1
+        pl_pinw[base + si - 1] = -1
+    if si + 1 < n and pl_up[base + si] != 0 and pl_up[base + si + 1] != 0:
+        _pl_unpin(pl_pinr[base + si])
+        _pl_unpin(pl_pinw[base + si])
+        pl_pinr[base + si] = -1
+        pl_pinw[base + si] = -1
+
+
+def _pl_spill_path(num: uint32, b: Ptr[uint8]):
+    # /tmp/.hpipe.PID.N
+    pre: Ptr[uint8] = cast[Ptr[uint8]]("/tmp/.hpipe.")
+    k: uint64 = 0
+    while pre[k] != 0:
+        b[k] = pre[k]
+        k = k + 1
+    k = _cap_num(b, k, cast[uint64](sys_getpid()))
+    b[k] = 46
+    k = _cap_num(b, k + 1, cast[uint64](num))
+    b[k] = 0
+
+
+def _pl_spill_open(num: uint32, write: int32, kind_out: Ptr[int32]) -> int32:
+    # An end of spill file `num`: its slot (kind_out: how to bind it), or -1
+    # with the reason said.
+    b: Array[48, uint8]
+    _pl_spill_path(num, &b[0])
+    mode: int32 = OPENCHAN_READ
+    if write != 0:
+        mode = OPENCHAN_TRUNC
+    slot: int32 = sys_openchan(cast[Ptr[char]](&b[0]), mode)
+    if slot < 0:
+        errstr_pull_kernel()
+        write_str(2, "hamsh: pipe: cannot make ")
+        write_str(2, &b[0])
+        write_str(2, " for the output of a stage the shell runs: ")
+        write_str(2, &errstr_buf[0])
+        write_str(2, "\n")
+        return -1
+    kind_out[0] = DEVFD_FILE
+    if (slot & CHAN_INLINE_TAG) != 0:
+        kind_out[0] = DEVFD_CHAN
+    return slot
+
+
+def _pl_word_pure(node: int32) -> int32:
+    # 1 when the word can be made without running anything
+    k: int32 = nd_kind[cast[uint64](node)]
+    if k == ND_STR or k == ND_WORD or k == ND_STRI or k == ND_VAR or k == ND_DOLEXPR or k == ND_INT or k == ND_FLOAT:
+        return 1
+    if k == ND_ARGCAT:
+        i: uint64 = 0
+        while i < nd_kn[cast[uint64](node)]:
+            if _pl_word_pure(nd_kid_at(node, i)) == 0:
+                return 0
+            i = i + 1
+        return 1
+    return 0
+
+
+def _pl_stage_kind(node: int32) -> uint8:
+    # What runs stage `node`: a built-in command, a function of the
+    # language, or a program.  From its first word, as the stage will
+    # build it, but without running anything to get it: a word that would
+    # run a command (`{ }`, a here-document, one put together from parts)
+    # counts as a program's (and a built-in command named so runs as it
+    # did before 2026-12-16: in its turn, at most a pipe's 4096 bytes).
+    nu: uint64 = cast[uint64](node)
+    if nd_kn[nu] == 0:
+        return PL_PROG
+    kid: int32 = nd_kid_at(node, 0)
+    kk: int32 = nd_kind[cast[uint64](kid)]
+    w: Ptr[uint8] = cast[Ptr[uint8]](0)
+    if kk == ND_WORD:
+        w = str_ptr(nd_str[cast[uint64](kid)])
+        if _word_has_glob(w) != 0:
+            return PL_PROG
+    elif _pl_word_pure(kid) != 0:
+        w = v_render(eval_word(kid))
+    else:
+        return PL_PROG
+    nm: Array[64, uint8]
+    k: uint64 = 0
+    while w[k] != 0 and k < 63:
+        nm[k] = w[k]
+        k = k + 1
+    if w[k] != 0:
+        return PL_PROG
+    nm[k] = 0
+    ai: int32 = _alias_find(&nm[0])
+    if ai >= 0:
+        # an alias: its first word
+        av: Ptr[uint8] = str_ptr(cast[uint64](alias_val[cast[uint64](ai)]))
+        j: uint64 = 0
+        while av[j] == 32 or av[j] == 9:
+            j = j + 1
+        k = 0
+        while av[j] != 0 and av[j] != 32 and av[j] != 9 and k < 63:
+            nm[k] = av[j]
+            k = k + 1
+            j = j + 1
+        nm[k] = 0
+    if _builtin_dispatch_kind_check(&nm[0]) != 0:
+        return PL_BUILTIN
+    if hpy_is_func(&nm[0]) != 0:
+        return PL_FUNC
+    return PL_PROG
+
+
+def _pl_launch(plnode: int32, base: uint64, n: uint64, si: uint64):
+    # Start stage si (a program), or run it (a stage of the shell's own),
+    # its standard input and output the links' ends; then drop the pins
+    # that are no longer needed.
+    a: uint64 = base + si
+    in_k: int32 = 0
+    in_a: int32 = -1
+    out_k: int32 = 0
+    out_a: int32 = -1
+    fail: int32 = 0
+    if si > 0:
+        li: uint64 = a - 1
+        if pl_pipe[li] >= 0:
+            in_k = DEVFD_PIPE_R
+            in_a = pl_pipe[li]
+            if pl_up[li] == 0 and pl_pinw[li] < 0:
+                # the stage that writes it starts later: until then the
+                # pipe must not look as if its writers were gone
+                pl_pinw[li] = _pl_pin(DEVFD_PIPE_W, in_a)
+        else:
+            in_a = _pl_spill_open(cast[uint32](-2 - pl_pipe[li]), 0, &in_k)
+            if in_a < 0:
+                fail = 1
+    if si + 1 < n:
+        if pl_pipe[a] >= 0:
+            out_k = DEVFD_PIPE_W
+            out_a = pl_pipe[a]
+            if pl_up[a + 1] == 0 and pl_pinr[a] < 0:
+                # the stage that reads it starts later: until then a write
+                # must not find the readers gone (EPIPE)
+                pl_pinr[a] = _pl_pin(DEVFD_PIPE_R, out_a)
+        else:
+            out_a = _pl_spill_open(cast[uint32](-2 - pl_pipe[a]), 1, &out_k)
+            if out_a < 0:
+                fail = 1
+    pl_up[a] = 1
+    pl_pids[a] = -1
+    pl_st[a] = 1
+    if fail == 0:
+        stage_in_kind = in_k
+        stage_out_kind = out_k
+        pl_cur_base = base
+        pl_cur_n = n
+        pl_cur_si = si
+        if pl_kind[a] == PL_PROG:
+            pl_pids[a] = run_one_command(nd_kid_at(plnode, si), in_a, out_a, 0)
+        else:
+            stage_fn_ok = cast[int32](pl_kind[a] == PL_FUNC)
+            pl_st[a] = run_one_command(nd_kid_at(plnode, si), in_a, out_a, 1)
+        stage_in_kind = 0
+        stage_out_kind = 0
+        stage_fn_ok = 0
+    _pl_settle(base, n, si)
+
 
 
 def run_pipeline(plnode: int32) -> int32:
@@ -8416,6 +8678,19 @@ def run_pipeline(plnode: int32) -> int32:
     # (DEVFD_PIPE_R) — ONE bind op per end (§7). sys_pipechan yields a
     # devtab pipe Chan: a LOCAL pipe is direct Chan reads, never
     # per-block 9P (§6) — the §18 stage-4 test asserts zero mountrpc.
+    #
+    # THE ORDER (2026-12-16).  A program runs beside the shell; a stage the
+    # shell runs itself (a built-in command, in a child the shell waits for
+    # since rfork is vfork; a function of the language, called by the shell)
+    # runs to its end before the shell can start anything else.  So the
+    # programs a shell stage writes to are started BEFORE it, and a pipe
+    # between two stages of the shell, or one that feeds a stage of the
+    # shell from behind an earlier one (`f | grep x | g`), is a file
+    # instead (a spill, /tmp/.hpipe.PID.N, removed at the end): its
+    # writer runs to its end, then its reader reads it.  Until then the
+    # stages were started in order, so a built-in command ran before its
+    # reader existed and could write the pipe's 4096 bytes at most
+    # (`echo $big | wc`), and a function could not be a stage at all.
     nstages: uint64 = nd_kn[plnode]
     if nstages == 0:
         return 0
@@ -8423,95 +8698,163 @@ def run_pipeline(plnode: int32) -> int32:
         return run_one_command(nd_kid_at(plnode, 0), -1, -1, 1)
     # Defensive clamp: parse_pipeline already rejects an over-long
     # pipeline, but never index pl_pipe / pl_pids past their bounds.
-    if nstages > PIPE_STAGE_MAX:
+    base: uint64 = pl_top
+    if base + nstages > PIPE_STAGE_MAX:
         errstr_set("pipe: too many stages")
+        write_str(2, "hamsh: pipe: too many stages (a pipeline inside a function stage counts with it)\n")
         return 1
-    # Create N-1 pipe Chans up front.
+    pl_top = base + nstages
     npipes: uint64 = nstages - 1
+    si: uint64 = 0
+    while si < nstages:
+        pl_kind[base + si] = _pl_stage_kind(nd_kid_at(plnode, si))
+        pl_up[base + si] = 0
+        pl_pids[base + si] = -1
+        pl_st[base + si] = 0
+        pl_pinr[base + si] = -1
+        pl_pinw[base + si] = -1
+        si = si + 1
+    # The links: a pipe, or a spill where the reader is a stage of the
+    # shell with one at or before the writer.
+    shell_seen: int32 = 0
     pi: uint64 = 0
     while pi < npipes:
-        slot: int32 = sys_pipechan()
-        if slot < 0:
-            errstr_set("pipe: out of pipe channels")
-            return 1
-        pl_pipe[pi] = slot
+        if pl_kind[base + pi] != PL_PROG:
+            shell_seen = 1
+        if pl_kind[base + pi + 1] != PL_PROG and shell_seen != 0:
+            pl_spills = pl_spills + 1
+            pl_pipe[base + pi] = -2 - cast[int32](pl_spills & 0xFFFFFF)
+        else:
+            slot: int32 = sys_pipechan()
+            if slot < 0:
+                errstr_set("pipe: out of pipe channels")
+                write_str(2, "hamsh: pipe: out of pipe channels\n")
+                pl_top = base
+                return 1
+            pl_pipe[base + pi] = slot
         pi = pi + 1
-    # Launch each stage. Its pipe ends are bound CHILD-side (see
-    # lib/p9.ad :: spawn_pipeline_stage and _run_builtin_in_pipeline).
-    #
-    # THE ROLLING READ PIN. A pipe's write end gets its refcount from the
-    # producer stage itself, but nothing holds its READ end until the
-    # CONSUMER stage is forked one iteration later. In that window the
-    # producer is already running, and a write to a pipe with readers == 0
-    # is EPIPE — the bytes are silently discarded. So the shell holds a
-    # reader reference on pl_pipe[si] from before stage si is forked until
-    # after stage si+1 is forked (at which point the consumer's own clone
-    # owns one). The windows for successive pipes abut and overlap by
-    # exactly one fork, hence two alternating pin slots, not one.
-    #
-    # Every stage child clears the whole pin block right after binding its
-    # real stdio, so no stage carries a stray reference: EOF (writers == 0)
-    # and EPIPE (readers == 0) both still fire exactly when they should.
-    si: uint64 = 0
-    cur_rpin:  int32 = -1               # slot pinning pl_pipe[si]'s read end
-    prev_rpin: int32 = -1               # slot pinning pl_pipe[si-1]'s read end
-    while si < nstages:
-        in_p:  int32 = -1
-        out_p: int32 = -1
-        if si > 0:
-            in_p = pl_pipe[si - 1]       # consumer's /fd/0 = prev pipe
-        if si < npipes:
-            out_p = pl_pipe[si]          # producer's /fd/1 = this pipe
-        cur_rpin = -1
-        if out_p >= 0:
-            if prev_rpin == P9_PIPE_PIN_RA:
-                cur_rpin = P9_PIPE_PIN_RB
-            else:
-                cur_rpin = P9_PIPE_PIN_RA
-            sys_fdbind(0, cur_rpin, DEVFD_PIPE_R, out_p)
-        pl_pids[si] = run_one_command(nd_kid_at(plnode, si),
-                                      in_p, out_p, 0)
-        # Stage si has been forked, so its clone owns a reader reference on
-        # pl_pipe[si-1]. Our pin on that pipe has done its job.
-        if prev_rpin >= 0:
-            sys_fdbind(0, prev_rpin, DEVFD_CONS, 0)
-        prev_rpin = cur_rpin
-        si = si + 1
-    # The last stage has no output pipe, so prev_rpin was already released
-    # above. Belt and braces: never leave a pipe end pinned in the shell —
-    # it would keep readers > 0 forever and suppress EPIPE.
-    if prev_rpin >= 0:
-        sys_fdbind(0, prev_rpin, DEVFD_CONS, 0)
-    # Wait on every stage; the pipeline's status is the last stage's.
-    # The shell holds no pipe fd of its own — each pipe Chan is owned
-    # entirely by the two /fd names it was bound at, so EOF propagates
-    # when a stage exits and its Pgrp's /fd table is released.
-    #
-    # EVERY entry in pl_pids is a real PID or a negative sentinel — never
-    # an exit status. That invariant used to be violated: run_one_command_x
-    # ran a BUILTIN stage in-process and returned its STATUS here, so a
-    # builtin exiting 0 made the shell sys_waitpid(0) and one exiting 1 made
-    # it sys_waitpid(1) — a blocking wait on init, which never exits. The
-    # shell wedged in this very loop with both real children already reaped.
-    # _run_builtin_in_pipeline now forks the stage, so a builtin yields a
-    # PID like any other stage.
-    #
-    # NOTE, separate and still open: the blocking sys_waitpid is a kernel-side
-    # `while (state != EXITED) yield_to_others()` loop, and under -smp 2 the
-    # shell intermittently never resumes from yield_to_others' halt — both
-    # stages reap cleanly and hamsh wedges here forever. It reproduces on TCG
-    # and KVM, on an UNMODIFIED hamsh, and polling sys_waitpid_jc + sys_yield
-    # instead does not avoid it (that path halts in the same place). It is a
-    # scheduler bug in kernel/sched/core.ad, not a pipe bug.
-    last: int32 = 0
+    # Launch.  Every stage child clears the whole pin block right after
+    # binding its real stdio, so no stage carries a stray reference: EOF
+    # (writers == 0) and EPIPE (readers == 0) both still fire exactly when
+    # they should.
     si = 0
     while si < nstages:
-        if pl_pids[si] >= 0:
-            code: int64 = _waitpid(pl_pids[si])
-            if si == nstages - 1:
-                last = cast[int32](code)
+        if pl_up[base + si] == 0:
+            if pl_kind[base + si] != PL_PROG:
+                # the programs it writes to first, up to the next stage of
+                # the shell
+                k: uint64 = si + 1
+                while k < nstages and pl_kind[base + k] == PL_PROG:
+                    _pl_launch(plnode, base, nstages, k)
+                    k = k + 1
+                # its input spilled by a program: whole before it is read
+                if si > 0 and pl_pipe[base + si - 1] < 0 and pl_pids[base + si - 1] >= 0:
+                    pl_st[base + si - 1] = cast[int32](_waitpid(pl_pids[base + si - 1]))
+                    pl_pids[base + si - 1] = -1
+            _pl_launch(plnode, base, nstages, si)
         si = si + 1
+    # Belt and braces: never leave a pipe end pinned in the shell — it
+    # would keep readers > 0 forever and suppress EPIPE.
+    pi = 0
+    while pi < npipes:
+        _pl_unpin(pl_pinr[base + pi])
+        _pl_unpin(pl_pinw[base + pi])
+        pl_pinr[base + pi] = -1
+        pl_pinw[base + pi] = -1
+        pi = pi + 1
+    # Wait on every stage; the pipeline's status is the last stage's (130
+    # when a function stage was ended by Ctrl-C).  The shell holds no pipe
+    # end of its own: EOF propagates when a stage exits and its Pgrp's /fd
+    # table is released.  Every pl_pids entry is a real PID or -1, never an
+    # exit status (a status there made the shell wait on init for ever).
+    intr: int32 = 0
+    si = 0
+    while si < nstages:
+        if pl_pids[base + si] >= 0:
+            pl_st[base + si] = cast[int32](_waitpid(pl_pids[base + si]))
+            pl_pids[base + si] = -1
+        if pl_kind[base + si] == PL_FUNC and pl_st[base + si] == 130:
+            intr = 1
+        si = si + 1
+    pi = 0
+    while pi < npipes:
+        if pl_pipe[base + pi] < 0:
+            sp: Array[48, uint8]
+            _pl_spill_path(cast[uint32](-2 - pl_pipe[base + pi]), &sp[0])
+            sys_remove(&sp[0])
+        pi = pi + 1
+    last: int32 = pl_st[base + nstages - 1]
+    pl_top = base
+    if intr != 0:
+        return 130
     return last
+
+
+# A function of the language as a stage of a pipeline (2026-12-16).  The
+# shell calls it with the stage's words as its arguments (str), its
+# standard input and output the stage's: the shell's own /fd/0 and /fd/1
+# names are bound to the links' ends for the call (so what the function
+# runs, `echo` or `ls`, writes there too), the names' bindings before kept
+# at FN_SAVE0 / FN_SAVE1 and put back after.  Its status: hamsh-python.md.
+FN_SAVE0: int32 = 7
+FN_SAVE1: int32 = 8
+
+
+def _run_fn_stage(cmdnode: int32, cmd: Ptr[uint8], argc: int32,
+                  in_kind: int32, in_arg: int32,
+                  out_kind: int32, out_arg: int32) -> int32:
+    _intr_on()
+    s0: int32 = -1
+    s1: int32 = -1
+    k0: int32 = DEVFD_NONE
+    k1: int32 = DEVFD_NONE
+    if in_arg >= 0:
+        k0 = sys_fdslot_kind(0, 0)
+        if k0 != DEVFD_NONE:
+            sys_fdbind(0, FN_SAVE0, DEVFD_DUP, 0)
+        sys_fdbind(0, 0, in_kind, in_arg)
+        s0 = sys_dup(0)
+        _route_self_stdio(0, cast[Ptr[char]]("/fd/0"))
+    if out_arg >= 0:
+        k1 = sys_fdslot_kind(0, 1)
+        if k1 != DEVFD_NONE:
+            sys_fdbind(0, FN_SAVE1, DEVFD_DUP, 1)
+        sys_fdbind(0, 1, out_kind, out_arg)
+        s1 = sys_dup(1)
+        _route_self_stdio(1, cast[Ptr[char]]("/fd/1"))
+    # the names hold the ends now: the pipeline's pins on them go (a
+    # program the function starts would inherit them)
+    _pl_settle(pl_cur_base, pl_cur_n, pl_cur_si)
+    ctx: Array[3, int32]
+    has_redir: int32 = _cmd_has_redirect(cmdnode)
+    st: int64 = 1
+    if has_redir == 0 or _wire_redirects_self(cmdnode, &ctx[0]) == 0:
+        fn_stage_depth = fn_stage_depth + 1
+        oep: int32 = fn_stage_epipe
+        fn_stage_epipe = 0
+        st = hpy_call_func(cmd, argc, cast[Ptr[uint64]](&argv_ptr[0]))
+        fn_stage_epipe = oep
+        fn_stage_depth = fn_stage_depth - 1
+    if has_redir != 0:
+        _unwire_redirects_self(&ctx[0])
+    if s1 >= 0:
+        sys_dup2(s1, 1)
+        sys_close(s1)
+        if k1 != DEVFD_NONE:
+            sys_fdbind(0, 1, DEVFD_DUP, FN_SAVE1)
+            sys_fdbind(0, FN_SAVE1, DEVFD_CONS, 0)
+        else:
+            sys_fdbind(0, 1, DEVFD_CONS, 0)
+    if s0 >= 0:
+        sys_dup2(s0, 0)
+        sys_close(s0)
+        if k0 != DEVFD_NONE:
+            sys_fdbind(0, 0, DEVFD_DUP, FN_SAVE0)
+            sys_fdbind(0, FN_SAVE0, DEVFD_CONS, 0)
+        else:
+            sys_fdbind(0, 0, DEVFD_CONS, 0)
+    _intr_off()
+    return cast[int32](st)
 
 
 # ====================================================================
@@ -14891,6 +15234,7 @@ def _run_cmdline_inner(buf: Ptr[uint8], n: uint64) -> int32:
     ps_pos = 0
     ps_error = 0
     ps_errmsg[0] = 0
+    gen: uint32 = lex_gen
     while True:
         _skip_newlines()
         if pk_kind() == TK_EOF:
@@ -14903,9 +15247,18 @@ def _run_cmdline_inner(buf: Ptr[uint8], n: uint64) -> int32:
             write_cstr1(&ps_errmsg[0])
             write_cstr1("\n")
             return 0
+        after: uint64 = ps_pos
         ex: int32 = _exec_cmd_node(node)
         if ex == EX_EXIT:
             return 1
+        if lex_gen != gen:
+            # the command ran lines of its own (a function stage of a
+            # pipeline, `source`): this line's tokens again, from where it
+            # was (the same text gives the same tokens)
+            lex_line(buf, n)
+            gen = lex_gen
+            ps_pos = after
+            ps_error = 0
     return 0
 
 
@@ -15079,7 +15432,7 @@ def _cmd_run2(line: Ptr[uint8], n: uint64) -> int32:
     return r
 
 _cap_line: Array[1100, uint8]
-_cap_path: Array[48, uint8]
+_cap_busy: int32 = 0                    # _cap_line holds a line being run (a capture inside a function stage needs another)
 
 
 def pyport_cmd(line: Ptr[uint8], n: uint64, capture: int32, out: Ptr[uint64]) -> int64:
@@ -15090,9 +15443,26 @@ def pyport_cmd(line: Ptr[uint8], n: uint64, capture: int32, out: Ptr[uint64]) ->
         if r != 0:
             return -1000 - cast[int64](eval_status)
         return cast[int64](eval_status)
+    if _cap_busy != 0:
+        return _pyport_capture_nested(line, n, out)
+    _cap_busy = 1
+    rc: int64 = _pyport_capture(line, n, out, &_cap_line[0])
+    _cap_busy = 0
+    return rc
+
+
+def _pyport_capture_nested(line: Ptr[uint8], n: uint64, out: Ptr[uint64]) -> int64:
+    # (a capture run while another's line is running: a function stage of a
+    # pipeline whose line was a capture, `n = f | wc -l`)
+    cl: Array[1100, uint8]
+    return _pyport_capture(line, n, out, &cl[0])
+
+
+def _pyport_capture(line: Ptr[uint8], n: uint64, out: Ptr[uint64], cl: Ptr[uint8]) -> int64:
     # the capture file: /tmp/.hcap.PID.N
     _cap_seq = _cap_seq + 1
-    pb: Ptr[uint8] = &_cap_path[0]
+    cp: Array[48, uint8]
+    pb: Ptr[uint8] = &cp[0]
     k: uint64 = 0
     pre: Ptr[uint8] = cast[Ptr[uint8]]("/tmp/.hcap.")
     while pre[k] != 0:
@@ -15108,23 +15478,23 @@ def pyport_cmd(line: Ptr[uint8], n: uint64, capture: int32, out: Ptr[uint64]) ->
     q: uint64 = 0
     i: uint64 = 0
     while i < n and line[i] != 10 and q < 1000:
-        _cap_line[q] = line[i]
+        cl[q] = line[i]
         q = q + 1
         i = i + 1
-    _cap_line[q] = 32
-    _cap_line[q + 1] = 62
+    cl[q] = 32
+    cl[q + 1] = 62
     q = q + 2
     j: uint64 = 0
     while pb[j] != 0:
-        _cap_line[q] = pb[j]
+        cl[q] = pb[j]
         q = q + 1
         j = j + 1
     while i < n and q < 1098:
-        _cap_line[q] = line[i]
+        cl[q] = line[i]
         q = q + 1
         i = i + 1
-    _cap_line[q] = 0
-    r2: int32 = _cmd_run(&_cap_line[0], q)
+    cl[q] = 0
+    r2: int32 = _cmd_run(cl, q)
     _shv_clear(line, n)
     st: int64 = cast[int64](eval_status)
     _cmd_interrupted()
@@ -15565,6 +15935,13 @@ extern def sys_noted(action: int32) -> int32
 def _hamsh_on_note(ureg: Ptr[uint32], msg: Ptr[uint8]):
     if cstr_eq(msg, "interrupt") != 0:
         hpy_interrupt()
+        sys_noted(0)
+    if fn_stage_depth > 0 and cstr_eq(msg, "sys: write on closed pipe") != 0:
+        # a function stage of a pipeline wrote to a pipe nobody reads any
+        # more (`f | head -1`): the function is stopped, the shell goes on
+        # (Unix: SIGPIPE ends the subshell)
+        fn_stage_epipe = 1
+        hpy_stage_broken()
         sys_noted(0)
     sys_noted(1)
 

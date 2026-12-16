@@ -145,6 +145,31 @@ command`; write `x - 1`). Until 2026-12-15 only a command's name alone
 (`if ok_cmd { }`) or `$( )` could be a condition, and the first example of
 this page was `SyntaxError: expected ':'`.
 
+## 4b. A function as a stage of a pipeline
+
+A function of `__main__` is a stage of a pipeline like a command (since
+2026-12-16, emulator only):
+
+```
+def numbered(prefix) { n = 0 ; while True { try { l = input() } except EOFError { break } ; n += 1 ; print(prefix, n, l) } }
+cat notes.txt | numbered "#" | tail -3
+def lines() { for i in range(300) { echo line $i } }
+lines | wc -l
+```
+
+The stage's words are its arguments (str), its standard input and output
+the stage's (`print`, `input()`, and the commands it runs);
+its status is what it returns if that is an int, else 0, 1 after an
+exception (the traceback is said), a `sys.exit` code (the stage ends, not
+the shell). The shell calls it itself, after starting the programs it
+writes to; between two stages the shell runs (a function, a built-in
+command) the link is a file in `/tmp`, so such a pipeline does not stream.
+When its reader stops reading (`lines | head -2`) the function is stopped
+without a word. Only in a pipeline: `f a b` alone is still `NameError: f is
+a variable here`, and `n = f | wc -l` is Python's `|` (write `n = $(f |
+wc -l)`). How it works: handbook section 17, "A pipeline's stages that the
+shell runs".
+
 ## 5. Blocks
 
 A compound statement's body is
@@ -218,7 +243,8 @@ purpose (`tests/shell/diff/intended/`): `True`/`False`/`None` print as
 Python prints them; `17 / 5` is `3.4`, floats print as Python prints them;
 errors are tracebacks; `upper(s)` and `lower(s)` are gone (`s.upper()`);
 `x = "a $n"` is a plain string (`$` is a command line's); `$( )` is
-command capture; a function is called as `f(x)`, not `f x`; `V=local`
+command capture; a function is called as `f(x)`, not `f x` (except as a
+stage of a pipeline, since 2026-12-16: 4b); `V=local`
 alone is the Python assignment of the variable `local` (so: an error), use
 `V = "local"`; recursion is limited by memory, not to 12 levels; `hamsh
 FILE` prints no start-up banner.

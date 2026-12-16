@@ -1694,7 +1694,7 @@ def test_pipes():
     code = run_prog("/bin/ptest", "pipexfer", "00040000", nul)
     check(cast[uint32](code == 3 and pipe_live == 0), "pipe: 256 KiB from one process to another through a 4 KiB pipe, every byte checked")
     code = run_prog("/bin/ptest", "vfpipe", nul, nul)
-    check(cast[uint32](code == 40 and pipe_live == 0), "pipe: a child of rfork that has not exec'ed is not put to sleep on a full pipe (EAGAIN)")
+    check(cast[uint32](code == 40 and pipe_live == 0), "pipe: a child of rfork that has not exec'ed is not put to sleep on a full pipe that only it and its parent read (EAGAIN)")
     code = run_prog("/bin/ptest", "redir", "/bin/hello", nul)
     printk1("   ptest redir -> %d\n", cast[uint64](code))
     check(cast[uint32](code == 15), "/fd: the parent binds its child's /fd/1 to a file after the spawn; the child was held until then")

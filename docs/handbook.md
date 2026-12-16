@@ -2132,8 +2132,8 @@ device has its short form):
 | `[ -f x ]`, `test`, `[[ ]]` | a command or an expression as the condition: `if ls x > /dev/null 2> /dev/null { }`, `if n == "41" { }`, `if grep -q a f { }` | `[` opens a list |
 | `for f in *.c; do ...; done` | `for f in $(ls) { ... }`, `for i in range(3) { ... }` | |
 | `while read l; do ...; done < f` | `for l in open("f") { ... }`, `for l in $(cat f) { ... }` | |
-| `f() { ...; }`, `f a b` | `def f(a, b) { ... }`, `f("a", "b")` | functions are Python's |
-| `( cmd; cmd )`, `{ cmd; cmd; } > f`, `for ...; done \| wc`, `... done &` | a block cannot be piped, redirected or put in the background (it says so); `hamsh -c '...' &` | rfork is vfork here: the shell cannot run on beside a copy of itself |
+| `f() { ...; }`, `f a b` | `def f(a, b) { ... }`, `f("a", "b")`; in a pipeline `f a b \| wc` as in sh (since 2026-12-16) | functions are Python's |
+| `( cmd; cmd )`, `{ cmd; cmd; } > f`, `for ...; done \| wc`, `... done &` | a block cannot be piped, redirected or put in the background (it says so); a function can be piped: `def f() { for ... }` then `f \| wc`; `hamsh -c '...' &` | rfork is vfork here: the shell cannot run on beside a copy of itself |
 | `a && b`, `a \|\| b`, `a ; b`, `a &`, `a \| b` | the same | |
 | `! cmd` | `not cmd` in a condition | |
 | `: > f`, `> f` | `echo -n > f` (emptied or made), `touch f` (made, kept if it is there) | `:` is no command, and a redirection needs one |
@@ -3128,12 +3128,12 @@ These follow from the design above; the README has the full list.
   `tests/shell/silent_test.py`). Each of these took less than it was given
   and ended with status 0:
   a builtin as a stage of a pipeline (`echo $big | wc`, `printf`, any
-  other) runs before its reader does and cannot wait for it (`rfork` is
-  vfork), so the pipe's 4096 bytes are all it can write: what came after
-  was dropped. Now `echo` and `printf` say "pipe full: a builtin in a
-  pipeline writes 4096 bytes at most", every other builtin "hamsh: output
-  lost:" and that, and the stage's status is 1 (the pipeline's is its last
-  stage's, as ever). Write it to a file, or use a program (`cat file |`).
+  other) ran before its reader did and could not wait for it (`rfork` is
+  vfork), so the pipe's 4096 bytes were all it could write: what came after
+  was dropped. For a few hours that was said ("pipe full: a builtin in a
+  pipeline writes 4096 bytes at most", status 1); later that day it was
+  fixed: such a stage writes as much as it has ("A pipeline's stages that
+  the shell runs", below).
   A redirection that cannot be opened says the kernel's reason whatever it
   is ("redirect: cannot open output file: flash: name too long (63
   characters)", "... directory does not exist", "... is a directory");
@@ -3158,9 +3158,42 @@ These follow from the design above; the README has the full list.
   (said on its error output); `exportfs` a path of 127 bytes (a longer
   one is an error to the client; an entry with such a path is left out of
   a directory read, and that is silent); the plumber's ports 8 messages
-  (the ninth send fails aloud). Known and not fixed: a shell function as
-  a stage of a pipeline (`f | wc`) hangs the shell when the function
-  writes more than the pipe holds (it did before this sweep too; found, not looked into).
+  (the ninth send fails aloud). A shell function as a stage of a pipeline
+  (`f | wc`), seen as a hang: next point.
+* **A pipeline's stages that the shell runs** (since 2026-12-16, emulator
+  only; `tests/shell/silent_test.py`). A built-in command as a stage
+  (`echo $big | wc`, `history | grep x`) runs in a child of the shell
+  that the shell waits for (`rfork` is vfork); a function of the language
+  (`f | wc -l`, `cat log | f a b`) is called by the shell itself, with the
+  stage's words as its arguments (str) and the stage's standard input and
+  output (`print`, `input()`, and what it runs: `echo`, `ls`,
+  another pipeline). Either runs to its end before the shell can start
+  anything else, so `run_pipeline` (hamsh.ad) starts the programs such a
+  stage writes to **first**, and then runs it: it writes as much as it
+  has while the program reads. Where its output goes to another stage of
+  the shell (`f | g`, `echo $x | read v`, or `f | grep x | g`, where `g`
+  cannot start until `f` is done) the link is a file, not a pipe:
+  `/tmp/.hpipe.PID.N`, written whole, then read, then removed (it takes
+  RAM, or PSRAM on the Teensy, as long as the output; such a pipeline
+  does not stream). A function's status is what it returns if that is an
+  int, else 0; 1 after an exception (its traceback is said), the code of a
+  `sys.exit` (which ends the stage, not the shell), 130 after Ctrl-C (and
+  the pipeline's status is 130 then). When the stage's reader goes away
+  (`f | head -2`, a function that loops for ever) the function is stopped
+  without a word, as a program is by the note `sys: write on closed pipe`;
+  the shell goes on. A function is a stage only in a pipeline (`f a b`
+  alone is still "f is a variable here", and `x = f | wc -l` is the
+  expression: `x = $(f | wc -l)`); it is one of `__main__`. A built-in
+  command whose name only running a command gives (the old `{ }`
+  capture, or a here-document, as the first word) cannot be known before
+  it runs, and runs in its turn as before: the pipe's 4096 bytes at
+  most, and then "pipe full: its only reader is the shell that waits for
+  this" (the kernel lets a vfork child
+  sleep on a full pipe only when a process other than its parent reads it,
+  `fs/hvfs.ad`). Until 2026-12-16 the stages started in order, so the
+  first point held, and `f | wc -l` was the Python expression `f | (wc -
+  l)`: `wc` ran with the terminal as its input and waited for it, which
+  looked like a hang.
 * **How large a directory may be.** As large as its file system lets it
   be: a directory is listed whole whatever its size (since 2026-12-16;
   emulator only). An open directory is read as text, a line for each
@@ -3207,7 +3240,8 @@ These follow from the design above; the README has the full list.
   client of `exportfs` saw the first 2 KB of names and the PC over MTP
   the first 1 KB.
 * **`rfork` is vfork.** Anything where a Unix shell forks and keeps
-  running shell code works only as far as that allows.
+  running shell code works only as far as that allows (a pipeline's
+  stages that the shell runs: above).
 * **A process's memory is one block**, fixed at start (unless it moves
   its end with `brk`), readable, writable and executable throughout, and
   at most **five pieces** beside it (one on a core with 8 MPU regions;

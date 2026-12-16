@@ -2875,7 +2875,12 @@ def _p_cmd_stmt(how: int32) -> uint32:
     line0: int32 = lx_tline
     s0: uint64 = lx_tstart
     ex: uint32 = 0
+    piped: uint32 = 0
     if how == 2:
+        # `f | wc -l`: when f is a function it is the pipeline's first
+        # stage (hamsh run_pipeline), not the operand of Python's `|`
+        if lx_kind == PK_NAME and lx_peek_kind() == PK_OP and lx_peek_op() == O_OR and _src(_peek_start_v() + 1) != 124:
+            piped = 1
         e0: uint64 = _cmd_end(s0)
         of: int32 = lx_failed
         oe: Ptr[uint8] = lx_err
@@ -2895,6 +2900,7 @@ def _p_cmd_stmt(how: int32) -> uint32:
     se: uint32 = pn_mk(PN_EXPR, ex, 0, 0)
     pn_setline(se, line0)
     ei: uint32 = pn_mk(PN_EITHER, se, st0, pn_c(cm))
+    pn_setd(ei, piped)
     pn_setline(ei, line0)
     return ei
 

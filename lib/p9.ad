@@ -178,6 +178,12 @@ P9_PIPE_PIN_RA: int32 = 12       # shell's rolling pin on a pipe's READ end
 P9_PIPE_PIN_RB: int32 = 13       # ... alternating partner of RA
 P9_PIPE_PIN_W:  int32 = 14       # shell's pin on this stage's WRITE end
 P9_PIPE_PIN_R:  int32 = 15       # shell's pin on this stage's READ end
+# Two more for the pipeline's own pins (hamsh run_pipeline, 2026-12-16: a
+# stage the shell runs itself starts after the programs it writes to, so a
+# pipe can wait with its write end pinned while another has its read end
+# pinned): the pins are 5, 6, 12 and 13.
+P9_PIPE_PIN_XA: int32 = 5
+P9_PIPE_PIN_XB: int32 = 6
 
 
 # --- p9_closefrom() — the clean-fd contract for a spawned binary -------
@@ -525,6 +531,8 @@ def p9_pipe_pins_release():
     sys_fdbind(0, P9_PIPE_PIN_RB, P9_DEVFD_CONS, 0)
     sys_fdbind(0, P9_PIPE_PIN_W,  P9_DEVFD_CONS, 0)
     sys_fdbind(0, P9_PIPE_PIN_R,  P9_DEVFD_CONS, 0)
+    sys_fdbind(0, P9_PIPE_PIN_XA, P9_DEVFD_CONS, 0)
+    sys_fdbind(0, P9_PIPE_PIN_XB, P9_DEVFD_CONS, 0)
 
 
 # --- spawn_pipeline_stage() — race-free `a | b` stage launch ---------
@@ -575,15 +583,19 @@ def p9_pipe_pins_release():
 # the caller drops its own pin after the rfork returns. The count is
 # >= 1 from before the fork until the stage exits — in every interleaving.
 #
-#   in_slot  : pipe slot whose READ end becomes the child's /fd/0. -1 = none
-#              (first stage keeps the inherited stdin).
-#   out_slot : pipe slot whose WRITE end becomes the child's /fd/1. -1 = none
-#              (last stage keeps the inherited stdout).
+#   in_kind, in_slot   : what becomes the child's /fd/0: the READ end of a
+#                        pipe (P9_DEVFD_PIPE_R and its slot), or a file
+#                        (the shell's spill of a stage's output, hamsh
+#                        run_pipeline); in_slot -1 = none (the first stage
+#                        keeps the inherited stdin).
+#   out_kind, out_slot : what becomes its /fd/1, the same way (a pipe's
+#                        WRITE end, or a file); -1 = none.
 #
 # Unlike spawn_stdio_pipes, /fd/2 is NOT redirected: a pipeline stage's
 # stderr belongs on the terminal, not in the next stage's stdin.
 def spawn_pipeline_stage(path: Ptr[char], argv: Ptr[uint64],
-                         in_slot: int32, out_slot: int32,
+                         in_kind: int32, in_slot: int32,
+                         out_kind: int32, out_slot: int32,
                          envp: Ptr[uint64]) -> int32:
     flags: int32 = P9_RFPROC | P9_RFFDG | P9_RFNAMEG
     pid: int32 = sys_rfork(flags)
@@ -595,9 +607,9 @@ def spawn_pipeline_stage(path: Ptr[char], argv: Ptr[uint64],
     # Child. Bind our real stdio names FIRST (so the refcount never dips),
     # then release the pins we inherited from the caller's Pgrp.
     if in_slot >= 0:
-        sys_fdbind(0, 0, P9_DEVFD_PIPE_R, in_slot)
+        sys_fdbind(0, 0, in_kind, in_slot)
     if out_slot >= 0:
-        sys_fdbind(0, 1, P9_DEVFD_PIPE_W, out_slot)
+        sys_fdbind(0, 1, out_kind, out_slot)
     p9_pipe_pins_release()
     _p9_route_stdio_through_fdname(0, cast[Ptr[char]]("/fd/0"))
     _p9_route_stdio_through_fdname(1, cast[Ptr[char]]("/fd/1"))

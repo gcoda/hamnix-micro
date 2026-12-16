@@ -62,7 +62,7 @@ from lib.py.ops import (
 )
 from lib.py.comp import py_compile, py_syntax_line
 from lib.py.cmd import (
-    py_run_cmd, py_shquote, py_shname, py_command_value, py_cmd_shadowed, py_command_value_run,
+    py_run_cmd, py_shquote, py_shname, py_command_value, py_cmd_shadowed, py_command_value_run, py_cmd_piped,
     py_ns_template, py_ns_fn, py_ns_clean, py_last_status, py_set_status,
 )
 
@@ -2229,8 +2229,11 @@ def _op_other(op: uint32, fb: uint64, ip: uint64, code: uint32, bc: uint64) -> i
                     # a name alone that is a variable: its value
                     py_stk[py_sp - 1] = vv
                     return cast[int64](ip) + 2
-                py_cmd_shadowed(fw)
-                return -1
+                if (vv & 1) != 0 or py_tag(vv) != PT_FUNC or py_cmd_piped(_top()) == 0:
+                    py_cmd_shadowed(fw)
+                    return -1
+                # a function as the first stage of a pipeline: the shell
+                # calls it (hamsh run_pipeline)
         rr: uint32 = py_run_cmd(_top(), cast[int32](fl2 & 1))
         if rr == 0:
             return -1
@@ -2301,7 +2304,10 @@ def _op_other(op: uint32, fb: uint64, ip: uint64, code: uint32, bc: uint64) -> i
         py_stk[py_sp - 1] = fv
         return cast[int64](ip) + 1
     if op == OP_ISVAR:
-        inm: uint32 = _cname(code, _rd16(bc, ip + 1))
+        # (the high bit of the name's index: `NAME | ...`, where a function
+        # is the first stage of a pipeline and so counts as no variable)
+        ix: uint32 = _rd16(bc, ip + 1)
+        inm: uint32 = _cname(code, ix & 0x7FFF)
         iv: uint32 = 0
         if py_stk[fb + F_LOCALS] != 0:
             iv = py_dict_get(py_stk[fb + F_LOCALS], inm)
@@ -2309,6 +2315,8 @@ def _op_other(op: uint32, fb: uint64, ip: uint64, code: uint32, bc: uint64) -> i
             iv = py_dict_get(py_stk[fb + F_GLOBALS], inm)
         if iv == 0:
             iv = py_builtin(inm)
+        if (ix & 0x8000) != 0 and iv != 0 and (iv & 1) == 0 and py_tag(iv) == PT_FUNC:
+            iv = 0
         _push(py_bool(cast[int64](iv != 0)))
         return cast[int64](ip) + 3
     if op == OP_SHQUOTE:

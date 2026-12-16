@@ -1790,7 +1790,11 @@ def _c_either(n: uint32):
         if f >= 0 and (_symr(cast[uint64](f), 1) & (S_LOCAL | S_FREE | S_CELL)) != 0:
             _c_stmt(pn_a(n))
             return
-    _emith(OP_ISVAR, _name_index(nm))
+    if pn_d(n) != 0:
+        # `NAME | ...`: a function is no variable here (OP_ISVAR's high bit)
+        _emith(OP_ISVAR, _name_index(nm) | 0x8000)
+    else:
+        _emith(OP_ISVAR, _name_index(nm))
     j: uint64 = _jump(OP_POP_JUMP_IF_FALSE)
     _c_stmt(pn_a(n))
     jend: uint64 = _jump(OP_JUMP)

@@ -45,19 +45,53 @@ def pipes(r):
     # The first line of the session: a string of 5000 bytes made and used
     # by a command on the same line.  The strings' growth moved the
     # language's heap, and the command got the bytes from where it had
-    # been: zeros, an empty $x (`echo $x | wc -c` printed 1).
-    o = r.sh("x = \"abcdefghij\" * 500 ; echo $x > /tmp/o1 ; wc -c < /tmp/o1")
-    check("5001" in lines(o), "the first line: x = 5000 bytes ; echo $x > file: 5001 bytes in it (it had 1: $x was empty) (%r)" % lines(o)[-3:])
-    # a builtin as a stage of a pipeline runs before its reader does (rfork
-    # is vfork): the pipe's 4096 bytes are all it can write
-    o = r.sh("echo $x | wc -c ; echo short | wc -c ; echo $x > /tmp/o ; wc -c < /tmp/o")
+    # been: zeros, an empty $x (wc -c printed 1).
+    o = r.sh("x = \"abcdefghij\" * 500 ; echo $x | wc -c")
+    check("5001" in lines(o), "the first line: x = 5000 bytes ; echo $x | wc -c: 5001 (it printed 1: $x was empty) (%r)" % lines(o)[-3:])
+    # A built-in command as a stage of a pipeline: the programs it writes
+    # to are started first, so it writes as much as it has (it wrote the
+    # pipe's 4096 bytes at most, then said so, status 1; before that it
+    # lost the rest without a word)
+    o = r.sh("echo $x | wc -c ; echo st=$status ; echo short | wc -c ; echo $x > /tmp/o ; wc -c < /tmp/o")
     ls = lines(o)
-    check(ls.count("echo: pipe full: a builtin in a pipeline writes 4096 bytes at most") == 1 and "6" in ls and "5001" in ls,
-          "echo of 5001 bytes into a pipe: says that the pipe is full (4096 bytes went and nothing was said); a short echo, and the long one into a file, are whole (%r)" % [l[-70:] for l in ls])
-    o = r.sh("printf \"%s\\n\" $x | wc -c")
+    check(ls[:1] == ["5001"] and val(o, "st") == "0" and "6" in ls and "5001" in ls[2:] and not any("pipe full" in l or "lost" in l for l in ls),
+          "echo of 5001 bytes into a pipe: all of it, status 0, nothing said; a short echo, and the long one into a file, whole (%r)" % [l[-70:] for l in ls])
+    o = r.sh("printf \"%s\\n\" $x $x $x | wc -c ; echo $x | cat | wc -c ; history | wc -l")
     ls = lines(o)
-    check(ls.count("printf: pipe full: a builtin in a pipeline writes 4096 bytes at most") == 1 and not any("output lost" in l for l in ls),
-          "printf of as much into a pipe: says so too, once (%r)" % [l[-70:] for l in ls])
+    check(ls[:2] == ["15003", "5001"] and len(ls) == 3 and not any("pipe full" in l or "lost" in l for l in ls),
+          "printf of 15003 bytes into a pipe, echo into a program into a program: whole (%r)" % [l[-70:] for l in ls])
+    o = r.sh("x2 = \"abcdefghij\" * 900 ; e\"ch\"o $x2 | wc -c ; echo $x2 | read v ; echo st=$status")
+    ls = lines(o)
+    check(ls == ["9001", "st=0"], "a builtin named by a word of parts; a builtin into a builtin (read: a file between them, not a pipe) (%r)" % [l[-70:] for l in ls])
+    # A function of the language as a stage: `f | wc -l` was the Python
+    # expression f | (wc - l), so wc ran with the terminal as its input and
+    # the shell waited for it (seen as a hang)
+    r.sh("def f(): { for i in range(300): { echo line $i padding padding padding } }")
+    r.sh("def cnt(): { n = 0 ; while True: { try: { input() ; n = n + 1 } except EOFError: { break } } ; print(\"got\", n) }")
+    r.sh("def args(a, b): { print(\"a=\" + a, \"b=\" + b) ; return 3 }")
+    r.sh("def bad(): { print(\"before\") ; x = 1 / 0 }")
+    r.sh("def forever(): { while True: { print(\"yes\") } }")
+    r.sh("def h(): { f | wc -l ; echo inner done }")
+    o = r.sh("f | wc -l ; echo st=$status ; f | tail -1 ; echo next")
+    ls = lines(o)
+    check(ls == ["300", "st=0", "line 299 padding padding padding", "next"],
+          "f | wc -l (300 lines, 10 KB), f | tail -1, the line goes on after it (%r)" % [l[-70:] for l in ls])
+    o = r.sh("f | head -2 ; echo st=$status ; forever | head -3 | wc -l ; echo st2=$status")
+    ls = lines(o)
+    check(ls == ["line 0 padding padding padding", "line 1 padding padding padding", "st=0", "3", "st2=0"],
+          "a function whose reader stops reading (head): stopped without a word, even one that loops for ever (%r)" % [l[-70:] for l in ls])
+    o = r.sh("f | cnt ; f | grep 1 | cnt ; f | f | wc -l ; printf \"%s\\n\" ${list(range(1500))} | cnt | cat ; ls -a /tmp | grep -c hpipe")
+    ls = lines(o)
+    check(ls == ["got 300", "got 138", "300", "got 1500", "0"],
+          "a function that reads: from a function, from a program behind a function, a function into a function, a builtin into a function (the files between them removed) (%r)" % [l[-70:] for l in ls])
+    o = r.sh("args one two | cat ; cat /dev/null | args x y ; echo st=$status ; bad | cat ; echo st2=$status")
+    ls = lines(o)
+    check(ls[:3] == ["a=one b=two", "a=x b=y", "st=3"] and "ZeroDivisionError: division by zero" in ls and "before" in ls and val(o, "st2") == "0",
+          "a function's words are its arguments, what it returns its status; an exception is said (%r)" % [l[-70:] for l in ls])
+    o = r.sh("n = $(f | wc -l) ; print(n.text) ; h | tail -1 ; h | head -1 ; cd /tmp | cat ; pwd")
+    ls = lines(o)
+    check(ls == ["300", "inner done", "300", "/"],
+          "$( ) of a function's pipeline; a pipeline inside a function stage; cd in a pipeline stays in its stage (%r)" % [l[-70:] for l in ls])
 
 
 def redirections(r):

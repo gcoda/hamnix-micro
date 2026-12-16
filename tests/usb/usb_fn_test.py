@@ -480,9 +480,10 @@ try:
     # object is simply larger than a file may be), or the whole file-data
     # heap in PSRAM (the Teensy: about 1 MB here, more than the emulated link
     # carries in a test's time; there /tmp is first filled from the device
-    # itself, a file of two copies of /bin/hamsh among them, larger than the
-    # 256 KB a file was cut at before 2026-12-04, until a copy finds no
-    # room, and the object is 16 KB)
+    # itself, copies of /bin/hamsh, each larger than the 256 KB a file was
+    # cut at before 2026-12-04, until a copy finds no room, and the object
+    # is 16 KB.  The first was a file of two copies until 2026-12-16, when
+    # hamsh passed 490 KB and two of it no longer fitted the 1 MB)
     def meminfo(key):
         mm = re.search(key + r":\s+(\d+) kB", uart.sh("cat /proc/meminfo") or "")
         return int(mm.group(1)) * 1024 if mm else 0
@@ -490,9 +491,9 @@ try:
     room = fmax
     bigfile = True
     if fmax > 128 * 1024:
-        t = uart.sh("cat /bin/hamsh /bin/hamsh > /tmp/fill0 ; wc -c /tmp/fill0 ; wc -c /bin/hamsh")
+        t = uart.sh("cat /bin/hamsh > /tmp/fill0 ; wc -c /tmp/fill0 ; wc -c /bin/hamsh")
         sz = [int(x) for x in re.findall(r"^\s*(\d+)\s", t or "", re.M)]
-        bigfile = len(sz) >= 2 and sz[0] == 2 * sz[1] and sz[0] > 256 * 1024
+        bigfile = len(sz) >= 2 and sz[0] == sz[1] and sz[0] > 256 * 1024
         k = 1
         while k < 12:                       # until a copy finds no room (the pool in PSRAM less the 32nd kept for the kernel; the on-chip heap takes no file data then, mm/slab.ad)
             t = uart.sh("cp /bin/hamsh /tmp/fill%d" % k, 60)
@@ -516,7 +517,7 @@ try:
     t = uart.sh("ls /tmp ; rm /tmp/fill0 /tmp/fill1 /tmp/fill2 /tmp/fill3 /tmp/fill4 /tmp/fill5 /tmp/fill6 /tmp/fill7 /tmp/fill8 /tmp/fill9 /tmp/fill10 /tmp/fill11", 60)
     check(code == 0x2001 and code2 == 0x200C and t is not None and "toobig.bin" not in t and bigfile,
           "mtp: SendObject of %d bytes, more than /tmp can take (FileMax %d kB, %d kB left): Store_Full (0x%04x), no truncated file left%s (%.0f s)"
-          % (len(big), fmax // 1024, room // 1024, code2 or 0, "" if fmax <= 128 * 1024 else "; a file of two copies of /bin/hamsh was whole" if bigfile else "; a file of two copies of /bin/hamsh was CUT", time.monotonic() - t0))
+          % (len(big), fmax // 1024, room // 1024, code2 or 0, "" if fmax <= 128 * 1024 else "; a copy of /bin/hamsh (more than 256 KB) was whole" if bigfile else "; a copy of /bin/hamsh (more than 256 KB) was CUT", time.monotonic() - t0))
     st = ctl(0xA1, 0x67, 0, [f[0] for f in ifs if f[2] == 6][0], 4)
     check(st == b"\x04\x00\x01\x20", "mtp: GET_DEVICE_STATUS: OK (%r)" % st)
     # ---- net ----

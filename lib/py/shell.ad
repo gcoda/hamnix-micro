@@ -6,8 +6,13 @@
 # lib/py is linked.
 from lib.py.mod import py_start, py_run_file, py_set_argv, py_path_add, py_run_string, py_started, py_run_text, py_take_exit, py_run_text_rel
 from lib.py.cmd import py_set_status, py_ns_query
-from lib.py.obj import py_rebase, py_rsize, py_intr, py_trim
-from lib.py.vm import py_vm_idle
+from lib.py.obj import (
+    py_rebase, py_rsize, py_intr, py_trim, py_root, py_dict_getc, py_tag, py_push, py_sp,
+    py_str_cstr, py_isint, py_intval, py_tlen, py_tget, py_flush, py_exc_pending,
+    R_MAIN, R_TB, PT_FUNC, V_NONE, E_SYSEXIT, E_KBINT,
+)
+from lib.py.ops import py_exc_is
+from lib.py.vm import py_vm_idle, py_call_n, py_exc_now, py_exc_args, py_exc_clear, py_print_exc
 
 
 def hpy_have() -> int32:
@@ -88,3 +93,89 @@ def hpy_run_text_rel(src: Ptr[uint8], n: uint64, repl: int32, fname: Ptr[uint8])
 
 def hpy_ns_query(name: Ptr[uint8]) -> int32:
     return py_ns_query(name)
+
+
+# --- a function of the language as a stage of a pipeline -----------------
+# (hamsh run_pipeline, 2026-12-16: `f | wc -l`, `cat x | f a b`.)  The
+# function of __main__ named `name`: 1, else 0 (the engine not started, no
+# such name, or not a function).
+def hpy_is_func(name: Ptr[uint8]) -> int32:
+    if py_started == 0:
+        return 0
+    g: uint32 = py_root[R_MAIN]
+    if g == 0:
+        return 0
+    v: uint32 = py_dict_getc(g, name)
+    if v == 0 or (v & 1) != 0 or py_tag(v) != PT_FUNC:
+        return 0
+    return 1
+
+
+# Set by the shell's note handler when the stage's standard output is a
+# pipe that nobody reads any more (Unix's SIGPIPE): the function is stopped
+# as by Ctrl-C, and without a word.
+py_stage_broken: int32 = 0
+
+
+def hpy_stage_broken():
+    py_stage_broken = 1
+    py_intr = 1
+
+
+# Call the function `name` with the words argv[1 .. argc-1] as str
+# arguments; its status: what it returned if that is an int, else 0; 1
+# after an exception (its traceback said), the code of a SystemExit
+# (which ends the stage, not the shell), 130 after Ctrl-C, 141 when its
+# reader went away.  -1: no such function.
+def hpy_call_func(name: Ptr[uint8], argc: int32, argv: Ptr[uint64]) -> int64:
+    if hpy_is_func(name) == 0:
+        return -1
+    py_flush()
+    py_stage_broken = 0
+    base: uint64 = py_sp
+    if py_push(py_dict_getc(py_root[R_MAIN], name)) == 0:
+        return _stage_exc(base)
+    i: int32 = 1
+    while i < argc:
+        a: uint32 = py_str_cstr(cast[Ptr[uint8]](argv[cast[uint64](i)]))
+        if a == 0 or py_push(a) == 0:
+            return _stage_exc(base)
+        i = i + 1
+    v: uint32 = py_call_n(cast[uint64](argc - 1), 0)
+    py_flush()
+    if v == 0:
+        return _stage_exc(base)
+    if py_stage_broken != 0:
+        # (its last write found no reader, and then it returned)
+        py_stage_broken = 0
+        py_intr = 0
+    if py_isint(v) != 0:
+        return py_intval(v)
+    return 0
+
+
+def _stage_exc(base: uint64) -> int64:
+    py_sp = base
+    py_flush()
+    if py_exc_pending == 0:
+        return 1
+    e: uint32 = py_exc_now()
+    st: int64 = 1
+    if py_stage_broken != 0 and py_exc_is(e, E_KBINT) != 0:
+        st = 141
+    elif py_exc_is(e, E_SYSEXIT) != 0:
+        st = 0
+        a: uint32 = py_exc_args(e)
+        if a != 0 and py_tlen(a) > 0 and py_tget(a, 0) != V_NONE:
+            st = 1
+            if py_isint(py_tget(a, 0)) != 0:
+                st = py_intval(py_tget(a, 0))
+    else:
+        if py_exc_is(e, E_KBINT) != 0:
+            st = 130
+        py_print_exc(e)
+    py_exc_clear()
+    py_root[R_TB] = 0
+    py_stage_broken = 0
+    py_intr = 0
+    return st

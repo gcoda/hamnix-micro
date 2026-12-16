@@ -348,10 +348,12 @@ linked. A C file works the same way (`user/progs/crel.c`).
 - **`rfork` is vfork.** A built-in command inside a pipeline, a `{ }` block
   after `&`, and everything else where Hamnix's shell forks and keeps running
   shell code works only as far as vfork allows: the child runs in the shell's
-  own memory while the shell waits, changes it makes to shell variables stay,
-  and it cannot write more than a pipe holds (4 KiB) to a stage that has not
-  been started yet. `ns { }` and `enter` blocks run that way (the shell
-  waits for them anyway).
+  own memory while the shell waits, and changes it makes to shell variables
+  stay. In a pipeline the shell starts the programs such a stage writes to
+  before it, and puts a file between two stages it runs itself (since
+  2026-12-16: until then the stage could write at most what a pipe holds,
+  4 KiB; handbook section 17). `ns { }` and `enter` blocks run that way (the
+  shell waits for them anyway).
 - A process block is readable, writable and executable throughout: a program
   can overwrite its own code. Its size is fixed at start; there is no way to
   grow a heap.
