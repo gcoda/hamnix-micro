@@ -268,9 +268,19 @@ def main():
     check("cat: cannot open /phone/status: 9P: the server has gone" in o and "st-1" in o, "phoned killed: /phone/status cannot be read: \"9P: the server has gone\"")
     link.command("on")
     sh("unmount /phone ; phoned &")
-    o = until("mount /srv/phone /phone ; cat /phone/status ; sms | tail -1", lambda o: "9  > +15559998888 waits for the modem" in o, 60)
-    check("modem ready" in o and o[-1] == "9  > +15559998888 waits for the modem" and m.sent[-1] == ("+15559998888", "waits for the modem"),
-          "phoned started again: the message that waited in the log is sent (>)")
+    # (Both in one reading: the status is read first and the list after it, and phoned sends what waited the
+    # moment the modem is ready, so a reading can have "modem starting" above a list that already says ">".
+    # The wait ended on such a one, by the list alone, and the check below then missed "modem ready": a way
+    # this check can fail with phoned doing right (the other: the 60 s running out on a slow PC).  It failed
+    # once, in a gate's make test-m4 on a busy PC, 2026-12-15; what it had read was not printed, and 8 runs
+    # with busy loops beside did not fail again, so which it was is not known.  The wait is for both now, and
+    # a failure prints what was read.)
+    o = until("mount /srv/phone /phone ; cat /phone/status ; sms | tail -1",
+              lambda o: "modem ready" in o and "9  > +15559998888 waits for the modem" in o, 60)
+    ok_ = "modem ready" in o and o[-1] == "9  > +15559998888 waits for the modem" and m.sent[-1] == ("+15559998888", "waits for the modem")
+    check(ok_, "phoned started again: the message that waited in the log is sent (>)")
+    if not ok_:
+        print("[phone]   read: %r; the modem's last messages: %r" % (o, m.sent[-3:]), flush=True)
     link.command("sms +15551112222 after the restart")
     o = until("cat /phone/sms/log | tail -1", lambda o: "after the restart" in "".join(o))
     check(o and o[-1].startswith("000010 u "), "... and the numbering goes on: the next message is 10 (%r)" % (o[-1][:9] if o else o))
