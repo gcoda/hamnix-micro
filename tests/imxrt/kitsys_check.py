@@ -179,6 +179,52 @@ def textc_x(x, w, s, sc=1):
     return x + int((w - n) / 2)
 
 
+# ---- the status bar's right end (user/progs/flick.ad draw_bar; since
+# 2026-12-16): from the right edge the battery (x 295..312, only when there
+# is a source for its level), the free memory (ending at 294 beside a
+# battery, else at 314), and left of that, while phoned runs, the signal's
+# four bars.
+def bar_batt(f):
+    """The bar's battery: (the outline's colour, the pixels of charge shown, 0..12), or None when none is drawn."""
+    c = f.at(302, 5)
+    if c == BAR:
+        return None
+    ok = (all(f.at(x, y) == c for x in range(297, 309) for y in (5, 14)) and all(f.at(x, y) == c for x in (295, 310) for y in range(7, 13))
+          and f.at(295, 5) == BAR and f.at(310, 14) == BAR
+          and all(f.at(x, y) == c for x in (311, 312) for y in range(8, 12)) and f.at(311, 7) == BAR and f.at(313, 9) == BAR
+          and all(f.at(x, y) == BAR for x in range(296, 310) for y in (6, 13)) and f.at(296, 9) == BAR and f.at(309, 9) == BAR)
+    w = 0
+    while w < 12 and all(f.at(297 + w, y) == c for y in range(7, 13)):
+        w += 1
+    ok = ok and all(f.at(x, y) == BAR for x in range(297 + w, 309) for y in range(7, 13))
+    return (c, w) if ok else ('?', w)
+
+
+def bar_mem(f, right=None):
+    """The bar's free-memory number ("7629K") and the x it starts at; right: where it ends (294 beside a battery, else 314)."""
+    if right is None:
+        right = 294 if bar_batt(f) else 314
+    for n in range(7, 1, -1):
+        m = read_cells(f, right - n * 6, 4, n, BAR)
+        if re.fullmatch(r'\d+K', m):
+            return m, right - n * 6
+    return None, right
+
+
+def bar_signal(f):
+    """The bar's signal mark, 21 pixels left of the number: the colours of its four bars (2, 5, 8 and 11 pixels
+    tall, 3 wide, 4 apart, on y 15) and the pixels of the red x over them; None when there is none."""
+    m, left = bar_mem(f)
+    x = left - 21
+    cols = [f.at(x + 4 * b + 1, 15) for b in range(4)]
+    if m is None or all(c == BAR for c in cols):
+        return None
+    ok = all(f.at(x + 4 * b + i, y) == cols[b] for b in range(4) for i in range(3) for y in (14 - 3 * b, 15)) \
+        and all(f.at(x + 4 * b + 3, 15) == BAR for b in range(4)) and all(f.at(x + 4 * b + 1, 13 - 3 * b) in (BAR, c565(0xe94560)) for b in range(4))
+    red = sum(f.at(x + i, y) == c565(0xe94560) for i in range(6) for y in range(0, 13))
+    return (cols if ok else ['?'], red)
+
+
 def read_cells(f, x, y, n, bg):
     """n cells from (x, y): each the glyph its non-bg pixels make, or '?'."""
     inv = {v: k for k, v in FONT.items()}
@@ -253,9 +299,10 @@ def main(fdir, font, shell):
         check(title(f, 'Home'), 'home: the title "Home" in the bar, centred')
         clock = read_cells(f, 6, 4, 7, BAR)
         check(re.fullmatch(r'\d:\d\d:\d\d', clock) is not None, f'home: the time up in the bar reads "{clock}" (H:MM:SS)')
-        mems = [read_cells(f, 294 - n * 6, 4, n, BAR) for n in range(7, 1, -1)]
-        mem = next((m for m in mems if re.fullmatch(r'\d+K', m)), mems)
+        mem, mx = bar_mem(f, 314)
         check(isinstance(mem, str), f'home: free memory in the bar, right-aligned, reads "{mem}"')
+        check(bar_batt(f) is None and bar_signal(f) is None and all(f.at(x, y) == BAR for x in range(314, 320) for y in range(20)),
+              'home: the kit has no fuel gauge and no phone: no battery in the bar (a fixed green one was drawn until 2026-12-16) and no signal mark; the number ends at the right edge\'s 6 pixels')
         for i in range(6):
             x, y = tile_xy(i)
             check(f.at(x + 32, y + 4) == TILES[i] and f.at(x + 4, y + 32) == TILES[i] and f.at(x, y) == BG,

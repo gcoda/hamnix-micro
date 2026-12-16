@@ -127,8 +127,9 @@ def main(fdir, font, shell):
     # ---- the bar's icons
     f = need('po-music-btnpress')
     if f:
-        check(all(f.at(x, y) == BAR for x in range(259, 264) for y in range(2, 18)) and sum(f.at(x, y) == ACC for x in range(240, 259) for y in range(2, 18)) > 8,
-              'the bar: the bell ends 6 pixels left of the free-memory number (2 until 2026-12-15)')
+        m, mx = K.bar_mem(f)
+        check(m is not None and all(f.at(x, y) == BAR for x in range(mx - 5, mx) for y in range(2, 18)) and sum(f.at(x, y) == ACC for x in range(mx - 24, mx - 5) for y in range(2, 18)) > 8,
+              f'the bar: the bell ends 6 pixels left of the free-memory number (2 until 2026-12-15; the number, "{m}", starts at {mx})')
 
     # ---- the notifications
     f = need('po-notes')
@@ -248,6 +249,41 @@ def main(fdir, font, shell):
         s1, s2 = scene('po-scene-1'), scene('po-scene-2')
         print(f'    the scene: {s1[0]} ops, {s1[1]} bytes; with the keyboard {s2[0]} ops, {s2[1]} bytes')
         check(0 < s1[0] < 256 and 0 < s2[0] < 256 and s1[1] < 8000 and s2[1] < 8000, f'... both lists are within /dev/draw\'s 256 ops and 8 KB ({s1}, {s2})')
+
+    # ---- the bar's battery (drivers/battery.ad, /dev/battery; the model's gauge)
+    def part(tag, n):
+        ls = [l.rstrip() for l in txt.replace('\r', '').split('\n')]
+        for i, l in enumerate(ls):
+            if l == tag:
+                return ls[i + 1:i + 1 + n]
+        return []
+
+    OK, YEL = K.c565(0x4ade80), K.c565(0xfacc15)
+    f = need('po-batt-none')
+    if f:
+        m, mx = K.bar_mem(f)
+        check(K.bar_batt(f) is None and m is not None and mx + 6 * len(m) == 314 and 'battery' not in ' '.join(part('po-nobatt', 1)),
+              f'the bar without a gauge: no /dev/battery, no battery drawn, the number ends at x 314 ("{m}")')
+    for name, want, what in (('po-batt-87', (OK, 11), '87 %: green, 11 of 12 pixels'), ('po-batt-15', (YEL, 2), '15 %: yellow, 2 pixels'),
+                             ('po-batt-5', (ACC, 1), '5 %: red, 1 pixel'), ('po-batt-chg', (PRI, 8), '60 % and charging: blue, 8 pixels')):
+        f = need(name)
+        if f:
+            m, mx = K.bar_mem(f)
+            check(K.bar_batt(f) == want and m is not None and mx + 6 * len(m) == 294, f'the bar\'s battery, a gauge at {what}; the number ends at x 294 ("{m}", {K.bar_batt(f)})')
+    check(part('po-batt', 1) == ['87 3950 discharging'], f'/dev/battery reads "87 3950 discharging" ({part("po-batt", 1)})')
+    a, b = ctl('po-batt-a'), ctl('po-batt-b')
+    if a and b:
+        print(f'    the battery from 87 % to 80 %: {b[1] - a[1]} pixels in {b[0] - a[0]} commits (7 s; the charge\'s bar is 11 x 6)')
+    check(a is not None and b is not None and b[0] > a[0] and b[1] - a[1] <= 66 + 2 * 420 + 1300,
+          'a new level is drawn as the charge\'s bar only (66 pixels; beside it in the 7 s at most the number twice and the touch of the session)')
+    f = need('po-batt-unk')
+    if f:
+        check(K.bar_batt(f) is None and part('po-batt-unk', 1) == ['- 3900 -'], f'a gauge that knows no percent ("- 3900 -"): no battery drawn ({part("po-batt-unk", 1)})')
+    f = need('po-batt-gone')
+    if f:
+        m, mx = K.bar_mem(f)
+        g = ' '.join(part('po-batt-gone', 2))
+        check(K.bar_batt(f) is None and mx + 6 * len(m or '') == 314 and 'no reading' in g, f'the gauge has no reading: the read fails ("{g}"), the battery is gone from the bar')
 
     print(f'[kitpolish_check] {checks} checks, {fails} failed')
     return fails

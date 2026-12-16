@@ -313,6 +313,18 @@ def main(fdir, font, shell, mlog, audio):
     f = frame('kp-ring3')
     if f:
         check(cen(f, 0, 320, 160, 'Incoming call', DIM) and big(f, 190, '+15550009999', TXT), '... a call that comes in afterwards takes the screen as before')
+    # ---- the status bar's signal mark and battery (flick.ad draw_bar; /phone/status)
+    UNLIT, GREEN = K.c565(0x555566), K.c565(0x4ade80)
+    for name, bars, what in (('kp-bar-sig4', 4, 'four bars'), ('kp-bar-sig1', 1, 'the modem says +CSQ 8: one bar'), ('kp-bar-nosvc', -1, 'searching: no bar lit and a red x')):
+        f = frame(name)
+        if f:
+            sg, m = K.bar_signal(f), K.bar_mem(f)
+            want = [TXT] * max(bars, 0) + [UNLIT] * (4 - max(bars, 0))
+            check(K.title(f, 'Home') and sg is not None and sg[0] == want and (sg[1] > 6) == (bars < 0),
+                  f'the bar\'s signal mark on the home screen, left of the free memory ("{m[0]}"): {what} ({sg})')
+            if bars == 4:
+                check(K.bar_batt(f) == (GREEN, 11) and m[0] is not None and m[1] + 6 * len(m[0]) == 294,
+                      f'the bar\'s battery: no gauge on the board, so the modem\'s supply as phoned reads it (87 %): green, 11 of 12 pixels ({K.bar_batt(f)})')
     # what it costs, for docs/phone.md
     blk = [l for l in part('kp-blocks', 14) if re.search(r' (phoned|flick)( |$)', l)]
     for l in blk:

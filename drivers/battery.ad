@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- /dev/battery: the charge of the board's battery, for a
+# board that has a fuel gauge (or anything else that knows the level).
+#
+#   read:   "PERCENT MILLIVOLTS STATE\n", as "87 3950 discharging":
+#           the charge in percent (0..100), the cell's voltage in
+#           millivolts, and "charging", "discharging" or "full"; "-" in the
+#           place of what the gauge does not know.  One reading a read.
+#           While the gauge has nothing to say (no cell, no answer) the
+#           read fails with "battery: no reading".
+#
+# The file is there only on a board that called battery_start: a board
+# without a gauge has no /dev/battery, and a program that wants the level
+# (flick's status bar, docs/flick-micro.md) takes "no such file" and a read
+# that fails alike: no battery to show.  Nothing here asks a chip: the
+# board's gauge driver gives the function, and reads it as often as the
+# file is read (flick: every 5 s).
+#
+# The Teensy 4.1 kit has no gauge (2026-12-16): nothing calls
+# battery_start there, and none of this is in its image.  In the kit's
+# emulated system a model plugs in (tests/imxrt/kitsys/devices.ad,
+# /dev/model/battery).  docs/devices.md has the file.
+
+from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u
+
+BAT_UNKNOWN: uint32 = 0xFFFFFFFF    # a number the gauge does not know
+BAT_NONE: uint32 = 0                # the state is not known
+BAT_CHARGING: uint32 = 1
+BAT_DISCHARGING: uint32 = 2
+BAT_FULL: uint32 = 3
+
+# The gauge: fills v[0] percent, v[1] millivolts, v[2] the state; 0, or
+# negative when it has no reading.
+bat_fn: Fn[int32, Ptr[uint32]]
+bat_set: uint32 = 0
+
+
+def _bat_num(o: Ptr[DtOut], v: uint32):
+    if v == BAT_UNKNOWN:
+        dt_c(o, 45)
+    else:
+        dt_u(o, cast[uint64](v))
+    dt_c(o, 32)
+
+
+def _bat_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    if pos != 0:
+        return 0                        # one reading a read from the start
+    v: Array[3, uint32]
+    v[0] = BAT_UNKNOWN
+    v[1] = BAT_UNKNOWN
+    v[2] = BAT_NONE
+    f: Fn[int32, Ptr[uint32]] = bat_fn
+    if f(&v[0]) < 0:
+        return dt_fail(-5, "battery: no reading")
+    t: Array[40, uint8]
+    o: DtOut
+    o.p = &t[0]
+    o.n = 0
+    o.cap = 40
+    if v[0] != BAT_UNKNOWN and v[0] > 100:
+        v[0] = 100
+    _bat_num(&o, v[0])
+    _bat_num(&o, v[1])
+    if v[2] == BAT_CHARGING:
+        dt_s(&o, "charging")
+    elif v[2] == BAT_DISCHARGING:
+        dt_s(&o, "discharging")
+    elif v[2] == BAT_FULL:
+        dt_s(&o, "full")
+    else:
+        dt_c(&o, 45)
+    dt_c(&o, 10)
+    return devtree_text(&t[0], o.n, buf, n, 0)
+
+
+# A board's gauge driver: /dev/battery appears, read through fn.  Once.
+def battery_start(fn: Fn[int32, Ptr[uint32]]) -> int32:
+    if bat_set != 0:
+        return -1
+    bat_fn = fn
+    bat_set = 1
+    return devtree_add("battery", cast[uint64](&_bat_rd), 0, 0)

@@ -60,6 +60,12 @@
 #                      the model's own arithmetic (rem: millionths of a Hz
 #                      over), mqs 1 when the SAI, GPR2 (MQS on, divider 0)
 #                      and the clock gates are as MQS needs
+#   /dev/model/battery PERCENT MILLIVOLTS charging|discharging|full ("-"
+#                      for one the gauge does not know): a fuel gauge with
+#                      that reading is on the board, and /dev/battery
+#                      (drivers/battery.ad) appears at the first such write:
+#                      until then the system has none, as the kit.  "none":
+#                      the gauge has no reading (the file's reads fail)
 #   /dev/model/panel   frame NAME: waits until the panel has had no byte for
 #                      150 ms (at most 5 s), then sends its picture over the
 #                      second UART: "FRAME NAME W H\n" and W x H RGB565
@@ -98,6 +104,7 @@ from drivers.audio.audio import audio_init, audio_fill, au_s, au_cap, au_on, au_
 from tests.imxrt.models.sai_model import msa_tick, msa_fs, msa_mqs_ok, msa_out_fn, msa_out_set, msa_tcsr, msa_frames, msa_empty, msa_unserved, msa_overflow, msa_badcfg
 from tests.imxrt.models.edma_model import mdm_irq_fn, mdm_irq_set, mdm_irqs
 from drivers.tty.lpuart_eia import lpuart_eia_add, lpuart_eia_irq, LE_RTS, LE_CTS, LE_DTR, LE_RI, LE_RESET, LE_POWER
+from drivers.battery import battery_start, BAT_UNKNOWN, BAT_NONE, BAT_CHARGING, BAT_DISCHARGING, BAT_FULL
 from tests.imxrt.models.lpuart_model import mu_rx_inject, mu_irq, mu_tx_take, mu_kick_fn, mu_kick_set, mu_rx_lost
 
 panel_up: uint32 = 0
@@ -997,6 +1004,59 @@ def _eia_start():
 extern def __rtc_model_bat()
 
 
+# ---- a fuel gauge (drivers/battery.ad): what /dev/model/battery was told ------
+mb_on: uint32 = 0                   # battery_start was called
+mb_have: uint32 = 0                 # the gauge has a reading
+mb_v: Array[3, uint32]
+
+
+def _mb_gauge(v: Ptr[uint32]) -> int32:
+    if mb_have == 0:
+        return -1
+    v[0] = mb_v[0]
+    v[1] = mb_v[1]
+    v[2] = mb_v[2]
+    return 0
+
+
+def _mb_numw(s: Ptr[DtIn], ok: Ptr[uint32]) -> uint32:
+    if dt_word(s, "-") != 0:
+        return BAT_UNKNOWN
+    return cast[uint32](dt_num(s, 0, ok))
+
+
+def _mb_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    s: DtIn
+    dt_in(&s, buf, n)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    if dt_word(&s, "none") != 0:
+        mb_have = 0
+        return cast[int64](n)
+    ok: uint32 = 1
+    p: uint32 = _mb_numw(&s, &ok)
+    mv: uint32 = _mb_numw(&s, &ok)
+    st: uint32 = BAT_NONE
+    if dt_word(&s, "charging") != 0:
+        st = BAT_CHARGING
+    elif dt_word(&s, "discharging") != 0:
+        st = BAT_DISCHARGING
+    elif dt_word(&s, "full") != 0:
+        st = BAT_FULL
+    elif dt_word(&s, "-") == 0:
+        ok = 0
+    if ok == 0 or dt_end(&s) == 0:
+        return dt_fail(-22, "battery model: PERCENT MILLIVOLTS charging|discharging|full (- for one not known), or none")
+    mb_v[0] = p
+    mb_v[1] = mv
+    mb_v[2] = st
+    mb_have = 1
+    if mb_on == 0:
+        mb_on = 1
+        battery_start(_mb_gauge)
+    return cast[int64](n)
+
+
 def _rtc_clock() -> uint64:
     return sched_now()
 
@@ -1013,4 +1073,5 @@ def board_devices_start() -> int32:
     devtree_add("model/panel", cast[uint64](&_panel_rd), cast[uint64](&_panel_wr), 0)
     devtree_add("model/touch", cast[uint64](&_touch_rd), cast[uint64](&_touch_wr), 0)
     devtree_add("model/cardkb", 0, cast[uint64](&_cardkb_wr), 0)
+    devtree_add("model/battery", 0, cast[uint64](&_mb_wr), 0)
     return 0

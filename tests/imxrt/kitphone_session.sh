@@ -277,6 +277,23 @@ sh 'sleep 1'
 frame kp-ring3
 touch_ tap 88 402                       # Decline
 callis idle
+# ---- the status bar's signal mark and battery, on every screen (flick reads
+# /phone/status every 5 s): four bars and the modem's 87 %; a weaker signal
+# (the modem reports it by itself); no service
+touch_ swipe 160 478 160 60 8 30        # home
+sh 'sleep 6'
+frame kp-bar-sig4
+modem signal 8
+statis 'signal 1 .*'
+sh 'sleep 6'
+frame kp-bar-sig1
+modem reg 2
+statis 'reg searching'
+sh 'sleep 6'
+frame kp-bar-nosvc
+modem reg 1
+modem signal 20
+settled
 # ---- what it costs
 sh 'echo kp-blocks; cat /proc/blocks; echo kp-ps; ps; echo kp-mem; cat /proc/meminfo'
 sh 'echo kp-end'

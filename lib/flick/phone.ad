@@ -13,7 +13,9 @@
 #                        whatever is on the screen
 #   fp_incall()          a call is up (dialing, alerting or active)
 #   fp_open()            the app comes to the front: status and log read
-#   fp_refresh()         once a second while it is in front
+#   fp_refresh()         once a second while it is in front, and every
+#                        5 s for the status bar's signal mark and battery
+#                        (fp_up, fp_reg, fp_bars, fp_batt)
 #   fp_draw / fp_tap / fp_key / fp_sub      the app's window (320 x 460)
 #   fp_ring_draw / fp_ring_tap / fp_ring_key   the incoming call's screen
 #   fp_dial(number)      dial from elsewhere (Messages)
@@ -79,6 +81,7 @@ fp_msg: Array[64, uint8]            # what phoned refused, shown under the numbe
 fp_oper: Array[24, uint8]
 fp_bars: uint32 = 0
 fp_reg: uint32 = 0                  # 1 registered
+fp_batt: int32 = -1                 # the modem's supply in percent (+CBC), -1 when it does not say
 fp_modem: Array[12, uint8]
 fp_buf: Array[520, uint8]
 fp_name: Array[32, uint8]           # the other side's name, if it is a contact
@@ -241,6 +244,7 @@ def fp_refresh():
     fp_bars = 0
     fp_reg = 0
     fp_modem[0] = 0
+    fp_batt = -1
     if fp_up == 0:
         fp_missed = 0
         fp_unread = 0
@@ -259,6 +263,9 @@ def fp_refresh():
     ph_val(&fp_buf[0], "operator", &fp_oper[0], 24)
     ph_val(&fp_buf[0], "signal", &v[0], 32)
     fp_bars = _num(&v[0])
+    ph_val(&fp_buf[0], "battery", &v[0], 32)
+    if v[0] >= 48 and v[0] <= 57:
+        fp_batt = cast[int32](_num(&v[0]))
     if fp_reg == 0:
         ph_val(&fp_buf[0], "sim", &v[0], 32)
         if _eq(&v[0], "ready") == 0 and v[0] != 0:

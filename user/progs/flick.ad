@@ -41,7 +41,7 @@ from lib.flick.music import mu_scan, mu_refresh, mu_draw, mu_tap, mu_key, mu_sub
 from lib.flick.books import bk_scan, bk_refresh, bk_draw, bk_tap, bk_key, bk_sub, bk_stop, bk_toggle, bk_skip, bk_active, bk_playing, bk_title, bk_chtitle, bk_note, bk_note_new, bk_yield, bk_minute, bk_list
 from lib.flick.scroll import Scroll, sl_range, sl_show, sl_down, sl_move, sl_up, sl_cancel, sl_busy, sl_tick, sl_bar
 from lib.flick.media import md_src, md_yield_music, md_yield_books, md_hooks, md_chime, md_ring, MD_BOOKS
-from lib.flick.phone import fp_poll, fp_ringing, fp_incall, fp_open, fp_refresh, fp_draw, fp_tap, fp_key, fp_sub, fp_ring_draw, fp_ring_tap, fp_ring_key, fp_dial, fp_scroll, fp_bar, fp_missed, fp_unread, fp_save
+from lib.flick.phone import fp_poll, fp_ringing, fp_incall, fp_open, fp_refresh, fp_draw, fp_tap, fp_key, fp_sub, fp_ring_draw, fp_ring_tap, fp_ring_key, fp_dial, fp_scroll, fp_bar, fp_missed, fp_unread, fp_save, fp_up, fp_reg, fp_bars, fp_batt
 from lib.flick.msgs import fm_open, fm_changed, fm_draw, fm_tap, fm_key, fm_kb, fm_sub, fm_call, fm_waiting, fm_scroll, fm_name
 from lib.flick.files import fx_goto, fx_open, fx_refresh, fx_close, fx_draw, fx_touch, fx_tick, fx_busy, fx_cancel, fx_lp, fx_key, fx_kb, fx_sub, fx_act, fx_target, FX_EDIT, FX_PLAY, FX_RUN
 from lib.flick.edit import ed_open, ed_new, ed_close, ed_draw, ed_touch, ed_tick, ed_busy, ed_cancel, ed_lp, ed_key, ed_sub, ed_may_close, ed_want_close, ed_on, ed_msg
@@ -219,6 +219,16 @@ last_sec: uint64 = 0
 md_sec: uint64 = 0                  # the sound apps' last refresh (s)
 st_time: Array[16, uint8]
 st_mem: Array[16, uint8]
+# The bar's battery and signal mark (status_sources, every 5 s).
+#   the battery: /dev/battery's percent (drivers/battery.ad: a board with a
+#   fuel gauge), else the modem's supply as phoned gives it (/phone/status,
+#   "battery"); with neither there is no battery to show and none is drawn
+#   the signal: while phoned runs, /phone/status' bars
+st_batt: int32 = -1                 # percent; -1: no source
+st_chg: uint32 = 0                  # it is being charged (/dev/battery's third word)
+st_sig: int32 = -1                  # bars 0..4; 5: no service; -1: phoned does not run
+st_age: uint32 = 5                  # seconds since they were read
+ST_EVERY: uint32 = 5
 ring_was: uint32 = 0                # a call was coming in at the last turn of the loop
 ring_at: uint64 = 0                 # the ring's next burst of sound (ms)
 frames: uint64 = 0
@@ -675,32 +685,40 @@ def draw_bar():
     elif scr == SCR_APP:
         t = run_name(0)
     op_textc(0, W, 4, t, C_TXT)
+    # from the right edge: the battery (when there is one), the free
+    # memory, the signal's bars (while phoned runs)
+    right: int32 = W - 6
+    if st_batt >= 0:
+        draw_batt(W - 25)
+        right = W - 26
     n: int32 = cast[int32](slen(&st_mem[0]))
-    op_text(W - 26 - n * 6, 4, &st_mem[0], C_DIM)
-    op_icon(W - 20, 2, "battery-medium16", C_OK)
-    # the keyboard's key, then the state icons from the number leftwards: a
-    # bell (unread notes), a phone (a call is up), a note or a book
-    # (something plays, or is paused).  The title is centred, so between it
-    # and the number there is room for the key and two icons: while the key
-    # is shown a third (the sound's, the least urgent) is left out.  (Until
-    # 2026-12-15 the icons touched the number, and the third lay on the key.)
-    room: uint32 = 3
+    left: int32 = right - n * 6
+    op_text(left, 4, &st_mem[0], C_DIM)
+    xi: int32 = left - 22
+    if st_sig >= 0:
+        left = left - 21
+        draw_signal(left)
+        xi = left - 20
+    # the keyboard's key, then the state icons from there leftwards: a bell
+    # (unread notes), a phone (a call is up), a note or a book (something
+    # plays, or is paused), as many as fit right of the key (or, without
+    # it, of the longest title): the first always does.  (Until
+    # 2026-12-15 the icons touched the number, and the third lay on the
+    # key; until 2026-12-16 a fixed battery icon stood at the right.)
+    lim: int32 = 202
     if kb_app() != 0:
         kc: uint32 = C_DIM
         if osk_on != 0:
             kc = C_PRI
         op_icon(KBD_X + 8, 2, "keyboard16", kc)
-        room = 2
-    xi: int32 = W - 48 - n * 6
-    if note_unread != 0:
+        lim = KBD_X + 26
+    if note_unread != 0 and xi >= lim:
         op_icon(xi, 2, "bell16", C_ACC)
         xi = xi - 20
-        room = room - 1
-    if fp_incall() != 0:
+    if fp_incall() != 0 and xi >= lim:
         op_icon(xi, 2, "phone16", C_OK)     # a call is up (and the Phone app in front: else the whole bar says so)
         xi = xi - 20
-        room = room - 1
-    if np_on() != 0 and room > 0:
+    if np_on() != 0 and xi >= lim:
         mc: uint32 = C_DIM
         if np_playing() != 0:
             mc = C_PRI
@@ -708,6 +726,41 @@ def draw_bar():
             op_icon(xi, 2, "book-headphones16", mc)
         else:
             op_icon(xi, 2, "music16", mc)   # something plays (or is paused)
+
+
+# The battery at x (18 x 10 from y 5): an outline, its pole, and inside a
+# bar as long as the charge: green, yellow from 20 %, red from 10 %; blue
+# while it is charged.  Always four ops.
+def draw_batt(x: int32):
+    c: uint32 = C_OK
+    if st_chg != 0:
+        c = C_PRI
+    elif st_batt <= 10:
+        c = C_ACC
+    elif st_batt <= 20:
+        c = 0xfacc15
+    op_rfill(x, 5, 16, 10, 2, c)
+    op_rfill(x + 1, 6, 14, 8, 1, C_BAR)
+    op_fill(x + 16, 8, 2, 4, c)
+    w: int32 = (st_batt * 12 + 99) / 100
+    op_fill(x + 2, 7, w, 6, c)
+
+
+# The signal at x (15 x 11 from y 5): four bars, as many lit as
+# /phone/status says; without service none, and a red x over them.
+# Always five ops.
+def draw_signal(x: int32):
+    b: int32 = 0
+    while b < 4:
+        c: uint32 = 0x555566
+        if st_sig < 5 and b < st_sig:
+            c = C_TXT
+        op_fill(x + b * 4, 14 - b * 3, 3, 2 + b * 3, c)
+        b = b + 1
+    if st_sig == 5:
+        op_text(x, 0, "x", C_ACC)
+    else:
+        op_fill(0, 0, 0, 0, C_BAR)
 
 
 def draw_home():
@@ -1231,8 +1284,58 @@ def draw_pill():
         op_rfilla(xx, H - d - 10, 64, 10, 5, c, 200)
 
 
+# The battery's charge and the signal, read again: 1 when what the bar (or
+# a tile's count) shows changed.  A file that is not there, a read that
+# fails and a "-" for the percent are all "no battery".
+def status_sources() -> uint32:
+    b0: int32 = st_batt
+    c0: uint32 = st_chg
+    s0: int32 = st_sig
+    m0: uint32 = fp_missed + fp_unread * 1000
+    t: Array[48, uint8]
+    st_batt = -1
+    st_chg = 0
+    if read_file("/dev/battery", &t[0], 48) > 0 and t[0] >= 48 and t[0] <= 57:
+        v: int32 = 0
+        i: uint32 = 0
+        while t[i] >= 48 and t[i] <= 57 and v < 1000:
+            v = v * 10 + cast[int32](t[i] - 48)
+            i = i + 1
+        if v > 100:
+            v = 100
+        st_batt = v
+        # PERCENT MILLIVOLTS STATE: the state's first letter
+        k: uint32 = 0
+        while k < 2:
+            while t[i] != 0 and t[i] != 32:
+                i = i + 1
+            while t[i] == 32:
+                i = i + 1
+            k = k + 1
+        st_chg = cast[uint32](t[i] == 99)
+    st_sig = -1
+    if fp_up != 0:
+        fp_refresh()
+        st_sig = 5
+        if fp_reg != 0:
+            st_sig = cast[int32](fp_bars)
+            if st_sig > 4:
+                st_sig = 4
+        if st_batt < 0 and fp_batt >= 0:
+            st_batt = fp_batt
+            if st_batt > 100:
+                st_batt = 100
+    return cast[uint32](st_batt != b0 or st_chg != c0 or st_sig != s0 or fp_missed + fp_unread * 1000 != m0)
+
+
 def status_refresh() -> uint32:
-    # the clock in the bar, and the free memory; 1 when either changed
+    # the clock in the bar, the free memory, and every 5 s the battery and
+    # the signal; 1 when any of them changed
+    src: uint32 = 0
+    st_age = st_age + 1
+    if st_age >= ST_EVERY:
+        st_age = 0
+        src = status_sources()
     old: Array[32, uint8]
     i: uint32 = 0
     while i < 16:
@@ -1257,9 +1360,9 @@ def status_refresh() -> uint32:
         if old[i] != st_time[i] or old[16 + i] != st_mem[i]:
             return 1
         if st_time[i] == 0 and st_mem[i] == 0:
-            return 0
+            return src
         i = i + 1
-    return 0
+    return src
 
 
 # The screen's list, built and committed.  /dev/draw takes at most 256 ops
@@ -2185,6 +2288,7 @@ def phone_poll():
     if (ch & 1) != 0:
         dirty = 1                       # (also the bar's icon of a call, on every screen)
         phone_fresh = 1                 # a call that ended may be one more that was missed
+        st_age = ST_EVERY               # (and phoned may have come or gone: the bar's signal at the next second)
     elif ch != 0 and (scr == SCR_APPS or call_bar() != 0 or (scr == SCR_APP and run_n > 0 and run_app[0] == A_PHONE)):
         dirty = 1                       # the call's seconds, where they are shown
     if scr != phone_scr:

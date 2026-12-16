@@ -98,9 +98,9 @@ onto F1..F4 in `keymap.ad`.
 
 ```
  y   0 ┌──────────────────────────────┐
-       │ 12:04      Home     412K ▮▮▮ │  status bar, 20 px: clock (uptime until
- y  20 ├──────────────────────────────┤  the clock is set), title, free memory,
-       │  ┌────┐    ┌────┐    ┌────┐  │  battery placeholder
+       │ 12:04      Home   .ıl 412K ▭ │  status bar, 20 px: clock (uptime until
+ y  20 ├──────────────────────────────┤  the clock is set), title, the signal,
+       │  ┌────┐    ┌────┐    ┌────┐  │  free memory, the battery (if any)
        │  │ >_ │    │ ⓘ  │    │ ◷  │  │
        │  └────┘    └────┘    └────┘  │  home: 3 columns x 4 rows of 106 x 102
        │ Terminal   System    Clock   │  cells; a 64 x 64 rounded tile, a
@@ -137,14 +137,43 @@ line stood one pixel under "Messages"; now twelve).
 **The status bar**, left to right: the clock (the zone's time of day,
 HH:MM, 24 hours; the time since the start, H:MM:SS, until the clock is
 set); the title, centred; the keyboard's key (x 196..235) in an app that
-takes text; then, from the free-memory number leftwards, a bell (red:
-unread notifications), a phone (green: a call is up), a note or a book
-(blue: playing, grey: paused); the free memory in KB; the battery. The
-icons are 20 pixels apart and end 6 pixels left of the number. Between the
-centred title and the number there is room for the key and two icons:
-while the key is shown and all three are due, the sound's is left out. The
-battery is a placeholder (a fixed icon: the kit has no gauge); there is no
-signal mark in the bar (the Phone app shows the signal: section 6e).
+takes text; then a bell (red: unread notifications), a phone (green: a
+call is up), a note or a book (blue: playing, grey: paused); the signal
+mark; the free memory in KB; the battery. The icons are 20 pixels apart
+and end 6 pixels left of the number (4 left of the signal mark). As many
+of them are drawn as fit right of the keyboard's key (without it: right of
+the longest title), the bell first: with the key, the signal mark and the
+battery all there, that is the bell alone.
+
+**The signal mark and the battery** (2026-12-16, emulator only; until then
+a fixed green battery icon stood at the right and the bar had no signal
+mark). flick reads both every 5 s while the screen is on, and at once when
+phoned comes or goes, and draws the bar again only when one of them has
+changed.
+
+- **The signal** is there while phoned runs: four bars (2, 5, 8 and 11
+  pixels tall) left of the free-memory number, as many white as
+  `/phone/status`' `signal` says, the rest grey. Not registered (`reg`
+  is not `home` or `roaming`: searching, denied, airplane mode, no SIM):
+  all four grey and a small red x over them. Without phoned: no mark.
+- **The battery** is drawn only when something knows its charge:
+  `/dev/battery` first (a board with a fuel gauge: [`devices.md`](devices.md),
+  `drivers/battery.ad`; its first word is the percent), else the `battery`
+  line of `/phone/status` (the modem's supply as `AT+CBC` gives it,
+  [`phone.md`](phone.md)). An outline of 16 x 10 with its pole, and inside
+  it a bar of 1 to 12 pixels for the percent: green, yellow from 20 %, red
+  from 10 %, blue while `/dev/battery` says `charging`. **With no source
+  nothing is drawn** and the number stands at the right edge: the kit has
+  no gauge and no battery, and a picture of a full one would say
+  otherwise. A file that is not there, a read that fails and a `-` for the
+  percent all count as no source.
+- **Cost of a change**: a new level is one op that differs, the bar inside
+  the outline (at most 12 x 6 pixels); a bar of the signal that changes is
+  3 x 11 at most. When the battery or the mark comes or goes the ops after
+  it in the list move and what follows it in the list is compared anew
+  (once; section 8 has the numbers). Reading costs an open of `/dev/battery` (refused at once on
+  a board without one) and, while phoned runs, one read of
+  `/phone/status` every 5 s.
 
 **Open apps** is Flick's switcher (`AppSwitcherPanel` in Flick's
 `shell.slint`), small: a row of cards **in the shape of an app's screen**
@@ -1027,10 +1056,10 @@ the editor's title, messages and "Save as"; a terminal of 34 rows of 26
 colour runs with and without the keyboard.
 
 Looked at and left (proposals, with mock pictures, in the handoff of
-2026-12-15): every terminal started posts a notification; the battery is
-a fixed icon and the bar has no signal mark. One more of them was built on
-2026-12-16 (David's word): the editor's toolbar of 40 pixels with buttons
-of 38 x 32 (section 6d). Not tried, for want of a way
+2026-12-15): every terminal started posts a notification. Two more of them
+were built on 2026-12-16 (David's word): the editor's toolbar of 40 pixels
+with buttons of 38 x 32 (section 6d), and the bar's signal mark and
+battery (section 2). Not tried, for want of a way
 in the emulator: the card pulled out while Files or Music is open.
 
 ## 7. Testing in the emulator
@@ -1106,6 +1135,9 @@ What a step sends to the panel (`/dev/draw/ctl`'s pixel counter; SPI time at
 |--|--|--|
 | the whole screen (the first frame) | 153,600 | 164 ms |
 | one second on home: the clock and free memory in the bar | 858 | 0.9 ms |
+| ten seconds on home with phoned running, the minute not turned: the battery and the signal read twice, nothing changed (2026-12-16) | 0 | 0 |
+| the bar's battery at a new level, 80 to 40 %: the bar inside the outline, 10 x 6 (a new level of the same length in pixels: a commit that sends nothing) | 60 | 0.06 ms |
+| the bar's signal from four bars to one (computed: the three bars that change, 3 x 5, 3 x 8, 3 x 11; measured together with the free-memory number, which the test's own commands changed twice: 901 in 3 commits) | 72 | 0.08 ms |
 | one second in the Clock app: one digit (36 x 78) and the bar's clock (two digits with the tens: 6,162; at a minute 11,778) | 3,354 | 3.6 ms |
 | one second in the System app: the rows that changed (uptime; frames, pixels, last frame; at times the memory's) and the bar | 3,400 to 5,200 | 3.6 to 5.5 ms |
 | one second in the notifications, one note: its age and the bar's clock (six notes: 3,822, 4.1 ms, the six ages and the clock, since `/dev/draw` keeps eight damage rectangles, 2026-12-15; with four it was 9,996, 10.7 ms: the ages were sent with what lies between them) | 1,170 | 1.2 ms |

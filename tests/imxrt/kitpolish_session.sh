@@ -194,4 +194,25 @@ sh "plumb -p run 'hamsh /tmp/c.py'; sleep 4"
 frame po-term-colours-osk
 sh 'echo po-scene-2; cat /dev/draw/scene | wc'
 touch_ swipe 160 2 160 200
+# ---- the bar's battery (home).  The kit has no gauge: no /dev/battery,
+# nothing drawn.  The model's gauge appears (/dev/model/battery:
+# tests/imxrt/kitsys/devices.ad); flick reads /dev/battery every 5 s
+sh 'echo po-nobatt; ls /dev | grep battery; echo po-nobatt-end'
+frame po-batt-none
+sh 'echo 87 3950 discharging > /dev/model/battery; echo po-batt; cat /dev/battery; sleep 6'
+frame po-batt-87
+sh 'sleep 1'
+pix po-batt-a
+sh 'echo 80 3900 discharging > /dev/model/battery; sleep 6'
+pix po-batt-b
+sh 'echo 15 3600 discharging > /dev/model/battery; sleep 6'
+frame po-batt-15
+sh 'echo 5 3400 discharging > /dev/model/battery; sleep 6'
+frame po-batt-5
+sh 'echo 60 4100 charging > /dev/model/battery; sleep 6'
+frame po-batt-chg
+sh 'echo - 3900 - > /dev/model/battery; echo po-batt-unk; cat /dev/battery; sleep 6'
+frame po-batt-unk
+sh 'echo none > /dev/model/battery; echo po-batt-gone; cat /dev/battery; sleep 6'
+frame po-batt-gone
 sh 'echo po-end; ps; cat /proc/meminfo'
