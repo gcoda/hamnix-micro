@@ -429,14 +429,27 @@ at file level, while the device goes on using them (unlike `drive`).
   a folder with more was shown in part (said on the error output). Paths
   of 255 bytes (191 until then). A name sent by the PC (SendObjectInfo)
   is taken whole, up to the 254 characters an MTP string holds (since
-  2026-12-17, emulator only; it was cut to 63), its characters outside
-  ASCII becoming `_`; the file or folder is made right then, so a name
-  longer than the file system takes (63 on norfs, 255 in the RAM file
-  system, hmfs and FAT) or a path of more than 255 bytes is refused with
-  Invalid_Dataset (0xA806) and nothing is made. A name of 255 bytes on
-  the device is shown to the PC as its first 254. `mtpd` on the Teensy:
-  11.6 KB of code and 3.7 KB of static data (9.3 KB and 6.0 KB with the
-  table).
+  2026-12-17, emulator only; it was cut to 63); the file or folder is
+  made right then, so a name longer than the file system takes (63 bytes
+  on norfs, 255 in the RAM file system, hmfs and FAT) or a path of more
+  than 255 bytes is refused with Invalid_Dataset (0xA806), said on
+  `mtpd`'s error output, and nothing is made.
+* Names outside ASCII (since 2026-12-17, emulator only; until then each
+  such character became `_`): an MTP string is UTF-16, the system's
+  names are UTF-8 (lib/utf8.ad converts both ways). The 254 of an MTP
+  string are UTF-16 units (a character beyond U+FFFF, an emoji, is two:
+  a surrogate pair), the system's 255 are bytes of UTF-8 (an accented
+  letter is two, a CJK character three, an emoji four): 254 units can be
+  762 bytes, and a name of more than 255 bytes is refused as one too
+  long (Invalid_Dataset, said on the error output), never cut. Half a
+  surrogate pair alone becomes U+FFFD; `/` and control characters `_`.
+  To the PC: a byte of a name on the device that is not UTF-8 is U+FFFD;
+  a name of more than 254 units (255 bytes of ASCII) is shown as its
+  first 254, cut at a character. A file the PC sends is made and
+  written write-only (2026-12-17; it was opened for reading and writing,
+  which the card's FAT refuses: `mtp /sd` took no file from a PC). `mtpd`
+  on the Teensy: 12.9 KB of code and 3.7 KB of static data (11.6 KB
+  before UTF-16 was converted; 9.3 KB and 6.0 KB with the table).
 * Events (since 2026-12-17, emulator only): ObjectAdded when a file the
   PC sent has its data in (a folder: when it is made), ObjectRemoved when
   the PC deleted one, or when a SendObject was refused and the object

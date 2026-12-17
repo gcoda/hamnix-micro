@@ -32,9 +32,11 @@
 # session or a restart of mtpd (MTP allows that between sessions).
 
 from lib.clihelp import help_if
+from lib.utf8 import utf8_get, u16_fit, u16_feed, u16_end, U8_BAD
 extern def sys_open(path: Ptr[uint8]) -> int32
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
 extern def sys_create(path: Ptr[uint8], flags: uint32, mode: uint32) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
@@ -167,29 +169,42 @@ def d_end():
         sys_write(fd, &io[0], 0)
 
 
-# A PTP string: number of characters with the terminating NUL, UTF-16LE.
+# A PTP string: its length in UTF-16 units with the terminating NUL (one
+# byte), then UTF-16LE.  The system's names are UTF-8 (2026-12-17; every
+# byte above 127 was sent as a character of its own until then): a
+# character beyond U+FFFF is two units (a surrogate pair), a byte that is
+# not UTF-8 U+FFFD.  254 units at the most (255 with the NUL): a name of
+# more (255 bytes of ASCII) is shown cut at a character, never in the
+# middle of a pair.
 def pstr(s: Ptr[uint8]):
-    n: uint32 = slen(s)
-    if n == 0:
+    u: uint32 = u16_fit(s, slen(s), 254)
+    if u == 0:
         put8(0)
         return
-    if n > 254:
-        n = 254                             # (a PTP string's most: 255 with its NUL)
-    put8(n + 1)
-    i: uint32 = 0
-    while i < n:
-        put16(cast[uint32](s[i]))
-        i = i + 1
+    put8(u + 1)
+    n: uint32 = slen(s)
+    i: Array[1, uint32]
+    i[0] = 0
+    k: uint32 = 0
+    while k < u:
+        cp: uint32 = utf8_get(s, n, &i[0])
+        if cp == U8_BAD:
+            cp = 0xFFFD
+        if cp >= 0x10000:
+            put16(0xD800 | ((cp - 0x10000) >> 10))
+            put16(0xDC00 | ((cp - 0x10000) & 0x3FF))
+            k = k + 2
+        else:
+            put16(cp)
+            k = k + 1
     put16(0)
 
 
 def strlen16(s: Ptr[uint8]) -> uint32:
-    n: uint32 = slen(s)
-    if n == 0:
+    u: uint32 = u16_fit(s, slen(s), 254)
+    if u == 0:
         return 1
-    if n > 254:
-        n = 254
-    return 1 + 2 * (n + 1)
+    return 1 + 2 * (u + 1)
 
 
 def respond(code: uint32, np: uint32, a: uint32, b: uint32, c: uint32):
@@ -909,15 +924,34 @@ def command(n: int64):
         if nl < 2 or 65 + 2 * nl > IOIN:
             respond(0x201D, 0, 0, 0, 0)
             return
+        # UTF-16 to UTF-8 (a surrogate pair is one character of four
+        # bytes, half of one U+FFFD); '/' and control characters '_'.  A
+        # name of more than 255 bytes in UTF-8 (254 characters of MTP can
+        # be 762) is refused aloud, as one too long for the file system.
         nm: Array[256, uint8]
+        no: Array[1, uint32]
+        hs: Array[1, uint32]
+        no[0] = 0
+        hs[0] = 0
+        fit: uint32 = 1
         i: uint32 = 0
-        while i + 1 < nl:
+        while i + 1 < nl and fit != 0:
             ch: uint32 = g16(&io[0], 65 + 2 * i)
-            if ch == 47 or ch < 32 or ch > 126:
-                ch = 95                     # '/' and what is not ASCII: '_'
-            nm[i] = cast[uint8](ch)
+            if ch == 0:
+                break
+            if ch == 47 or ch < 32 or ch == 127:
+                ch = 95
+            fit = u16_feed(ch, &hs[0], &nm[0], &no[0], 256)
             i = i + 1
-        nm[i] = 0
+        if fit != 0:
+            fit = u16_end(&hs[0], &nm[0], &no[0], 256)
+        if fit == 0 or no[0] == 0:
+            if fit == 0:
+                say("mtpd: a name from the PC is more than 255 bytes in UTF-8: refused\n")
+            respond(0xA806, 0, 0, 0, 0)
+            return
+        nm[no[0]] = 0
+        i = no[0]
         h: uint32 = obj_new(par, &nm[0], i)
         if h == 0:
             respond(0x200C, 0, 0, 0, 0)     # (no room in /tmp for its record)
@@ -928,12 +962,13 @@ def command(n: int64):
             if g16(&io[0], 16) == 0x3001:
                 e = sys_mkdir(&path[0])
             else:
-                e = sys_create(&path[0], 0, 0)
+                e = sys_open_write(&path[0])     # (write only: the card's FAT opens no file both ways)
                 if e >= 0:
                     sys_close(e)
         if e < 0:
             obj_free(h)
             if e == -36:
+                say("mtpd: a name from the PC is too long for the file system here (or its path for the system's 255 bytes): refused\n")
                 respond(0xA806, 0, 0, 0, 0)     # Invalid_Dataset: the name is too long here
             elif e == -28:
                 respond(0x200C, 0, 0, 0, 0)
@@ -960,7 +995,7 @@ def command(n: int64):
                 d_in(cast[uint32](got2), 0, -1)
             respond(0x2015, 0, 0, 0, 0)
             return
-        f: int32 = sys_create(&path[0], 0, 0)
+        f: int32 = sys_open_write(&path[0])
         if f < 0 or got2 < 0:
             if got2 >= 0:
                 d_in(cast[uint32](got2), 0, -1)

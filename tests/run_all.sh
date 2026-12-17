@@ -21,7 +21,8 @@
 #  11. flash: the file system's own tests over a chip model (power cuts),
 #      hmfs's over the chip model and a card model (power cuts),
 #      then the system across emulator restarts with the chip's content kept
-#  13. the hamsh language engine (lib/py) on the PC: the compatibility corpus
+#  13. the hamsh language engine (lib/py) on the PC: the compatibility corpus;
+#      lib/utf8.ad on the PC against Python's codecs (tests/utf8)
 #  14. Hamnix Micro on the PC: tools/hamnix started as a user starts it
 #  15. adderc, the compiler on the device: programs compiled at the shell run
 #      and match the normal toolchain's (tests/adderc/run.sh)
@@ -1857,6 +1858,18 @@ if B=$B/pyhost ADDER=$ADDER bash tests/pycompat/host.sh > $B/pyhost.log 2>&1; th
     [ $prc -eq 0 ] && ok "engine: $(sed -n 's/^\[pyhost\] all: //p' $B/pycompat.log); none of the $(grep -vc '^#' tests/pycompat/passing.txt) that passed before fails" || bad "engine: a test that passed before fails ($B/pycompat.log)"
 else
     bad "engine: the PC build failed ($B/pyhost.log)"
+fi
+# lib/utf8.ad (UTF-8 and UTF-16 at the system's edges: mtpd's MTP strings,
+# the card's long names, ID3 tags) on the PC against Python's codecs
+# (tests/utf8): the M7 board's run only, nothing of it is the board's.
+if [ "$MACHINE" = mps2-an500 ]; then
+    if B=$B/utf8host ADDER=$ADDER bash tests/utf8/host.sh > $B/utf8host.log 2>&1; then
+        python3 -I tests/utf8/utf8_test.py $B/utf8host/utf8host > $B/utf8.txt 2>&1; urc=$?
+        nu="$(grep -c '^\[utf8\] ok: ' $B/utf8.txt)"
+        [ $urc -eq 0 ] && [ "$nu" = 6 ] && ok "utf8: lib/utf8.ad on the PC against Python's codecs: $nu checks" || { bad "utf8: status $urc, $nu of 6 checks ok ($B/utf8.txt)"; grep FAIL $B/utf8.txt | head -5; }
+    else
+        bad "utf8: the PC build of tests/utf8/utf8host.ad failed ($B/utf8host.log)"; cat $B/utf8host.log
+    fi
 fi
 # ... and on the board: the modules written in Python, imported and used by
 # hamsh in the emulator (instructions counted: no clock of the PC's in it)

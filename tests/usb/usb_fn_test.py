@@ -328,7 +328,8 @@ def mtp_str(b, o):
 def mtp_pstr(s):
     if not s:
         return b"\0"
-    return bytes([len(s) + 1]) + (s + "\0").encode("utf-16-le")
+    u = (s + "\0").encode("utf-16-le", "surrogatepass")     # (a character beyond U+FFFF is two units)
+    return bytes([len(u) // 2]) + u
 
 
 # ---- Ethernet in NTBs ----
@@ -586,9 +587,52 @@ try:
     check(len(ev) == 3 and is_ev(ev[0], 0x4002, lh) and is_ev(ev[1], 0x4003, lh) and ev[2][2] == 0x4002,
           "mtp: events for the long names: the 243 made and deleted, the 63 made; none for those refused (%s)" % ev)
     ok = (t is not None and "norfs" in t and nh != 0 and c1 == 0x2001 and c2 == 0x2001 and d1 == 0xA806 and e1 == 0xA806 and t2 is not None
+          and t2.count("mtpd: a name from the PC is too long for the file system here") == 2
           and ("\n" + n63 + "\n") in t2 and "\n63\n" in t2 and "NNNNNNNN" not in t2 and "DDDDDDDD" not in t2)
     check(ok, "mtp: on norfs (bound at /tmp/nor): a name of 63 characters made whole; 64, a file and a folder: refused, Invalid_Dataset (0x%04x 0x%04x), nothing made%s"
           % (d1 or 0, e1 or 0, "" if ok else " (handle %d: %r %r)" % (nh, (t or "")[-300:], (t2 or "")[-300:])))
+    # names outside ASCII (2026-12-17; mtpd made each such character '_'
+    # until then): MTP's UTF-16 is the system's UTF-8 both ways, a character
+    # beyond U+FFFF (a surrogate pair) included; half a pair alone is
+    # U+FFFD; a name of more than 255 bytes in UTF-8 is refused aloud
+    # (Invalid_Dataset), never cut
+    def utf(t):
+        return t.encode("latin1").decode("utf-8", "replace") if t else ""
+    uni = "Caf\u00e9 \u2013 \u00dcn\u00efc\u00f6d\u00e9 \u65e5\u672c \U0001F600.mp3"
+    c1, c2, uh = send_obj(0xFFFFFFFF, uni, b"uni\n")
+    oi, c3, _ = mtp(M, 0x1008, (uh,))
+    pv, c4, _ = mtp(M, 0x9803, (uh, 0xDC07))
+    t = utf(uart.sh("ls /tmp ; cat '/tmp/" + uni + "'"))
+    check(c1 == 0x2001 and c2 == 0x2001 and c3 == 0x2001 and c4 == 0x2001 and mtp_str(oi, 52)[0] == uni and mtp_str(pv, 0)[0] == uni and ("\n" + uni + "\n") in t and "\nuni\n" in t,
+          "mtp: a name with accents, a dash, CJK and an emoji (a surrogate pair) from the PC: made in UTF-8 on the device, its ObjectInfo and its file-name property give it back (0x%04x 0x%04x)" % (c1 or 0, c2 or 0))
+    l80 = "\u65e5" * 80
+    c1, c2, lh2 = send_obj(0xFFFFFFFF, l80 + ".txt", b"cjk\n")
+    oi, c3, _ = mtp(M, 0x1008, (lh2,))
+    d1, _, _ = send_obj(0xFFFFFFFF, "\u65e5" * 86)
+    t = utf(uart.sh("ls /tmp"))
+    check(c1 == 0x2001 and c2 == 0x2001 and mtp_str(oi, 52)[0] == l80 + ".txt" and ("\n" + l80 + ".txt\n") in t and d1 == 0xA806 and "\u65e5" * 81 not in t
+          and "more than 255 bytes in UTF-8: refused" in t,
+          "mtp: 80 CJK characters and .txt (244 bytes in UTF-8) made whole; 86 (258 bytes, 86 of MTP's 254) refused, Invalid_Dataset (0x%04x), mtpd says why, nothing made" % (d1 or 0))
+    c1, c2, sh2 = send_obj(0xFFFFFFFF, "lone\ud800half.txt", b"x\n")
+    t = utf(uart.sh("ls /tmp"))
+    ev = events(3)
+    check(c1 == 0x2001 and "\nlone\ufffdhalf.txt\n" in t, "mtp: a name with half a surrogate pair alone: made with U+FFFD in its place (0x%04x)" % (c1 or 0))
+    uart.sh("echo dev > '/tmp/\u0395\u03bb\u03bb\u03b7\u03bd\u03b9\u03ba\u03ac \ud55c\uad6d\uc5b4 \U0001F3B5.txt'")
+    hd, code, _ = mtp(M, 0x1007, (0x10001, 0, 0xFFFFFFFF))
+    seen = {}
+    for hnd in (list(struct.unpack_from("<%dI" % struct.unpack_from("<I", hd)[0], hd, 4)) if hd else []):
+        oi, c2, _ = mtp(M, 0x1008, (hnd,))
+        if c2 == 0x2001:
+            seen[mtp_str(oi, 52)[0]] = hnd
+    dn = "\u0395\u03bb\u03bb\u03b7\u03bd\u03b9\u03ba\u03ac \ud55c\uad6d\uc5b4 \U0001F3B5.txt"
+    data, code, _ = mtp(M, 0x1009, (seen.get(dn, 0),))
+    check(dn in seen and code == 0x2001 and data == b"dev\n", "mtp: a file the device made with Greek, Hangul and an emoji in its name: the PC lists it by that name and copies it (%r)" % sorted(k for k in seen if not k.isascii()))
+    for hh in (uh, lh2, sh2, seen.get(dn, 0)):
+        mtp(M, 0x100B, (hh,))
+    t = utf(uart.sh("ls /tmp"))
+    ev += events(4)
+    check(uni not in t and l80 not in t and "lone" not in t and dn not in t and len(ev) == 7 and [e[2] for e in ev] == [0x4002] * 3 + [0x4003] * 4,
+          "mtp: the four deleted by the PC, gone from the device; the events: 3 ObjectAdded, 4 ObjectRemoved (%s)" % [hex(e[2]) for e in ev])
     # more than /tmp can take: the host is told the store is full (not OK),
     # and no truncated file is left behind.  FileMax in /proc/meminfo is the
     # largest file there: the board's chunks (the Feather: 64 KB, so the
