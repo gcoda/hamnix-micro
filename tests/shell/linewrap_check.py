@@ -160,8 +160,8 @@ def main():
     got = r.tr.read_until(line[-3:].encode(), 30)
     r.tr.write(b"\x15")
     got2 = r.tr.read_until(b"\x1b[K", 20)
-    check(got == line.encode() and got2 == b"\x1b[%dD\x1b[K" % len(line),
-          "without $COLUMNS (the console): the one-row editor: each key typed at the end echoed as itself, no line feed, no cursor-up; Ctrl-U: back to the prompt, clear (%r, %r)" % (got[-20:], got2))
+    check(got == b"\rhamsh$ \x1b[K" + line.encode() and got2 == b"\x1b[%dD\x1b[K" % len(line),
+          "without $COLUMNS (the console): the one-row editor: the first key paints the line from a CR (the console knows a PC's echo by it), each key after it echoed as itself, no line feed, no cursor-up; Ctrl-U: back to the prompt, clear (%r, %r)" % (got[:20], got2))
 
     # what a key costs (9): a line of 1000 characters, then keys that edit it
     def screen_of(line, cur, cols):
@@ -225,13 +225,13 @@ def main():
 
     ok, sent, why = keycost(None)
     print("[wrap] bytes sent, one row: %s" % sent, flush=True)
-    check(ok and sent[0][1] == 1000 and all(n <= most for _, n, most in sent[1:]), "one row: 1000 characters typed are 1000 bytes; Home, Right, a character put in, End, Left, Backspace, Delete, Ctrl-K in the line: the screen right after each, no key paints the whole line again %s" % why)
+    check(ok and sent[0][1] <= 1000 + 12 and all(n <= most for _, n, most in sent[1:]), "one row: 1000 characters typed are 1000 bytes (and the first key's CR and prompt); Home, Right, a character put in, End, Left, Backspace, Delete, Ctrl-K in the line: the screen right after each, no key paints the whole line again %s" % why)
 
     W = 40
     r.sh("export COLUMNS=%d" % W)
     ok, sent, why = keycost(W)
     print("[wrap] bytes sent, COLUMNS=40: %s" % sent, flush=True)
-    check(ok and sent[0][1] <= 1000 + 26 * 6 and all(n <= most for _, n, most in sent[1:]), "COLUMNS=40: the same in rows of 39 (%d bytes for 1000 characters) %s" % (sent[0][1], why))
+    check(ok and sent[0][1] <= 1000 + 26 * 6 + 12 and all(n <= most for _, n, most in sent[1:]), "COLUMNS=40: the same in rows of 39 (%d bytes for 1000 characters) %s" % (sent[0][1], why))
     line = "echo " + "".join("%02d-abcdefg" % i for i in range(14)) + " END"
     full = "hamsh$ " + line
     want = [full[i:i + W - 1] for i in range(0, len(full), W - 1)]

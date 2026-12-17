@@ -127,7 +127,7 @@ try:
     typed("echo hist-from-parent", r"^hist-from-parent$")
 
     # ---- a nested shell: a prompt and nothing else; typed ahead ----
-    p0 = len(emu.buf)
+    p0 = bytes(emu.buf).rfind(b"\n") + 1    # from the prompt's line (printed once; the line editor sends only what a key changes)
     emu.send(b"hamsh\r")
     t = typed("echo \"sub-$SHLVL-$FOO-\"", r"^sub-(\d*)-(\w*)-$")
     shown = text(emu.buf[p0:])

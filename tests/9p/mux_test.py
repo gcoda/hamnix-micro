@@ -396,7 +396,8 @@ def main(argv):
         del out[:]
         p.stdin.write(b"mount /srv/pc /n/pc ; cat /n/pc/readme | tr a-z A-Z\r")
         ok = ok and term(b"A FILE ON THE PC")
-        check(ok, "hmterm.py --share DIR --9p SOCK as a program: its terminal (stdin/stdout) runs a command that reads the shared directory")
+        if not check(ok, "hmterm.py --share DIR --9p SOCK as a program: its terminal (stdin/stdout) runs a command that reads the shared directory"):
+            print("[mux] info: its terminal showed %r" % bytes(out[-800:]), flush=True)
         r = subprocess.run([sys.executable, "-I", os.path.join(TOOLS, "hm9p.py"), "--bridge", sock, "cat", "/proc/version", "--", "ls", "/dev/mux"],
                            capture_output=True, timeout=60)
         o = r.stdout.decode()

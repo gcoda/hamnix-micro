@@ -1835,12 +1835,17 @@ character put in (or taken out) in the middle is the text from there to
 the end, the clearing if the line got shorter, and the cursor moved back
 (`ESC [ n D`, or BS for one column); Left, Right, Home and End are a
 cursor move. It remembers for that where the terminal's cursor is and how
-much of the line is painted. History (Up, Down), Tab, Ctrl-L, Ctrl-R and a
+much of the line is painted. The first key of a line still paints it from
+a CR with the prompt: a PC port left in its default mode echoes what the
+device prints, and the console knows that echo by the CR LF it makes of
+the CR (section 12, "the echo of the other end"); an echo of single
+characters has no such mark, and it came back as typed keys, which the
+editor echoed again (seen in the test with the UART's host echoing). History (Up, Down), Tab, Ctrl-L, Ctrl-R and a
 heartbeat line still paint the whole line, as before. Until then every key
 painted the whole line again (CR, the prompt, the text, "clear to the
 end", CR, forward to the cursor): a line of 1,000 characters typed or
-pasted at the QEMU board's console cost 518,403 bytes, now 1,000; in rows
-of 39 (below) 596,778, now 1,150; a character put in at the start of that
+pasted at the QEMU board's console cost 518,403 bytes, now 1,011; in rows
+of 39 (below) 596,778, now 1,166; a character put in at the start of that
 line 1,002 bytes, a cursor key 1 to 10 (`tests/shell/linewrap_check.py`
 measures each). What another program prints while a line is being typed
 (a job in the background) is no longer painted over by the next key: the

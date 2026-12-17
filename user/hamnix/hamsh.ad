@@ -13460,9 +13460,13 @@ def _ed_redraw():
         return
     _ed_putc(13)                          # CR — column 0
     _ed_emit_prompt()                     # re-emit the prompt
+    # clear the row behind the prompt, then the text (2026-12-16: the
+    # clearing came after the text; before it, what follows the first key
+    # of a line reads on as one text with it, for a program that looks for
+    # what was typed in the output: tools/hmterm.py's exportfs line)
+    _ed_esc(cast[Ptr[uint8]]("\x1b[K"))
     if ed_len > 0:
         sh_out(1, &ed_buf[0], ed_len)
-    _ed_esc(cast[Ptr[uint8]]("\x1b[K"))   # clear to end of line
     # Park the cursor: back from the text's end over what follows the
     # cursor (2026-12-16; it was CR and forward over the prompt and the
     # text before the cursor)
@@ -13501,6 +13505,15 @@ def _ed_show(p: uint64):
     if ed_defer != 0 and ed_defer - 1 < p:
         p = ed_defer - 1
     ed_defer = 0
+    if ed_tend == ed_prompt_len and ed_len > 0:
+        # the first text of a line: painted whole, from a CR with the prompt.
+        # A PC port left in its default mode echoes what the device prints;
+        # the echo of that CR (CR LF) is what the console knows it by
+        # (drivers/tty/console.ad, "the echo of the other end"), at the
+        # line's first key and not only at its Enter: an echo of single
+        # characters carries no such mark, and they came back as typed keys
+        _ed_redraw()
+        return
     while p > 0 and p < ed_len and (ed_buf[p] & 0xC0) == 0x80:
         p = p - 1                         # from the start of a character
     wd: uint64 = 0x40000000               # one row: no width
