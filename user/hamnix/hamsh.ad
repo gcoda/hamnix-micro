@@ -13000,17 +13000,23 @@ def _hist_depth() -> uint64:
     return hist_live
 
 
-def _hist_load(back: uint64):
+def _hist_load(back: uint64) -> uint64:
     # Load history entry `back` (0 = newest) into the edit buffer and
     # place the cursor at end. Caller guarantees back < _hist_depth().
+    # Returns how many bytes at the start the line had the same before
+    # (2026-12-17: what the repaint may leave as it is).
     slot: uint64 = (hist_count - 1 - back) % HIST_MAX
     n: uint64 = hist_len[slot]
-    i: uint64 = 0
+    same: uint64 = 0
+    while same < n and same < ed_len and ed_buf[same] == hist_buf[(hist_off[slot] + same) % HIST_BYTES]:
+        same = same + 1
+    i: uint64 = same
     while i < n:
         ed_buf[i] = hist_buf[(hist_off[slot] + i) % HIST_BYTES]
         i = i + 1
     ed_len = n
     ed_cur = n
+    return same
 
 
 # --- history persistence across sessions ----------------------------
@@ -13270,9 +13276,10 @@ ed_rows: uint64 = 0             # the lowest row painted
 # the text from it to the end and the cursor sent back, a cursor key a
 # cursor move.  For that the editor remembers where the terminal's cursor
 # is (ed_tx: its column; ed_row: its row) and how much of the line is
-# painted (ed_tend: in columns from the prompt's start).  History, Tab,
-# Ctrl-L, Ctrl-R and the heartbeat still paint the whole line, which
-# sets these again.
+# painted (ed_tend: in columns from the prompt's start).  Up and Down
+# (history, 2026-12-17) paint from where the line recalled first differs
+# from the one shown; Tab, Ctrl-L, Ctrl-R and the heartbeat still paint
+# the whole line, which sets these again.
 ed_tx:   uint64 = 0             # the terminal cursor's column (in its row)
 ed_tend: uint64 = 0             # the painted line's end, in columns from the prompt's start
 ed_defer: uint64 = 0            # 1 + where an unfinished UTF-8 character starts (not painted yet); 0 none
@@ -14348,8 +14355,7 @@ def _ed_hist_prev():
         hist_view = hist_view + 1
     else:
         return
-    _hist_load(cast[uint64](hist_view))
-    _ed_redraw()
+    _ed_show(_hist_load(cast[uint64](hist_view)))
 
 
 def _ed_hist_next():
@@ -14361,11 +14367,10 @@ def _ed_hist_next():
         hist_view = -1
         ed_len = 0
         ed_cur = 0
-        _ed_redraw()
+        _ed_show(0)
         return
     hist_view = hist_view - 1
-    _hist_load(cast[uint64](hist_view))
-    _ed_redraw()
+    _ed_show(_hist_load(cast[uint64](hist_view)))
 
 
 # --- Tab completion --------------------------------------------------

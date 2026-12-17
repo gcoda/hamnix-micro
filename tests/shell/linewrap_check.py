@@ -39,6 +39,13 @@ console do), of exactly that width, and the terminal's screen is looked at:
      a backspace in its middle, Delete, Left, Home, End and Ctrl-K each
      send what they change and no more; the screen is the line after each
      (one row and COLUMNS=40)
+  10 what history recall costs (2026-12-17: Up and Down painted the whole
+     line again): from an empty line Up paints from a CR with the prompt
+     (the first key's rule); Up from a line of 1000 characters to one that
+     differs from it only in its last 30 sends that tail, Down back the
+     same, Down to a short line moves back and clears the rest, Down to the
+     empty line clears; the screen is the recalled line after each (one
+     row and COLUMNS=40)
 
 Exit status 0 if every check passed."""
 import os
@@ -223,6 +230,68 @@ def main():
             sent.append((name, n, len(line) - cur + rows * 6 + 16 if name in ("X at 5", "Backspace mid", "Delete mid") else 12 * max(1, k.count(b"\x1b") + k.count(b"\x7f"))))
         return not why, sent, why
 
+    # what history recall costs (10)
+    def histcost(cols):
+        a = "echo " + "".join("%04d-" % i for i in range(199))
+        b = a[:-30] + "".join("%02d-" % i for i in range(10))
+        run([a.encode(), b"\r", b.encode()], cols if cols else 4000)
+        # the history now ends: echo sync-mark, a, b, echo end-mark
+        sync()
+        term = Term(cols if cols else 4000)
+        term.feed(b"hamsh$ ")
+        rows = (len(a) + 7) // 39 + 1 if cols else 0
+        sent = []
+        why = ""
+        shown = ""
+        for name, k, line in [("Up to sync-mark", b"\x1b[A", "echo sync-mark"),
+                              ("Up to end-mark", b"\x1b[A", "echo end-mark"),
+                              ("Up to b", b"\x1b[A", b),
+                              ("Up to a", b"\x1b[A", a),
+                              ("Down to b", b"\x1b[B", b),
+                              ("Down to end-mark", b"\x1b[B", "echo end-mark"),
+                              ("Down to sync-mark", b"\x1b[B", "echo sync-mark"),
+                              ("Down to empty", b"\x1b[B", "")]:
+            same = 0
+            while same < min(len(line), len(shown)) and line[same] == shown[same]:
+                same += 1
+            r.tr.write(k)
+            want, pos = screen_of(line, len(line), cols)
+            n = 0
+            first = b""
+            end = time.monotonic() + 60
+            while True:
+                have = term.text()
+                while have and have[-1] == "":
+                    have.pop()
+                if have == [w for w in want if w] and (term.x, term.y) == pos and n > 0:
+                    break
+                if time.monotonic() > end:
+                    why = "%s: %r at %r, not %r at %r" % (name, have[-1:], (term.x, term.y), want[-1:], pos)
+                    break
+                r.tr._fill(0.2)
+                d, r.tr.pending = r.tr.pending, b""
+                if n == 0:
+                    first = d[:1]
+                n += len(d)
+                term.feed(d)
+            if why:
+                break
+            # at most: the text from the first difference on, a cursor move
+            # (in rows: up, across, and a row's ESC[K CR LF each), the clear
+            most = len(line) - same + rows * 6 + 24
+            if shown == "":
+                most = 7 + len(line) + 12      # the first key of a line: from CR, the prompt and all
+                if first != b"\r":
+                    why = "%s: from an empty line, not from a CR (%r)" % (name, first)
+            sent.append((name, n, most))
+            shown = line
+        r.tr.write(b"\x15")
+        return not why, sent, why
+
+    ok, sent, why = histcost(None)
+    print("[wrap] bytes sent by history, one row: %s" % sent, flush=True)
+    check(ok and all(n <= most for _, n, most in sent), "history, one row: Up from an empty line paints from a CR with the prompt; Up and Down between lines of 1000 characters that differ in their last 30 send that tail, to a short line a move back and a clear, to the empty line a clear: the screen right after each %s" % why)
+
     ok, sent, why = keycost(None)
     print("[wrap] bytes sent, one row: %s" % sent, flush=True)
     check(ok and sent[0][1] <= 1000 + 12 and all(n <= most for _, n, most in sent[1:]), "one row: 1000 characters typed are 1000 bytes (and the first key's CR and prompt); Home, Right, a character put in, End, Left, Backspace, Delete, Ctrl-K in the line: the screen right after each, no key paints the whole line again %s" % why)
@@ -232,6 +301,9 @@ def main():
     ok, sent, why = keycost(W)
     print("[wrap] bytes sent, COLUMNS=40: %s" % sent, flush=True)
     check(ok and sent[0][1] <= 1000 + 26 * 6 + 12 and all(n <= most for _, n, most in sent[1:]), "COLUMNS=40: the same in rows of 39 (%d bytes for 1000 characters) %s" % (sent[0][1], why))
+    ok, sent, why = histcost(W)
+    print("[wrap] bytes sent by history, COLUMNS=40: %s" % sent, flush=True)
+    check(ok and all(n <= most for _, n, most in sent), "history, COLUMNS=40: the same in rows of 39 %s" % why)
     line = "echo " + "".join("%02d-abcdefg" % i for i in range(14)) + " END"
     full = "hamsh$ " + line
     want = [full[i:i + W - 1] for i in range(0, len(full), W - 1)]

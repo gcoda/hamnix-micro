@@ -1840,8 +1840,16 @@ a CR with the prompt: a PC port left in its default mode echoes what the
 device prints, and the console knows that echo by the CR LF it makes of
 the CR (section 12, "the echo of the other end"); an echo of single
 characters has no such mark, and it came back as typed keys, which the
-editor echoed again (seen in the test with the UART's host echoing). History (Up, Down), Tab, Ctrl-L, Ctrl-R and a
-heartbeat line still paint the whole line, as before. Until then every key
+editor echoed again (seen in the test with the UART's host echoing).
+History (Up, Down) sends only where the line it brings back differs from
+the one shown (since 2026-12-17, emulator only): the text from the first
+byte that differs to the end, and the clearing when the new line is
+shorter; Up between two lines of 1,000 characters that differ in their
+last 30 costs 34 bytes (1,011 before; 1,172 and 34 in rows of 39), Down
+from such a line to the empty one 8 (11). Up or Down at an empty line is
+its first key and paints from a CR with the prompt, as above. Tab,
+Ctrl-L, Ctrl-R and a heartbeat line still paint the whole line, as
+before. Until then every key
 painted the whole line again (CR, the prompt, the text, "clear to the
 end", CR, forward to the cursor): a line of 1,000 characters typed or
 pasted at the QEMU board's console cost 518,403 bytes, now 1,011; in rows

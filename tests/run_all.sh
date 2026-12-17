@@ -1797,7 +1797,7 @@ echo "[test] === 12. the shell and the programs answer as version 0.8 did; no li
 python3 -I tests/shell/linewrap_check.py $B $MACHINE > $B/linewrap.txt 2>&1; lrc=$?
 cat $B/linewrap.txt
 nl="$(grep -c '^\[wrap\] ok: ' $B/linewrap.txt)"
-[ $lrc -eq 0 ] && [ "$nl" = 13 ] && ok "line editor, a line longer than the terminal: $nl checks" || bad "line editor, long lines: status $lrc, $nl of 13 checks ok"
+[ $lrc -eq 0 ] && [ "$nl" = 15 ] && ok "line editor, a line longer than the terminal: $nl checks" || bad "line editor, long lines: status $lrc, $nl of 15 checks ok"
 if [ "$MACHINE" = mps2-an500 ]; then
 # Four sessions (the language, the shell, every program, the system from the
 # prompt) typed at this image and compared, command by command, with what
