@@ -14,13 +14,17 @@
 # devices say so in the boot time line); it runs, was never restarted and
 # shows its home screen; the console lives (level 3: the shell's lines on
 # the panel); a boot shell that ends at once is followed by a pause.
+# The boot splash (drivers/display/ccon.ad): the panel showed the Hamnix logo
+# and its name, pixel for pixel as scripts/logo2c.py made them, until flick's
+# first frame (the frame `boot-splash`, taken as flick turned the panel to
+# portrait: KITSYS_SPLASH_FRAME); shown again, a key and a runlevel end it.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 B=build/imxrt/kitboot5; T=build/teensy41
 mkdir -p $B
-KITSYS_TAG=kitboot5 KITSYS_CARD_RUNLEVEL=5 KITSYS_SESSION=tests/imxrt/kitboot5_session.sh bash tests/imxrt/kitsys.sh > $B/kitsys.log 2>&1; rc=$?
+KITSYS_TAG=kitboot5 KITSYS_CARD_RUNLEVEL=5 KITSYS_SPLASH_FRAME=1 KITSYS_SESSION=tests/imxrt/kitboot5_session.sh bash tests/imxrt/kitsys.sh > $B/kitsys.log 2>&1; rc=$?
 grep -a 'FAIL' $B/kitsys.log
 [ $rc -eq 0 ] || { echo "[kitboot5] FAIL: the system or the session (status $rc; $B/kitsys.log)"; exit 1; }
-python3 -I tests/imxrt/kitboot5_check.py $B/frames $T/c/font6x13.h $B/shell.txt; crc=$?
+python3 -I tests/imxrt/kitboot5_check.py $B/frames $T/c/font6x13.h $B/shell.txt $T/c/logo.h; crc=$?
 echo "[kitboot5] $crc failed"
 exit $crc

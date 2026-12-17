@@ -50,7 +50,7 @@ from soc.imxrt.lpi2c import lpi2c_write, lpi2c_read
 from soc.imxrt1062.soc import LPI2C1_BASE, clk_lpspi_root_pll2
 from drivers.i2c.bus import i2c_set_controller
 from board.panel import t41_panel_pins, t41_panel_bus, t41_panel_init, T41_PANEL_SPI_HZ
-from drivers.display.ccon import ccon_start_later
+from drivers.display.ccon import ccon_start_later, ccon_splash_end
 from drivers.display.draw import draw_start, draw_keyin, draw_power_hooks
 from drivers.input.cardkb import cardkb_start, cardkb_set_output, cardkb_idle
 from drivers.tty.console import console_input
@@ -150,10 +150,12 @@ def board_display_start() -> int32:
 
 
 # The keyboard's bytes: the gesture shell's while /dev/draw shows a scene,
-# else the console's (drivers/display/draw.ad, draw_keyin).
+# else the console's (drivers/display/draw.ad, draw_keyin); a key for the
+# console ends the boot splash (drivers/display/ccon.ad).
 def _key(c: uint32) -> int32:
     if draw_keyin(c) != 0:
         return 0
+    ccon_splash_end()
     irq: uint32 = cpu_irq_save()        # console_input is written for interrupt context
     console_input(c)
     cpu_irq_restore(irq)

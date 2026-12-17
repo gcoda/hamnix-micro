@@ -34,7 +34,8 @@
 #      sound through the real driver into SAI3/eDMA models, captured and
 #      checked bit for bit; the Music app                        (kitsys.sh)
 #  9b. the kit booted straight into runlevel 5 from the card: flick started
-#      while the panel is still being set up                  (kitboot5.sh)
+#      while the panel is still being set up; the boot splash until flick's
+#      first frame                                            (kitboot5.sh)
 #  9f. the phone: that system with phoned and an emulated modem on a fourth
 #      UART; flick's Phone and Messages driven by touch: a call dialled, a
 #      call that comes in over another app, a message read and one written

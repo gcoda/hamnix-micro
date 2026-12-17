@@ -279,6 +279,25 @@ and its existing checks.
   [`teensy41-first-boot.md`](teensy41-first-boot.md). The bus code is
   `boards/teensy41/panel.ad`; the test images run that same file against
   models that mind the chip select.
+  **The boot splash** (2026-12-17, emulator only): when the panel comes up
+  (about 0.39 s after the reset: its reset and wake-up are 386 ms of
+  waits), it shows the Hamnix logo with "Hamnix Micro" under it, white on
+  black, instead of the console's text, until flick draws its first frame
+  (`drivers/display/ccon.ad`). The picture is drawn in place of the black
+  fill the panel had before, row by row in one window: the same 307,200
+  bytes on the bus, so no time is added there (in the kit emulator the
+  boot to flick's first frame went from 506.8 to 507.1 ms of guest time:
+  the logo's decoding). At runlevel 3 the boot shell has entered its level
+  before the panel is up, and the console shows at once, as before; the
+  splash also ends at a key on the CardKB, at the boot shell entering any
+  level but 5 (`init 3`), and at a write to `/dev/screen/ctl` (whose `splash`
+  shows it again; the file reads `splash 0` or `1`). The logo is
+  `docs/img/logo.svg`, made into 1,631 bytes of runs, 1 bit a pixel, 168 x
+  240, at build time by `scripts/logo2c.py` (with `rsvg-convert`).
+  `grep boot: /dev/kmesg` has `panel: the boot splash drawn` and `draw: the
+  first frame drawn`.
+
+  ![the boot splash on the ST7796 model](../img/flick-boot-splash.png)
   What the panel model shows is saved as a picture: `make test-teensy`
   writes every `dump_panel("tag")` of `tests/imxrt/kittest_main.ad` as
   `build/imxrt/kit/<tag>.png` (`tests/display/rgb565png.py`), for example

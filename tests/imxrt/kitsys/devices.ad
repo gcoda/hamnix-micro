@@ -100,12 +100,12 @@ from drivers.i2c.bus import i2c_attach
 from drivers.display.st7796 import st_lock, st_bytes, st_windows
 from boards.teensy41.panel import t41_panel_pins, t41_panel_bus, t41_panel_init
 from tests.imxrt.models.lpspi_model import ms_hook, ms_frame_ticks
-from drivers.display.ccon import ccon_start_later, ccon_putc
+from drivers.display.ccon import ccon_start_later, ccon_putc, ccon_splash_end
 from drivers.display.draw import draw_start, draw_keyin, draw_power_hooks
 from drivers.input.cardkb import cardkb_start, cardkb_set_output, cardkb_idle, ck_idle
 from drivers.tty.console import console_input
 from drivers.input.ft6336 import ft6336_start
-from tests.imxrt.models.st7796_model import sm_reset, sm_px, sm_pixels, sm_errors, sm_overrun, sm_madctl, SM_W, SM_H, sm_asleep, sm_shown, sm_orphans, sm_unselected
+from tests.imxrt.models.st7796_model import sm_madctl_fn, sm_madctl_set, sm_reset, sm_px, sm_pixels, sm_errors, sm_overrun, sm_madctl, SM_W, SM_H, sm_asleep, sm_shown, sm_orphans, sm_unselected
 from tests.imxrt.models.ft6336_model import ftm_reset, ftm_touch, ftm_lift, ftm_start, ftm_write, ftm_read, ftm_answers, ftm_down
 from soc.imxrt.reg import reg_rd
 from drivers.rtc.snvsdev import snvs_start
@@ -171,6 +171,9 @@ def board_display_start() -> int32:
         return -1
     ms_hook = 1
     ms_frame_ticks = 0                  # the SPI costs no model time here: the session's waits were set so
+    if KIT_SPLASH_FRAME != 0:
+        sm_madctl_fn = _madctl
+        sm_madctl_set = 1
     if ccon_start_later(_panel_hw) != 0:
         return -1
     draw_start()
@@ -211,6 +214,43 @@ def _outu(v: uint32):
 fr_name: Array[40, uint8]
 
 
+# The picture as it is now to the camera: "FRAME NAME W H\n", then RGB565
+# words, big-endian (with st_lock held, or from inside the panel's bus).
+def _frame_out(name: Ptr[uint8]):
+    _outs("FRAME ")
+    _outs(name)
+    _out(32)
+    _outu(SM_W)
+    _out(32)
+    _outu(SM_H)
+    _out(10)
+    y: uint32 = 0
+    while y < SM_H:
+        x: uint32 = 0
+        while x < SM_W:
+            v: uint32 = sm_px(x, y)
+            _out(v >> 8)
+            _out(v)
+            x = x + 1
+        y = y + 1
+
+
+# KIT_SPLASH_FRAME = 1 (tests/imxrt/kitsys.sh with KITSYS_SPLASH_FRAME=1,
+# for tests/imxrt/kitboot5.sh): the panel's picture is taken as the frame
+# `boot-splash` when the first portrait MADCTL comes (flick's `portrait`,
+# just before its first frame), while the screen still shows what the
+# boot left there.
+KIT_SPLASH_FRAME: uint32 = 0
+kit_splash_taken: uint32 = 0
+
+
+def _madctl(b: uint32) -> int32:
+    if (b & 0x20) == 0 and kit_splash_taken == 0 and sm_shown != 0:
+        kit_splash_taken = 1
+        _frame_out("boot-splash")
+    return 0
+
+
 def _frame(name: Ptr[uint8], n: uint64) -> int64:
     if n == 0 or n > 32:
         return dt_fail(-22, "panel model: frame NAME (1..32 characters)")
@@ -232,22 +272,7 @@ def _frame(name: Ptr[uint8], n: uint64) -> int64:
             last = st_bytes
             quiet = sched_now()
     mutex_lock(&st_lock)
-    _outs("FRAME ")
-    _outs(&fr_name[0])
-    _out(32)
-    _outu(SM_W)
-    _out(32)
-    _outu(SM_H)
-    _out(10)
-    y: uint32 = 0
-    while y < SM_H:
-        x: uint32 = 0
-        while x < SM_W:
-            v: uint32 = sm_px(x, y)
-            _out(v >> 8)
-            _out(v)
-            x = x + 1
-        y = y + 1
+    _frame_out(&fr_name[0])
     mutex_unlock(&st_lock)
     return 0
 
@@ -640,10 +665,12 @@ def _cardkb_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
 
 
 # The keyboard's bytes: the gesture shell's while /dev/draw shows a scene,
-# else the console's (drivers/display/draw.ad, draw_keyin).
+# else the console's (drivers/display/draw.ad, draw_keyin); a key for the
+# console ends the boot splash (drivers/display/ccon.ad).
 def _key(c: uint32) -> int32:
     if draw_keyin(c) != 0:
         return 0
+    ccon_splash_end()
     irq: uint32 = cpu_irq_save()        # console_input is written for interrupt context
     console_input(c)
     cpu_irq_restore(irq)

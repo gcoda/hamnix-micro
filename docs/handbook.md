@@ -285,7 +285,10 @@ image and the test harness.
 On the Teensy the LED (pin 13) is on from the first instruction, blinks
 at 1 Hz once the scheduler and its tick run, and repeats N short flashes
 after a fatal error with code N; `grep 'boot: ' /dev/kmesg` shows how long
-each stage of the boot took (`kernel/boottime.ad`).
+each stage of the boot took (`kernel/boottime.ad`). The kit's panel shows
+the Hamnix logo from the moment it is up until flick's first frame, or the
+console at once at runlevel 3 (the boot splash, 2026-12-17, emulator only:
+[`boards/teensy41.md`](boards/teensy41.md)).
 
 ## 5. Memory without an MMU
 

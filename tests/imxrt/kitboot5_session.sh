@@ -5,7 +5,7 @@
 # /sd/etc/runlevel = 5 on the card.  The boot shell has entered level 5 and
 # started flick before its first prompt, while the display thread was still
 # in the panel's reset and wake-up (386 ms of waits, thread_sleep).
-sh "sleep 2; echo b5-state; runlevel; svc status flick; cat /dev/draw/ctl; grep boot /dev/kmesg; grep -c 'panel: read back' /dev/kmesg"
+sh "sleep 2; echo b5-state; runlevel; svc status flick; cat /dev/draw/ctl; grep boot /dev/kmesg; grep -c 'panel: read back' /dev/kmesg; cat /dev/screen/ctl"
 frame b5-flick
 sh 'echo b5-ps; ps'
 sh 'echo b5-model; cat /dev/model/panel'
@@ -19,6 +19,17 @@ frame b5-console
 # shell's line editor wrapped it into (79 characters: the panel's console is
 # 80 wide; it was painted again on a new row for every key after the 80th)
 sh 'echo b5-text; cat /dev/screen/text; echo b5-text-end'
+# the boot splash again (/dev/screen/ctl `splash`), the same picture as at
+# the boot; a key on the panel's keyboard ends it (Backspace, which the
+# shell does nothing with on an empty line; after a second, so the line
+# that follows each command has come in first) and the console is drawn;
+# shown again, the boot shell entering a level other than 5 ends it
+sh 'echo splash > /dev/screen/ctl; echo b5-splash; cat /dev/screen/ctl'
+frame b5-splash
+sh 'sleep 1; echo key del > /dev/model/cardkb; sleep 0.5; echo b5-key; cat /dev/screen/ctl'
+frame b5-key
+sh 'echo splash > /dev/screen/ctl; init 3; sleep 0.5; echo b5-level; cat /dev/screen/ctl'
+frame b5-level
 # a boot shell that ends at once: init waits a second before the next one
 # (the threads below the processes get the processor: init/main.ad).  The
 # first exit is of a shell that has lived for seconds; the second is typed

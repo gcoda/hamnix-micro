@@ -28,17 +28,36 @@
 #
 # The cell table can be read as text (/dev/screen/text, /proc/screen), so a
 # PC sees what the panel shows over 9P without pixels.
+#
+# The boot splash (2026-12-17): when the panel comes up, unless the boot
+# shell has already entered a runlevel other than 5, the screen shows the
+# Hamnix logo (docs/img/logo.svg, David Hamner's drawing) with "Hamnix
+# Micro" under it, white on black, instead of the console's text: drawn in
+# place of the black fill, so it costs no time on the bus.  The console
+# keeps its cells meanwhile and draws nothing.  It ends when /dev/draw takes
+# the screen (flick's first frame), when the boot shell enters a level other
+# than 5 (svc_level_fn, fs/svcfs.ad), at a key on the panel's keyboard (the
+# board calls ccon_splash_end), or at a write to /dev/screen/ctl; then the
+# console is drawn whole.  The picture is 1 bit a pixel in runs, made from
+# the SVG at build time (scripts/logo2c.py, drivers/display/icons.c).
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, thread_create, thread_sleep, sched_running, WAIT_FOREVER
 from mm.slab import kfree, kmalloc_c, KC_SCRATCH, KC_CONS
 from fs.procfs import proc_screen_fn, proc_screen_set
+from fs.svcfs import svc_level, svc_level_fn, svc_level_set
+from kernel.boottime import boot_mark
+from kernel.rt import rt_memset
 from fs.devtree import devtree_add, devtree_text, DtOut, dt_c, dt_s, dt_u, dt_x2, DtIn, dt_in, dt_end, dt_word, dt_num
 from kernel.sync import mutex_lock, mutex_unlock
 from drivers.devfiles import wctl_set_default
 from drivers.display.st7796 import st_lock, st7796_window, st7796_pixels, st7796_fill, st7796_apply, st_w, st_h, st_madctl, st_invert, st_windows, st_bytes, st_errors, st_wide, st_readback, st_rb_colmod, st_rb_madctl, st_ready
 
 extern "C" def hmicro_font6x13(c: uint32) -> Ptr[uint8]
+extern "C" def hmicro_splash_w() -> uint32
+extern "C" def hmicro_splash_h() -> uint32
+extern "C" def hmicro_splash_n() -> uint32
+extern "C" def hmicro_splash_rle() -> Ptr[uint8]
 
 CC_CW: uint32 = 6
 CC_CH: uint32 = 13
@@ -90,6 +109,8 @@ cc_scrolls: uint64 = 0
 cc_chars: uint64 = 0
 cc_pix: uint64 = 0                  # the scratch of one window (CC_RUN cells)
 cc_hold: uint32 = 0                 # the screen lent to /dev/draw: the cells change, nothing is drawn
+cc_splash: uint32 = 0               # the boot splash is shown: likewise
+CC_SPLASH_GAP: uint32 = 12          # pixels between the logo and its name (the name is the 6 x 13 font doubled)
 
 
 def _pal():
@@ -405,7 +426,7 @@ def ccon_update():
     mutex_lock(&st_lock)
     irq: uint32 = cpu_irq_save()
     cc_pending = 0
-    if cc_hold != 0:
+    if cc_hold != 0 or cc_splash != 0:
         cpu_irq_restore(irq)
         mutex_unlock(&st_lock)
         return
@@ -478,7 +499,8 @@ def ccon_text(out: Ptr[uint8], cap: uint64) -> uint64:
 
 
 # ---- /dev/screen ------------------------------------------------------------
-#   /dev/screen/ctl   read:  "size 480 320 depth 16 text 80 24 madctl 0x28
+#   /dev/screen/ctl   read:  "size 480 320 depth 16 text 80 24 splash 0|1
+#                            madctl 0x28
 #                            invert 1 updates N windows N errors N wide 1
 #                            readback ok|mismatch|none|off colmod 0x55
 #                            madctl 0x28\n" (errors: SPI writes that
@@ -488,7 +510,10 @@ def ccon_text(out: Ptr[uint8], cap: uint64) -> uint64:
 #                            = no read line (SDO not wired), `off` = not
 #                            read; wide: pixel data in the board's
 #                            wider SPI frames)
-#                     write: "refresh", "clear", "invert on|off",
+#                     write: "splash" (the boot splash again, until a
+#                            key, a runlevel other than 5, /dev/draw or
+#                            the next write here), "refresh", "clear",
+#                            "invert on|off",
 #                            "madctl N" (the controller's orientation and
 #                            colour order byte, e.g. 0x28 or 0xe8 landscape,
 #                            0x20/0xe0 the same with RGB order), "rgb", "bgr",
@@ -511,6 +536,8 @@ def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     dt_u(&o, cast[uint64](cc_cols))
     dt_c(&o, 32)
     dt_u(&o, cast[uint64](cc_rows))
+    dt_s(&o, " splash ")
+    dt_u(&o, cast[uint64](cc_splash))
     dt_s(&o, " madctl 0x")
     dt_x2(&o, st_madctl)
     dt_s(&o, " invert ")
@@ -561,8 +588,104 @@ def ccon_refresh():
 # the console keeps its cells but draws nothing; given back, it redraws all.
 def ccon_hold(on: uint32):
     cc_hold = on
+    if on != 0:
+        cc_splash = 0                   # flick's first frame replaces the boot splash
     if on == 0:
         ccon_refresh()
+
+
+# The boot splash ends: the console is drawn (unless /dev/draw has the
+# screen).  Any context.
+def ccon_splash_end():
+    if cc_splash == 0:
+        return
+    cc_splash = 0
+    ccon_refresh()
+
+
+# The boot shell entered a runlevel (fs/svcfs.ad): any but 5 (flick's)
+# shows the console.
+def _cc_level(level: int32) -> int32:
+    if level != 5:
+        ccon_splash_end()
+    return 0
+
+
+# The boot splash on the whole screen, in one window, a row at a time (the
+# rows of the black fill it replaces, no more bytes): the logo centred, its
+# name under it.  The row buffer stays black but for the logo's or the
+# name's span, written only in their rows.  With st_lock held.
+def _splash_draw():
+    lw: uint32 = hmicro_splash_w()
+    lh: uint32 = hmicro_splash_h()
+    rl: Ptr[uint8] = hmicro_splash_rle()
+    nr: uint32 = hmicro_splash_n()
+    name: Ptr[uint8] = "Hamnix Micro"
+    tw: uint32 = 12 * CC_CW * 2
+    th: uint32 = CC_CH * 2
+    pix: Ptr[uint8] = cast[Ptr[uint8]](cc_pix)
+    if st_w < lw or st_w < tw or st_h < lh + CC_SPLASH_GAP + th or st_w * 2 > CC_RUN * CC_CW * CC_CH * 2:
+        st7796_fill(0x0000, pix, CC_RUN * CC_CW * CC_CH * 2)
+        return
+    ly: uint32 = (st_h - lh - CC_SPLASH_GAP - th) / 2
+    lx: uint32 = (st_w - lw) / 2
+    ty: uint32 = ly + lh + CC_SPLASH_GAP
+    tx: uint32 = (st_w - tw) / 2
+    x0: uint32 = lx                     # the span either may write
+    x1: uint32 = lx + lw
+    if tx < x0:
+        x0 = tx
+    if tx + tw > x1:
+        x1 = tx + tw
+    rt_memset(cc_pix, 0, cast[uint64](st_w * 2))
+    k: uint32 = 0                       # the next run
+    left: uint32 = 0                    # pixels left of the run being drawn
+    lit: uint32 = 1                     # (the first run is unlit)
+    dirty: uint32 = 0
+    st7796_window(0, 0, st_w, st_h)
+    y: uint32 = 0
+    while y < st_h:
+        if y >= ly and y < ly + lh:
+            # the logo's row: its runs, each as a span of one colour
+            x: uint32 = lx
+            while x < lx + lw:
+                while left == 0 and k < nr:
+                    left = cast[uint32](rl[k])
+                    k = k + 1
+                    lit = lit ^ 1
+                n: uint32 = lx + lw - x
+                v: uint64 = 0
+                if left > 0:
+                    if left < n:
+                        n = left
+                    left = left - n
+                    v = cast[uint64](lit * 0xFF)
+                rt_memset(cc_pix + cast[uint64](2 * x), v, cast[uint64](2 * n))
+                x = x + n
+            dirty = 1
+        elif y >= ty and y < ty + th:
+            # the name's row: each character's row of the font, doubled
+            c: uint32 = 0
+            while c < 12:
+                g: Ptr[uint8] = hmicro_font6x13(cast[uint32](name[c]))
+                bits: uint32 = cast[uint32](g[(y - ty) / 2])
+                o: uint32 = (tx + c * CC_CW * 2) * 2
+                b: uint32 = 0
+                while b < CC_CW * 2:
+                    v2: uint8 = 0
+                    if (bits & (0x80 >> (b / 2))) != 0:
+                        v2 = 0xFF
+                    pix[o] = v2
+                    pix[o + 1] = v2
+                    o = o + 2
+                    b = b + 1
+                c = c + 1
+            dirty = 1
+        elif dirty != 0:
+            rt_memset(cc_pix + cast[uint64](2 * x0), 0, cast[uint64](2 * (x1 - x0)))
+            dirty = 0
+        st7796_pixels(pix, st_w * 2)
+        y = y + 1
 
 
 # The panel's reset and wake-up run in the display thread after the boot
@@ -585,12 +708,23 @@ def ccon_panel_wait() -> int32:
 def _ctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     if ccon_panel_wait() != 0:
         return dt_fail(-19, "screen: the panel is not ready")
+    ccon_splash_end()
     s: DtIn
     dt_in(&s, buf, n)
     if dt_end(&s) != 0:
         return cast[int64](n)
     ok: Array[1, uint32]
-    if dt_word(&s, "refresh") != 0:
+    if dt_word(&s, "splash") != 0:
+        # the boot splash again (ended as at boot); not while /dev/draw
+        # has the screen
+        mutex_lock(&st_lock)
+        if cc_hold != 0:
+            mutex_unlock(&st_lock)
+            return dt_fail(-16, "screen: /dev/draw has the screen")
+        cc_splash = 1
+        _splash_draw()
+        mutex_unlock(&st_lock)
+    elif dt_word(&s, "refresh") != 0:
         ccon_refresh()
     elif dt_word(&s, "clear") != 0:
         irq: uint32 = cpu_irq_save()
@@ -727,7 +861,8 @@ def ccon_start() -> int32:
 # and the display thread first runs `hw` -- the panel's reset and wake-up,
 # 386 ms of waits on the ST7796, which there sleep instead of holding up
 # the boot -- with st_lock held, clears the screen and draws every cell:
-# what was printed meanwhile shows when the panel is ready.  If `hw` fails
+# what was printed meanwhile shows when the panel is ready (or the boot
+# splash, above, until flick or the console is wanted).  If `hw` fails
 # the console stays off the panel (`ccon_failed`).
 cc_hw: Fn[int32, uint32]
 ccon_failed: uint32 = 0
@@ -753,6 +888,8 @@ def ccon_start_later(hw: Fn[int32, uint32]) -> int32:
     proc_screen_set = 1
     devtree_add("screen/ctl", cast[uint64](&_ctl_rd), cast[uint64](&_ctl_wr), 0)
     devtree_add("screen/text", cast[uint64](&_text_rd), cast[uint64](&_text_wr), 0)
+    svc_level_fn = _cc_level
+    svc_level_set = 1
     thread_create("display", cast[uint64](&_cc_main_later), 0, CC_PRIO, 2048, 0)
     return 0
 
@@ -762,7 +899,18 @@ def _cc_main_later(arg: uint64) -> int64:
     h: Fn[int32, uint32] = cc_hw
     r: int32 = h(0)
     if r == 0:
-        st7796_fill(0x0000, cast[Ptr[uint8]](cc_pix), CC_RUN * CC_CW * CC_CH * 2)
+        # the boot splash, unless the boot shell is already in a level
+        # without flick (the console is what that level shows)
+        irq0: uint32 = cpu_irq_save()
+        if svc_level < 0 or svc_level == 5:
+            cc_splash = 1
+        sp: uint32 = cc_splash
+        cpu_irq_restore(irq0)
+        if sp != 0:
+            _splash_draw()
+            boot_mark("panel: the boot splash drawn")
+        else:
+            st7796_fill(0x0000, cast[Ptr[uint8]](cc_pix), CC_RUN * CC_CW * CC_CH * 2)
     irq: uint32 = cpu_irq_save()
     if r != 0:
         cc_on = 0

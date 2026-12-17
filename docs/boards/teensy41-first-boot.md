@@ -212,7 +212,7 @@ cat /proc/meminfo                 # PSRAM: the Ext lines
 free                              # a row per pool: kernel, ram, psram, files
 cat /proc/blocks                  # where each process is: the shell in ram
 ls /bin | wc
-cat /dev/screen/ctl               # size 480 320 depth 16 text 80 24 madctl 0x28 invert 1 ... errors 0 wide 1 readback ok colmod 0x55 madctl 0x28
+cat /dev/screen/ctl               # size 480 320 depth 16 text 80 24 splash 0 madctl 0x28 invert 1 ... errors 0 wide 1 readback ok colmod 0x55 madctl 0x28
 cat /dev/screen/text              # what the panel shows, as text
 ```
 

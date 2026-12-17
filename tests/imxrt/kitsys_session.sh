@@ -37,8 +37,9 @@ twosec() { sh "t = int(open(\"/dev/ticks\").read()) ; w = 1500 - t % 1000 ; s = 
 sh "sleep 1; echo panel-shell-lines \$(grep -c 'Type .help' /dev/screen/text); grep boot /dev/kmesg"
 # the panel's read-back self-test (drivers/display/st7796.ad), through the
 # Teensy's own bus code and the models: its line in the kernel log, and the
-# same in /dev/screen/ctl
-sh "echo panel-rb; grep 'panel: read back' /dev/kmesg; cat /dev/screen/ctl"
+# same in /dev/screen/ctl; and no boot splash: this boot is at level 3,
+# entered before the panel was up (drivers/display/ccon.ad)
+sh "echo panel-rb; grep 'panel: read back' /dev/kmesg; cat /dev/screen/ctl; grep -c 'boot splash' /dev/kmesg"
 
 # ---- sound (docs/audio.md; tests/imxrt/audio_check.py checks the capture) ----
 # Each part: capture on, play, wait for the ring to drain, capture off, then

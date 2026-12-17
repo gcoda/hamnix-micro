@@ -1,5 +1,9 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- Copyright (C) 2026 David Hamner -->
+<p align="center">
+  <img src="docs/img/logo.svg" alt="Hamnix Micro logo" width="200"/>
+</p>
+
 # Hamnix Micro
 
 A Plan 9-flavoured operating system for microcontrollers: ARM Cortex-M,
@@ -95,8 +99,10 @@ emulator models.
 
 Needs `clang` and `ld.lld` (19 was used), LLVM's `opt` of the same
 version, `llvm-objdump`, `llvm-objcopy`, `llvm-nm`, `llvm-size`, `llvm-strip`, `qemu-system-arm` (10.0 was used),
-Python 3.10+, GNU make, and mtools (`mformat`, `mcopy`, `mmd`)
-for the FAT image. No ARM GCC, no newlib, no system compiler-rt.
+Python 3.10+, GNU make, mtools (`mformat`, `mcopy`, `mmd`)
+for the FAT image, and, for the Teensy's image, `rsvg-convert` (librsvg),
+which draws the logo into the panel's boot splash. No ARM GCC, no newlib,
+no system compiler-rt.
 
 It also needs the Adder compiler with the `thumbv7em-none-eabihf` target:
 the `cortex-m7` branch of

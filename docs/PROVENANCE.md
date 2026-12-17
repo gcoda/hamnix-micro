@@ -292,3 +292,14 @@ place.
   printed for them (tests/pycompat/basics/PROVENANCE); the 67 that come
   with an .exp of MicroPython's own were taken from it as it is.
 * tests/pycompat/scripts, tests/pycompat/bench: this tree's own.
+
+## The logo
+
+The logo, `docs/img/logo.svg`, is Hamnix's: David Hamner's own drawing of
+a pig, added to Hamnix in its commit `e95e5abd` ("README: add Plan 9-style
+logo", 2026-05-25; the copy here is Hamnix's `packages/logo.svg`, whose
+colours follow `currentColor`), used in Hamnix Micro by him (2026-12-17).
+The file's header says what was changed: the page cropped to the drawing,
+the editor's view settings dropped, every shape in `currentColor`, and a
+style for dark backgrounds.  `scripts/logo2c.py` makes the panel's boot
+splash and flick's small logo from it at build time.

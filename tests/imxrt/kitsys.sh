@@ -24,6 +24,8 @@
 #                        folders)
 #   KITSYS_CARD_RUNLEVEL=N   put etc/runlevel with N on the card before the
 #                        boot: the boot shell enters level N by itself
+#   KITSYS_SPLASH_FRAME=1  the frame `boot-splash` is taken when flick first
+#                        turns the panel to portrait (what the boot showed)
 #   KITSYS_FLASH=1       the image also has the Teensy's flash region driver
 #                        over its model (tests/imxrt/etc_test.py)
 #   KITSYS_PHONE=1       the emulated modem (tests/phone/modem.py) is at the
@@ -75,6 +77,15 @@ if [ -n "${KITSYS_FLASH:-}" ]; then
     clang $CPU -O2 -std=c11 -ffreestanding -nostdlibinc -fno-pic -ffunction-sections -fdata-sections -Wall -Wextra -Werror -isystem lib/cshim/include -fno-builtin -fno-jump-tables -c soc/imxrt1062/flexnor.c -o $B/flexnor_c.o || exit 1
     T41_SWAPS="boards/mps2_an500/devices.ad=$B/devices_flash.ad soc/imxrt/reg.ad=tests/imxrt/models/reg.ad soc/imxrt/delay.ad=tests/imxrt/models/delay.ad"
     T41_OBJS="$T41_OBJS $B/flexnor_c.o"
+fi
+# KITSYS_SPLASH_FRAME=1 (tests/imxrt/kitboot5.sh): the devices take the frame
+# `boot-splash` at the first portrait MADCTL (KIT_SPLASH_FRAME in
+# tests/imxrt/kitsys/devices.ad)
+if [ -n "${KITSYS_SPLASH_FRAME:-}" ]; then
+    dev=$(printf '%s\n' $T41_SWAPS | sed -n 's#^boards/mps2_an500/devices.ad=##p')
+    sed 's/^KIT_SPLASH_FRAME: uint32 = 0$/KIT_SPLASH_FRAME: uint32 = 1/' "$dev" > $B/devices_splash.ad || exit 1
+    grep -q '^KIT_SPLASH_FRAME: uint32 = 1$' $B/devices_splash.ad || { echo "FAIL: KIT_SPLASH_FRAME not found in $dev"; exit 1; }
+    T41_SWAPS="${T41_SWAPS/boards\/mps2_an500\/devices.ad=$dev/boards/mps2_an500/devices.ad=$B/devices_splash.ad}"
 fi
 # KITSYS_PHONE=1 (tests/imxrt/kitphone.sh): the emulated modem on the wire
 # of /dev/eia2 (the fourth -serial is QEMU's UART3, which the kit's devices
@@ -282,6 +293,7 @@ bl="$(grep -a '^boot: [0-9]* us ' $B/shell.txt)"
 grep -qE '^panel-shell-lines [1-9]' $B/shell.txt && ok "panel: the shell's first lines, printed while the panel was still being set up (in the display thread), are in its text cells" || bad "panel: the shell's first lines are not on the panel ($(grep -a '^panel-shell-lines' $B/shell.txt))"
 grep -A3 '^panel-rb$' $B/shell.txt | grep -q '^panel: read back colmod 0x55 madctl 0x28 (ok)$' && ok "panel: the read-back self-test's line in the kernel log: colmod 0x55 madctl 0x28 (ok)" || bad "panel: no 'read back ... (ok)' line in the kernel log"
 grep -A3 '^panel-rb$' $B/shell.txt | grep -qE '^size 480 320 .* errors 0 wide 1 readback ok colmod 0x55 madctl 0x28$' && ok "panel: /dev/screen/ctl: errors 0, wide 1, readback ok" || bad "panel: /dev/screen/ctl does not show errors 0 wide 1 readback ok"
+grep -A3 '^panel-rb$' $B/shell.txt | grep -qE '^size 480 320 depth 16 text 80 24 splash 0 ' && grep -A3 '^panel-rb$' $B/shell.txt | tail -1 | grep -qx 0 && ok "panel: no boot splash at level 3 (the boot shell had entered it before the panel was up): splash 0, none drawn" || bad "panel: a boot splash at level 3, or /dev/screen/ctl does not say splash 0"
 grep -A2 '^wide-off$' $B/shell.txt | grep -qE ' errors 0 wide 0 readback ok ' && ok "panel: 'wide off' taken (pixel data as bytes), no SPI error" || bad "panel: 'wide off' not shown in /dev/screen/ctl"
 pm="$(grep -aE '^pixels [0-9]+ bytes ' $B/shell.txt)"
 [ -n "$pm" ] && ! echo "$pm" | grep -qvE ' errors 0 overrun 0 orphans 0 unselected 0 ' && ok "panel model, every reading ($(echo "$pm" | wc -l)): no pixel outside its window, no data byte outside a command, no byte with the chip select high" || bad "panel model: errors, orphans or unselected bytes: $(echo "$pm" | grep -vE ' errors 0 overrun 0 orphans 0 unselected 0 ' | head -2)"

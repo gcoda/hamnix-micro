@@ -3,8 +3,9 @@
 # Hamnix Micro -- flick's small apps, each a display-list producer drawn into
 # its window (320 x 460, below the status bar; x0, y0 its top left):
 #
-#   System       what the system says about itself: version, uptime,
-#                processes, memory, the panel and what it has drawn
+#   System       the Hamnix logo, and what the system says about itself:
+#                version, uptime, processes, memory, the panel and what it
+#                has drawn
 #                (/proc/version, /proc/uptime, /proc/meminfo, /proc/tasks,
 #                /dev/draw/ctl), read again every second
 #   Clock        the time (the real time once it is set, else the time up)
@@ -160,8 +161,7 @@ def _kb(o: Ptr[uint32], kb: uint64):
 
 
 def sys_draw(x0: int32, y0: int32):
-    op_rfill(x0 + 12, y0 + 12, 48, 48, 12, AP_PRI)
-    op_icon(x0 + 20, y0 + 20, "info", AP_TXT)
+    op_icon(x0 + 19, y0 + 12, "hamnix", AP_TXT)    # the Hamnix logo, 34 x 48 (docs/img/logo.svg)
     op_big(x0 + 72, y0 + 14, 2, "Hamnix Micro", AP_TXT)
     op_text(x0 + 72, y0 + 44, "Flick Micro shell", AP_DIM)
     # the version line may be long: two rows of 48 characters

@@ -273,6 +273,18 @@ until then a refused list was silent, which is how the open apps' bug went
 unseen). `flick -r N` spoils its first N screens on purpose, for the kit
 test.
 
+**The logo** (2026-12-17, emulator only). Until flick's first frame the
+panel shows the boot splash, Hamnix's pig with "Hamnix Micro" under it
+(the kernel's, in landscape: [`boards/teensy41.md`](boards/teensy41.md));
+flick's first `portrait` and frame replace it. The System app shows the
+same logo small, 34 x 48 in white at its top left, where the info icon in
+a blue tile was: `/dev/draw`'s icon `hamnix` (`hamnix16` in the cards of
+the open apps), made with the splash from `docs/img/logo.svg` at build
+time (`scripts/logo2c.py`, `drivers/display/icons.c`). Checked pixel for
+pixel in `kitboot5` (the splash) and `kitsys` (the System app).
+
+![the boot splash](img/flick-boot-splash.png) ![the System app](img/flick-system.png)
+
 ## 3. Frame buffer or bands
 
 | | Bytes | Where it could live |

@@ -453,7 +453,14 @@ $(B)/c/icons.h: $(wildcard third_party/lucide/*.svg) scripts/lucide2mask.py Make
 	@mkdir -p $(B)/c
 	python3 -I scripts/lucide2mask.py $@ third_party/lucide $(ICONS)
 
-$(B)/c/icons.o: drivers/display/icons.c $(B)/c/icons.h | $(B)
+# The Hamnix logo (docs/img/logo.svg) as the icon `hamnix` and the panel's
+# boot splash (240 pixels high, 1 bit, as runs), drawn by rsvg-convert;
+# the icon 48 pixels high and `hamnix16` for flick's scaled-down cards.
+$(B)/c/logo.h: docs/img/logo.svg scripts/logo2c.py | $(B)
+	@mkdir -p $(B)/c
+	python3 -I scripts/logo2c.py $< $@ 240 48 16
+
+$(B)/c/icons.o: drivers/display/icons.c $(B)/c/icons.h $(B)/c/logo.h | $(B)
 	@mkdir -p $(B)/c
 	$(CLANG) $(CFLAGS) -I$(B)/c -c $< -o $@
 

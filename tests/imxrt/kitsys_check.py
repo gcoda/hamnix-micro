@@ -261,6 +261,18 @@ def kb_icon(f, col):
     return sum(f.at(x, y) == col for x in range(204, 220) for y in range(2, 18)) > 15
 
 
+def logo(path):
+    """{(x, y): alpha 0..15} of the icon `hamnix` in scripts/logo2c.py's tables, or None."""
+    try:
+        t = open(path).read()
+    except OSError:
+        return None
+    w, h, off = (int(v) for v in re.search(r'\{"hamnix", (\d+), (\d+), (\d+)\}', t).groups())
+    b = [int(v, 16) for v in re.findall(r'0x([0-9a-f]{2})', t.split('hmicro_logo_bits[]')[1].split('};')[0])]
+    rb = (w + 1) // 2
+    return {(x, y): (b[off + y * rb + x // 2] >> (0 if x & 1 else 4)) & 15 for y in range(h) for x in range(w)}
+
+
 def title(f, s):
     return text_at(f, textc_x(0, 320, s), 4, s, TXT)
 
@@ -357,6 +369,9 @@ def main(fdir, font, shell):
     if f:
         check(title(f, 'System'), 'tap on System: the system app')
         check(text_at(f, 72, 34, 'Hamnix Micro', TXT, 2), 'system: "Hamnix Micro" at twice the font size')
+        lg = logo(os.path.join(os.path.dirname(font), 'logo.h'))
+        check(lg is not None and all(f.at(19 + x, 32 + y) == (blend(TXT, BG, v * 17) if v else BG) for (x, y), v in lg.items()),
+              f'system: the Hamnix logo (the icon `hamnix`, {len(lg or ())} pixels) left of it, pixel for pixel, white on the background')
         check(text_at(f, 16, 146, 'Uptime', DIM) and text_at(f, 16, 270, 'Panel', DIM) and text_at(f, 136, 270, 'ST7796U 320 x 480', TXT),
               'system: the rows "Uptime" ... "Panel  ST7796U 320 x 480"')
         up = read_cells(f, 136, 146, 8, BG)

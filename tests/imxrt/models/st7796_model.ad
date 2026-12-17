@@ -77,6 +77,8 @@ sm_open: uint32 = 0                 # 1: a command is in progress (data bytes ar
 sm_sdo: uint32 = 1                  # 0: SDO not wired
 sm_float: uint32 = 0xFF             # what an undriven read line gives
 sm_reads: uint32 = 0                # bytes read back
+sm_madctl_fn: Fn[int32, uint32]     # if set: called with a MADCTL byte before it is taken (the
+sm_madctl_set: uint32 = 0           # picture is still as it was: tests/imxrt/kitsys/devices.ad)
 
 
 def sm_reset():
@@ -260,6 +262,9 @@ def sm_byte(b: uint32, pcs0: uint32) -> uint32:
     if sm_cmd == 0x3A and sm_np == 1:
         sm_colmod = b
     elif sm_cmd == 0x36 and sm_np == 1:
+        if sm_madctl_set != 0:
+            f: Fn[int32, uint32] = sm_madctl_fn
+            f(b)
         sm_madctl = b
         sm_orient()
     elif sm_cmd == 0x2A and sm_np == 4:

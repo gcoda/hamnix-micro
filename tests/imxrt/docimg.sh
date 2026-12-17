@@ -3,11 +3,12 @@
 # Copyright (C) 2026 David Hamner
 # docimg.sh [BUILD]: docs/img/flick-*.png made again from the frames that
 # make test-teensy's kit system tests saved (tests/imxrt/kitsys.sh,
-# kitphone.sh: BUILD/imxrt/<test>/frames/<tag>.png, what the emulated
+# kitphone.sh, kitboot5.sh: BUILD/imxrt/<test>/frames/<tag>.png, what the emulated
 # ST7796 showed at that step).  The pictures of docs/flick-micro.md are
 # those frames as they are; until 2026-12-16 they were copied by hand, and
 # this is the list of which frame each one is.  Run it after `make
-# test-teensy` (or tests/imxrt/kitsys.sh and kitphone.sh); BUILD is build.
+# test-teensy` (or tests/imxrt/kitsys.sh, kitphone.sh and kitboot5.sh);
+# BUILD is build.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 B="${1:-build}/imxrt"
@@ -23,6 +24,7 @@ books-playing kitsys/books-playing
 books-relaunch kitsys/books-relaunch
 books-resume kitsys/books-resume
 books-sleep kitsys/books-sleep
+boot-splash kitboot5/boot-splash
 editor kitsys/editor-typed
 editor-ask kitsys/editor-ask
 editor-ctl kitsys/editor-ctl
@@ -67,6 +69,7 @@ phone-recent-names kitphone/kp-recent2
 phone-ring kitphone/kp-ring
 phone-ring-name kitphone/kp-ring-name
 phone-waiting kitphone/kp-waiting
+system kitsys/system
 terminal-echo kitsys/terminal-echo
 "
 n=0

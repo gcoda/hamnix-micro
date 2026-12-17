@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
-"""kitboot5_check.py FRAMES_DIR FONT_H SHELL_TXT
+"""kitboot5_check.py FRAMES_DIR FONT_H SHELL_TXT LOGO_H
 
 The checks of tests/imxrt/kitboot5.sh: the kit booted into runlevel 5 from
-the card, flick started while the panel was still being set up."""
+the card, flick started while the panel was still being set up; the boot
+splash (the picture made from LOGO_H, scripts/logo2c.py's tables, and the
+font) until flick's first frame."""
 import os
 import re
 import sys
@@ -24,8 +26,39 @@ def check(cond, msg):
         fails += 1
 
 
-def main(fdir, font, shell):
+def splash(logo, w=480, h=320):
+    """The boot splash as drivers/display/ccon.ad draws it (_splash_draw): a
+    list of w x h RGB565 words."""
+    t = open(logo).read()
+    lw, lh = (int(re.search(f'#define HMICRO_SPLASH_{k} (\\d+)', t).group(1)) for k in 'WH')
+    runs = [int(v, 16) for v in re.findall(r'0x([0-9a-f]{2})', t.split('hmicro_logo_bits')[0])]
+    bits, lit = [], 0
+    for n in runs:
+        bits += [lit] * n
+        lit ^= 1
+    bits += [0] * (lw * lh - len(bits))
+    name = 'Hamnix Micro'
+    tw, th = len(name) * 12, 26
+    ly = (h - lh - 12 - th) // 2
+    lx, ty, tx = (w - lw) // 2, ly + lh + 12, (w - tw) // 2
+    px = [0] * (w * h)
+    for y in range(lh):
+        for x in range(lw):
+            if bits[y * lw + x]:
+                px[(ly + y) * w + lx + x] = 0xFFFF
+    for i, c in enumerate(name):
+        g = K.FONT[c]
+        for r in range(th):
+            for b in range(12):
+                if g[r // 2] & (0x80 >> (b // 2)):
+                    px[(ty + r) * w + tx + i * 12 + b] = 0xFFFF
+    return px, sum(bits)
+
+
+def main(fdir, font, shell, logo):
     K.FONT = K.load_font(font)
+    want, lit = splash(logo)
+    white = [i for i, v in enumerate(want) if v]
     txt = open(shell, errors='replace').read()
     lines = txt.split('\n')
 
@@ -57,6 +90,17 @@ def main(fdir, font, shell):
           f'the race was there: flick was started before the panel was set up (the panel: {up} us after the boot, its waits slept in the display thread)')
     check(any(re.search(r'console 0 .*screen on', l) for l in st) and '1' in st,
           'flick has the screen (/dev/draw/ctl: console 0, screen on); the panel\'s read-back line is in the kernel log: its set-up ran to the end')
+    check('panel: the boot splash drawn' in marks and 'draw: the first frame drawn' in marks
+          and up is not None and up <= marks['panel: the boot splash drawn'] <= marks['draw: the first frame drawn'],
+          f'boot: the panel set up, the boot splash drawn, then flick\'s first frame ({marks})')
+    check(any(re.match(r'size \d+ \d+ depth 16 text 80 24 splash 0 ', l) for l in st), '/dev/screen/ctl: splash 0 once flick has the screen')
+    try:
+        bs = K.Frame(f'{fdir}/boot-splash.rgb565')
+    except OSError:
+        bs = None
+    check(bs is not None and (bs.w, bs.h) == (480, 320) and list(bs.px) == want,
+          f'the boot splash: what the panel showed when flick turned it to portrait is the Hamnix logo ({lit} lit pixels) '
+          'and "Hamnix Micro" under it, pixel for pixel')
     f = frame('b5-flick')
     if f:
         check(K.title(f, 'Home') and K.dots(f, 1), 'the panel shows flick\'s home screen, in portrait')
@@ -78,6 +122,21 @@ def main(fdir, font, shell):
     check(len(at) == 1 and tx[at[0]:at[0] + len(rows)] == rows and tx[at[0] + len(rows)] == 'b5-console',
           f'the panel\'s console: the command of {len(cmd)} characters typed at the console is on the panel once, in {len(rows)} rows of 79 '
           f'(the shell took the panel\'s width), its output below ({len(at)} row(s) begin as the command does)')
+    sp = part('b5-splash', 'b5-key')
+    check(any(re.search(r' splash 1 ', l) for l in sp), f'/dev/screen/ctl `splash`: splash 1 ({sp[:1]})')
+    f = K.Frame(f'{fdir}/b5-splash.rgb565') if os.path.exists(f'{fdir}/b5-splash.rgb565') else None
+    check(f is not None and list(f.px) == want, 'the splash shown again is the boot\'s, pixel for pixel (the console\'s lines meanwhile not drawn)')
+    ky = part('b5-key', 'b5-level')
+    f = K.Frame(f'{fdir}/b5-key.rgb565') if os.path.exists(f'{fdir}/b5-key.rgb565') else None
+    def gone(f):
+        # the console drawn over it: of the splash's white pixels at most a tenth still white
+        return f is not None and sum(1 for i in white if f.px[i] == 0xFFFF) * 10 <= len(white) and any(f.px)
+    check(any(re.search(r' splash 0 ', l) for l in ky) and gone(f),
+          'a key on the panel\'s keyboard ended it: splash 0, the console drawn over it')
+    lv = part('b5-level')
+    f = K.Frame(f'{fdir}/b5-level.rgb565') if os.path.exists(f'{fdir}/b5-level.rgb565') else None
+    check(any(re.search(r' splash 0 ', l) for l in lv) and gone(f),
+          'shown again, `init 3` (the boot shell entering a level other than 5) ended it: splash 0, the console drawn')
     ended = [l for l in lines if l.startswith('init: the shell (process ')]
     quick = [l for l in ended if re.search(r'ended with status \d+ after \d+ ms; starting another in 1 s$', l)]
     slow = [l for l in ended if re.search(r'ended with status \d+; starting another$', l)]
@@ -98,6 +157,6 @@ def main(fdir, font, shell):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 4:
+    if len(sys.argv) != 5:
         sys.exit(__doc__)
     sys.exit(main(*sys.argv[1:]))
