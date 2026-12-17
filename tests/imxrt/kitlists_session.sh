@@ -14,6 +14,11 @@
 # for Files (it held 64).
 # keys in pieces of 8 (the keyboard model's queue holds 64); c, not m: m is
 # sh's count of commands, whose marks it waits for
+# playing(): back when a stream plays (at most 3 s), in the guest: what is
+# timed by a sound must be asked of the guest, not left to the PC's next
+# command, which on a busy PC comes late (2026-12-17: Mark 100, 0.58 s to
+# the book's end, ended before the pause key came)
+sh 'def playing(): { for i in range(150): { if "state playing" in open("/dev/audioctl").read(): { break } ; sleep 0.02 } }'
 keys() { local k=$1 n=$2 c; while [ $n -gt 0 ]; do c=$n; [ $c -gt 8 ] && c=8; sh "echo key$(for i in $(seq $c); do printf ' %s' $k; done) > /dev/model/cardkb; sleep 0.3"; n=$((n - c)); done; }
 
 sh 'mkdir /sd/many; b = open("/sd/music/low-8bit.wav", "rb").read()[:1200]'
@@ -39,16 +44,14 @@ sh 'sleep 1'
 frame li-music
 for k in 1 2 3 4; do touch_ swipe 160 440 160 300 4 20; sh 'sleep 1'; done
 frame li-music-end
-touch_ tap 160 460
-sh 'sleep 0.2'
-frame li-music-last
-sh 'sleep 2'
+# the photograph while it plays (1 s), on the tap's line
+sh 'echo tap 160 460 > /dev/model/touch; playing(); sleep 0.2; echo frame li-music-last > /dev/model/panel; sleep 2'
 # a file of the folder of 40 plumbed: the list is that folder's, and the
 # files after it play one after the other (0.15 s each), past the eight
 # entries flick holds of the list
-sh 'plumb "/sd/many/Track 017.wav"; echo li-plumb $status; sleep 0.1; echo frame li-many > /dev/model/panel'
-sh 'sleep 5'
-frame li-many-later
+# (the frame 5 s later on the plumb's line: the files play on while the PC
+# types)
+sh 'plumb "/sd/many/Track 017.wav"; echo li-plumb $status; sleep 0.1; echo frame li-many > /dev/model/panel; sleep 5; echo frame li-many-later > /dev/model/panel'
 sh 'sleep 25'
 frame li-many-ended
 sh 'echo li-ps; ps'
@@ -110,10 +113,9 @@ frame li-marks-mid
 keys down 47                            # the 100th
 sh 'sleep 1'
 frame li-marks-end
-key enter                               # it plays, from 39.6 s
-sh 'sleep 0.2'
-key space                               # paused
-sh 'sleep 1'
+# it plays, from 39.6 s; paused as soon as it plays (0.58 s to the book's
+# end: the pause comes on the same line, not from the PC's next command)
+sh 'echo key enter > /dev/model/cardkb; playing(); sleep 0.1; echo key space > /dev/model/cardkb; sleep 1'
 frame li-marks-100
 touch_ tap 52 359                       # -10 s: 29.6 s, the 75th mark's chapter
 sh 'sleep 1'

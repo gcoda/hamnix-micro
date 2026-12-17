@@ -38,6 +38,11 @@
 #   KITSYS_LATENESS=GAP:STALL  the emulator stopped for 1..STALL ms every
 #                        0..GAP ms (tests/imxrt/lateness.py): a busy host on
 #                        purpose, for the checks that must not depend on it
+#   KITSYS_LAG=MS        after each command's answer the driver waits 0..MS
+#                        ms more (at random) before the next: a busy PC's
+#                        slow test driver, the other half of a busy host
+#                        (the emulator is not slowed; with sleep=on an idle
+#                        guest's clock runs on meanwhile, the sound too)
 #   KITSYS_MODEM=NAME    ... the modem's personality (generic, simcom,
 #                        quectel; default quectel)
 set -uo pipefail
@@ -158,6 +163,19 @@ for f in $B/gen/mp3/*.mp3; do $B/mp3ref/mp3ref "$f" $B/mp3ref/$(basename "$f" .m
 # busy host leaves it (KITSYS_LATENESS=40:30), 18 of 18 runs failed the
 # ramp check and 4 of 18 m8.mp3 before; after, 0 of 30 (and 0 of 18 at
 # 150:15).
+#
+# And the time between two commands is the host's (2026-12-17): on a busy
+# PC this driver itself answers late, and meanwhile an idle guest's clock
+# runs on, the sound too.  A check that wants something not yet ended (a
+# file of 1 s still playing when photographed; Audiobooks' last 0.58 s,
+# paused; the 2 s before a woken screen dims) must have the action, the
+# wait and the observation on one line, timed by the guest (or wait in the
+# guest for the state it needs, as kitlists_session.sh's playing()).
+# KITSYS_LAG=400 (the driver up to 0.4 s late) made kitlists fail 3 of 6
+# runs (w42 saw it with five kit emulators beside it), kitpolish 2 of 3 and
+# kitsys 4 of 4; after, 0.  The touch model's gestures start their clock
+# at the driver's first read (kitsys/devices.ad): with the stalls of
+# KITSYS_LATENESS a swipe from the edge was first seen past it.
 QFLAGS="-M mps2-an500 -nographic -monitor none -serial stdio -no-reboot -icount shift=0,sleep=on"
 rm -f $B/uart.in $B/frames.bin $B/audio.bin; mkfifo $B/uart.in; : > $B/shell.out
 if [ -n "$QPHONE" ]; then
@@ -180,7 +198,7 @@ wait_for() { local n="${2:-1}" i=0; while [ "$(grep -cF -- "$1" $B/shell.out 2>/
 say() { printf '%s' "$1" >&9; }
 m=0
 # a command, then a marker command whose output says the first has finished
-sh() { m=$((m+1)); say "$1"; say $'\r'; say "echo mark-$m-done"; say $'\r'; wait_for "mark-$m-done" 2 || { bad "no answer to command #$m ($1)"; return 1; }; }
+sh() { m=$((m+1)); say "$1"; say $'\r'; say "echo mark-$m-done"; say $'\r'; wait_for "mark-$m-done" 2 || { bad "no answer to command #$m ($1)"; return 1; }; [ -n "${KITSYS_LAG:-}" ] && sleep $(printf '0.%03d' $((RANDOM % KITSYS_LAG))); return 0; }
 frame() { sh "echo frame $1 > /dev/model/panel"; }
 # An input, and then SETTLE seconds of the guest's own time on the same line
 # before the shell answers: flick takes the input and draws after the model's

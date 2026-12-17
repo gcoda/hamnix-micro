@@ -367,20 +367,15 @@ frame apps-left-pill
 touch_ up
 frame apps-left-far
 touch_ tap 160 172                      # Music's tile: back to it
-touch_ tap 160 334                      # the first file: "A long tone"
-sh 'sleep 2'
-frame music-playing
-sh 'echo music-1; cat /dev/audioctl'
-touch_ swipe 160 476 160 200            # home (a full swipe up): the sound goes on
-sh 'sleep 1'
-frame music-home
-sh 'echo music-2; cat /dev/audioctl'
-touch_ swipe 4 240 200 240              # notifications: now playing, on top
-frame music-notification
-touch_ tap 248 59                       # its pause button
-sh 'sleep 1'
-frame music-paused
-sh 'echo music-3; cat /dev/audioctl'
+# the first file, "A long tone" (8 s), tapped; home (a full swipe up): the
+# sound goes on; notifications: now playing, on top; its pause button.  One
+# line, the guest's time between the steps its own (4.2 s in all): as ten
+# commands the PC's turnarounds came between them, and with them up to
+# 0.4 s late (KITSYS_LAG=400, 2026-12-17) the file ran out before the pause
+# in 3 of 4 runs: Music went on to "Ab tone" by itself, was paused there,
+# and "next" then played adpcm ("next: Ab tone playing" failed, and the
+# notification's chime over it)
+sh "echo tap 160 334 > /dev/model/touch; sleep $SETTLE; sleep 2; echo frame music-playing > /dev/model/panel; echo music-1; cat /dev/audioctl; echo swipe 160 476 160 200 > /dev/model/touch; sleep $SETTLE; sleep 1; echo frame music-home > /dev/model/panel; echo music-2; cat /dev/audioctl; echo swipe 4 240 200 240 > /dev/model/touch; sleep $SETTLE; echo frame music-notification > /dev/model/panel; echo tap 248 59 > /dev/model/touch; sleep $SETTLE; sleep 1; echo frame music-paused > /dev/model/panel; echo music-3; cat /dev/audioctl"
 # play again, back home, Music to the front, volume down, next: one line,
 # so that the guest's time between them is its own (SETTLE each), not the
 # host's typing: "A long tone" (8 s) has under 3 s left, and on a loaded
@@ -551,20 +546,15 @@ frame console-back
 # in monitor mode, the keyboard polled slower), then a tap on the Terminal
 # tile wakes it and does nothing else; the next tap opens the terminal.
 bg 'flick -d 2 -o 6 &'; flickpid2=$BGPID
-sh 'sleep 1'
-sh 'echo pw-on; cat /dev/draw/ctl'
-sh 'sleep 3'
-sh 'echo pw-dim; cat /dev/draw/ctl; cat /dev/model/panel'
-sh 'sleep 4'
-sh 'echo pw-off; cat /dev/draw/ctl; cat /dev/model/panel; cat /dev/touchctl'
+# (each step and its reading on one line, timed by the guest: as separate
+# commands the PC's turnarounds came between, and with them up to 0.4 s
+# late, KITSYS_LAG=400, 2026-12-17, the woken screen had dimmed again, its
+# 2 s gone, before it was read)
+sh 'sleep 1; echo pw-on; cat /dev/draw/ctl; sleep 3; echo pw-dim; cat /dev/draw/ctl; cat /dev/model/panel; sleep 4; echo pw-off; cat /dev/draw/ctl; cat /dev/model/panel; cat /dev/touchctl'
 # the Terminal tile, while the screen is off: held 200 ms (the driver polls
 # every 100 ms while the screen is off; the model's `tap` is held only 60 ms,
 # which a poll could miss)
-touch_ down 54 68
-touch_ wait 200
-touch_ up
-sh 'sleep 1'
-sh 'echo pw-woken; cat /dev/draw/ctl; cat /dev/model/panel; cat /dev/touchctl'
+sh "echo down 54 68 > /dev/model/touch; sleep $SETTLE; echo wait 200 > /dev/model/touch; sleep $SETTLE; echo up > /dev/model/touch; sleep $SETTLE; sleep 1; echo pw-woken; cat /dev/draw/ctl; cat /dev/model/panel; cat /dev/touchctl"
 # pixel data as plain bytes ("wide off"): the same picture, by the slower way
 sh 'echo wide off > /dev/screen/ctl; sleep 1; echo wide-off; cat /dev/screen/ctl; echo wide on > /dev/screen/ctl'
 frame wake-home
@@ -700,8 +690,12 @@ touch_ tap 160 98                       # chapter 1: plays from its start
 touch_ tap 224 288                      # +30 s
 sh 'sleep 4'
 sh 'echo bk-dark-1; cat /dev/draw/ctl; cat /dev/audioctl'
-sh 'sleep 9'
-sh 'echo bk-dark-2; cat /dev/draw/ctl; cat /dev/audioctl'
+# chapter 1 has 10 s left; waited for by the sound's clock, asked in the
+# guest every 0.1 s (30 s at most): a fixed 9 s of the system's clock was
+# too little when the sound's clock falls behind on a busy host (kitsys.sh;
+# KITSYS_LATENESS=40:30, 2026-12-17: 4 of 4 runs, 5.7 s of sound in those
+# 9 s)
+sh 'for i in range(300): { if "title 2 Middle" in open("/dev/audioctl").read(): { break } ; sleep 0.1 } ; echo bk-dark-2; cat /dev/draw/ctl; cat /dev/audioctl'
 sh "kill $flickpid3"
 sh 'sleep 1'
 key enter

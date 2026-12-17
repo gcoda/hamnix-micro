@@ -86,9 +86,11 @@ frame po-music-rest
 touch_ swipe 160 440 160 360 4 20       # 80 pixels in 80 ms: 1000 pixels a second
 sh 'sleep 1'
 frame po-music-flung
-touch_ tap 160 460                      # "Tone mp3", the last
-sh 'sleep 0.5'
-frame po-music-last
+# "Tone mp3", the last, tapped and photographed while it plays (1 s long),
+# on one line: in the PC's time between two commands it ran out on a busy
+# PC (2026-12-17: "Stopped", 2 of 3 runs with the PC's answers up to 0.4 s
+# late, KITSYS_LAG=400)
+sh 'echo tap 160 460 > /dev/model/touch; for i in range(150): { if "state playing" in open("/dev/audioctl").read(): { break } ; sleep 0.02 } ; sleep 0.2; echo frame po-music-last > /dev/model/panel'
 sh 'sleep 2'                            # (1 s long: it has ended)
 touch_ swipe 160 330 160 470 7 40       # dragged back down 140 pixels: the first row at the top again (20 scrolled)
 # "A long tone" (8 s) tapped, and half a second later the play/pause button

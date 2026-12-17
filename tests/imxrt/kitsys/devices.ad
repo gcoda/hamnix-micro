@@ -331,7 +331,15 @@ def _lift():
 # flick drawing at the same priority each step waited for the end of
 # flick's time slice, up to 10 ms, a 45 ms swipe took 60 to 70, and from
 # some places of the driver's poll in it flick measured half the speed.)
+# Its clock starts at the driver's first read of the chip after the press
+# (tg_seen), so the press itself is always seen where it was: on a busy PC
+# an idle guest's clock jumps on by the time QEMU was not run (tens of ms,
+# kitsys.sh), the first poll came after the first step, and a swipe from
+# x 2 was first seen at x 27, past flick's 24-pixel edge (2026-12-17,
+# KITSYS_LATENESS=40:30: kitphone's notifications did not open, the next
+# taps landed elsewhere).  A real finger's clock does not jump.
 tg_on: uint32 = 0
+tg_seen: uint32 = 0
 tg_t0: uint64 = 0
 tg_x0: int32 = 0
 tg_y0: int32 = 0
@@ -342,9 +350,13 @@ tg_ms: int32 = 0
 tg_k: int32 = 0
 
 
-def _gesture_now():
+def _gesture_now(poll: uint32):
     irq: uint32 = cpu_irq_save()
-    if tg_on != 0:
+    if tg_on != 0 and tg_seen == 0:
+        if poll != 0:
+            tg_seen = 1
+            tg_t0 = sched_now()
+    elif tg_on != 0:
         k: int32 = cast[int32]((sched_now() - tg_t0) / cast[uint64](tg_ms))
         if k > tg_steps:
             _lift()
@@ -355,8 +367,9 @@ def _gesture_now():
     cpu_irq_restore(irq)
 
 
-# The whole gesture, the writer asleep meanwhile; then 40 ms (two polls)
-# for the driver to see the lift.
+# The whole gesture, the writer asleep meanwhile (from the press until the
+# lift: the gesture's time from the driver's first read on, 2 s at most);
+# then 40 ms (two polls) for the driver to see the lift.
 def _gesture(x0: int32, y0: int32, x1: int32, y1: int32, steps: int32, ms: int32):
     irq: uint32 = cpu_irq_save()
     tg_x0 = x0
@@ -367,18 +380,29 @@ def _gesture(x0: int32, y0: int32, x1: int32, y1: int32, steps: int32, ms: int32
     tg_ms = ms
     tg_k = 0
     tg_t0 = sched_now()
+    tg_seen = 0
     _press(cast[uint32](x0), cast[uint32](y0))
     tg_on = 1
     cpu_irq_restore(irq)
     thread_sleep(cast[uint64]((steps + 1) * ms))
-    _gesture_now()
+    w: uint32 = 0
+    _gesture_now(0)
+    while tg_on != 0 and w < 400:
+        thread_sleep(5)
+        w = w + 1
+        _gesture_now(0)
+    if tg_on != 0:
+        irq = cpu_irq_save()
+        _lift()
+        tg_on = 0
+        cpu_irq_restore(irq)
     thread_sleep(40)
 
 
 def _ft_wr(data: Ptr[uint8], n: uint32) -> int32:
     if ftm_answers() == 0:
         return -1
-    _gesture_now()
+    _gesture_now(0)
     ftm_start()
     i: uint32 = 0
     while i < n:
@@ -390,7 +414,7 @@ def _ft_wr(data: Ptr[uint8], n: uint32) -> int32:
 def _ft_rd(data: Ptr[uint8], n: uint32) -> int32:
     if ftm_answers() == 0:
         return -1
-    _gesture_now()
+    _gesture_now(1)
     i: uint32 = 0
     while i < n:
         data[i] = cast[uint8](ftm_read())

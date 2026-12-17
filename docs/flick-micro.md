@@ -1210,7 +1210,12 @@ drivers). Model files under `/dev/model/`:
   up to a time slice (10 ms): the 45 ms swipe took 60 to 70, and for about
   a fifth of the places the 20 ms poll can have in it flick measured 500 px
   a second, one card: the kit test's fast swipe failed that often, on a
-  busy host or not (3 of 24 runs);
+  busy host or not (3 of 24 runs). Since 2026-12-17 the gesture's clock
+  starts at the driver's first read after the press, so the press is
+  always seen where it was: on a busy PC an idle emulated system's clock
+  jumps on by the time QEMU was not run, and a swipe from x 2 was first
+  seen at x 27, past flick's 24-pixel edge (kitphone, 1 of 2 runs with
+  `KITSYS_LATENESS=40:30`);
 - `cardkb`: `type TEXT`, `code N`: keys queued in the keyboard model;
 - `panel`: `frame NAME` sends the panel's picture over the second UART
   (to a file), and reading it gives the model's counters.
