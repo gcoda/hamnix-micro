@@ -46,6 +46,7 @@ from lib.flick.msgs import fm_open, fm_changed, fm_draw, fm_tap, fm_key, fm_kb, 
 from lib.flick.files import fx_goto, fx_open, fx_refresh, fx_close, fx_draw, fx_touch, fx_tick, fx_busy, fx_cancel, fx_lp, fx_key, fx_kb, fx_sub, fx_act, fx_target, FX_EDIT, FX_PLAY, FX_RUN
 from lib.flick.edit import ed_open, ed_new, ed_close, ed_draw, ed_touch, ed_tick, ed_busy, ed_cancel, ed_lp, ed_key, ed_sub, ed_may_close, ed_want_close, ed_on, ed_msg
 from lib.flick.fheap import clip_n, clip_text
+from lib.clihelp import help_if
 from lib.flick.apps import sys_refresh, sys_draw, sys_sub, clk_refresh, clk_draw, clk_sub, calc_reset, calc_key, calc_tap, calc_draw, calc_sub, read_file, field, uptime_s, realtime
 
 extern def sys_open(path: Ptr[char]) -> int32
@@ -2565,6 +2566,10 @@ def arg_secs(a: Ptr[uint8]) -> uint64:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    # --help, -h: the usage and what the options are, on standard output,
+    # status 0 (handbook 8.6e; until 2026-12-16 "usage:" on standard error,
+    # status 2, as for an option it does not have)
+    help_if(argc, argv, "usage: flick [-d DIM_SECONDS] [-o OFF_SECONDS] [-m MINUTE_MS] [-r N]\n  the gesture shell on the panel; start it as flick &\n  -d, -o: seconds without input before the screen\n  dims and goes off (30, 60; 0: never)\n  -m, -r: the sleep timer's minute in ms, spoilt\n  screens: for tests\n", 1)
     ai: int32 = 1
     while ai + 1 < argc:
         a: Ptr[uint8] = cast[Ptr[uint8]](argv[ai])

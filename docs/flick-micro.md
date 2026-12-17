@@ -1232,7 +1232,10 @@ does nothing else (a touch is swallowed to its lift); the next one acts.
 While off flick draws nothing and wakes once a second. `flick -d DIM -o OFF`
 sets the two times in seconds (0: never). The kit system test runs flick
 with `-d 2 -o 6` and checks each state, the waking tap swallowed and the
-next one opening the terminal ([`power.md`](power.md)).
+next one opening the terminal ([`power.md`](power.md)). `flick --help` (or
+`-h`) prints the usage and the options on standard output, status 0, as the
+other programs do (since 2026-12-16, emulator only; before, the usage went
+to standard error with status 2, as for an option it does not have).
 
 ## 9. Not done, and open points
 

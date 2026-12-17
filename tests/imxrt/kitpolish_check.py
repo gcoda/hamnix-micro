@@ -273,6 +273,12 @@ def main(fdir, font, shell):
                 return ls[i + 1:i + 1 + n]
         return []
 
+    # flick --help (2026-12-16)
+    hp = part('po-help', 6)
+    check(re.search(r'^fh-0$', txt, re.M) is not None and hp[:1] == ['usage: flick [-d DIM_SECONDS] [-o OFF_SECONDS] [-m MINUTE_MS] [-r N]'] and len(hp) == 6 and all(len(l) <= 53 for l in hp[1:]),
+          f'flick --help: the usage and its options on standard output, status 0, the lines after the first fit the terminal ({hp[:2]})')
+    check(re.search(r'^fz-2$', txt, re.M) is not None and part('po-help-z', 1) == ['usage: flick [-d DIM_SECONDS] [-o OFF_SECONDS] [-m MINUTE_MS] [-r N]'],
+          f'flick -z: the usage on standard error, status 2 ({part("po-help-z", 1)})')
     OK, YEL = K.c565(0x4ade80), K.c565(0xfacc15)
     f = need('po-batt-none')
     if f:

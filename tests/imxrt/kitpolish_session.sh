@@ -32,6 +32,9 @@ sh 'for i in range(8): { f = open("/tmp/books/Book number " + str(i + 1) + ".wav
 sh 'for i in range(12): { f = open("/tmp/books/Twelve/" + str(i + 1) + " Part.wav", "wb") ; f.write(b) ; f.close() }'
 sh 'bind /tmp/books /sd/books; mkdir /tmp/t; echo hello > /tmp/t/a-very-long-file-name-that-does-not-fit-on-the-screen.txt'
 sh "echo 'for r in range(34): print(\"\".join([chr(27) + \"[3\" + str(1 + (i + r) % 6) + \"m\" + \"ab\" for i in range(26)]))' > /tmp/c.py"
+# flick --help: the usage on standard output, status 0 (an option it does
+# not have: the usage on standard error, status 2)
+sh 'flick --help > /tmp/fh ; echo fh-$status ; echo po-help ; cat /tmp/fh ; flick -z 2> /tmp/fh ; echo fz-$status ; echo po-help-z ; cat /tmp/fh ; rm /tmp/fh'
 sh 'flick -d 0 -o 0 &'
 sh 'sleep 2'
 frame po-home
