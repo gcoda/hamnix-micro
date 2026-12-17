@@ -1686,6 +1686,14 @@ while it runs: [`shell-memory.md`](shell-memory.md), section 6).
   Since 2026-12-15 (section 8.6e): `true` and `false` also as a pipeline's
   stage, `. FILE` (as `source`), `type` (as `which`), `echo -n`, `kill`
   with a signal and several processes, `%%` and `%+` (the current job).
+* **`df`** (`df [-k | -h]`, since 2026-12-16): each file system's size,
+  what is used and what is free, in 1K blocks or with a unit (`-h`:
+  `3.6M`, `46K`), and the use in percent, from `/proc/mounts`
+  ([`syscalls.md`](syscalls.md)); `-` where a file system cannot tell
+  (`/bin`, `/dev`, `/fd`, `/proc`). The memory file system's size is
+  what its files hold and what the memory they come from could still give
+  them, so it moves with what the programs take. Before, `df` listed the
+  mount table without sizes. Emulator only.
 * **Programs:** `cat cp cut date df echo free grep head kill ls mkdir mv od
   ps rm seq sort tail tee touch tr uniq vi wc` (from Hamnix; `rm -r` and
   `rm -f` since 2026-12-12: one listing buffer of 1 KB for a whole tree, no

@@ -1070,6 +1070,42 @@ def _fat_set_cluster(cluster: uint64, value: uint32) -> int32:
 FAT_EOC_WRITE: uint32 = 0x0FFFFFFF              # end-of-chain we stamp
 
 
+# For df (/proc/mounts, 2026-12-16): the volume's bytes and its free bytes.
+# Free is the FSInfo count; a volume whose FSInfo does not say is counted
+# once, in the first FAT (a sector of 128 entries at a time; 4 MB of FAT
+# for a card of a million clusters), and the count is kept up from then on
+# as FSInfo's is.  0: no volume; free FAT_DF_UNKNOWN: the FAT could not be
+# read.  fs_lock held.
+FAT_DF_UNKNOWN: uint64 = 0xFFFFFFFFFFFFFFFF
+
+
+def fat_df(total: Ptr[uint64], free: Ptr[uint64]) -> uint32:
+    total[0] = 0
+    free[0] = 0
+    if fat_blockdev_slot < 0 or fat_sectors_per_clu == 0:
+        return 0
+    clu: uint64 = _fat_total_clusters()
+    cb: uint64 = fat_sectors_per_clu * SECTOR_SIZE
+    total[0] = clu * cb
+    if fat_free_count == 0xFFFFFFFF:
+        n: uint64 = 0
+        c: uint64 = 2
+        sec: uint64 = FAT_DF_UNKNOWN
+        while c < clu + 2:
+            s: uint64 = (c * 4) / SECTOR_SIZE
+            if s != sec:
+                if blk_read_sectors(fat_blockdev_slot, fat_fat_start_lba + s, 1, &fat_fat_buf[0]) != 0:
+                    free[0] = FAT_DF_UNKNOWN
+                    return 1
+                sec = s
+            if (_read_u32_le(cast[Ptr[uint8]](cast[uint64](&fat_fat_buf[0]) + (c * 4) % SECTOR_SIZE)) & 0x0FFFFFFF) == 0:
+                n = n + 1
+            c = c + 1
+        fat_free_count = cast[uint32](n)
+    free[0] = cast[uint64](fat_free_count) * cb
+    return 1
+
+
 def _fat_total_clusters() -> uint64:
     # Number of data clusters the volume holds — used to bound the
     # allocator's scan so it never indexes a FAT entry past the

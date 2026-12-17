@@ -302,6 +302,20 @@ def kmem_add_ext(start: uint64, end: uint64):
 km_xreserve: uint64 = 0
 
 
+# For df (/proc/mounts): the bytes kmalloc_data could still give a file
+# (the pool it takes from, less what it must leave free there).
+def km_data_avail() -> uint64:
+    if EXT_RAM != 0 and xheap_on != 0:
+        f: uint64 = heap_free_bytes(&xheap)
+        if f > km_xreserve:
+            return f - km_xreserve
+        return 0
+    k: uint64 = heap_free_bytes(&kheap)
+    if k > km_reserve:
+        return k - km_reserve
+    return 0
+
+
 @noinline
 def kmalloc_data(size: uint64) -> uint64:
     if _km_inject() != 0:

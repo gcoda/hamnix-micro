@@ -37,8 +37,8 @@ good morning                          # the shell ran /n/flash/etc/hamsh.rc
 hamsh$ cat /n/flash/note
 remember this
 hamsh$ /n/flash/hello
-hamsh$ df
-flash0        /n/flash     norfs  rw  2024K, free 2000K
+hamsh$ df | grep flash
+flash0      norfs       2024       24     2000   2% /n/flash
 ```
 
 ## 1. The pieces
@@ -109,8 +109,8 @@ when the command ends; a program's files are closed when it ends), at
 `halt`, and at `echo sync > /dev/flashctl`. Between those moments the
 file's old content is what a reader, and a power cut, find.
 
-**df** (`/proc/mounts`) shows the size and what a new file could still
-take. `cat /dev/flashctl` has everything else:
+**df** (`/proc/mounts`) shows the size, what is used and what a new file
+could still take (`df -h` with a unit). `cat /dev/flashctl` has everything else:
 
 ```
 device GD25Q16C on QSPI (single line), 2097152 bytes, sectors of 4096, pages of 256, jedec c84015

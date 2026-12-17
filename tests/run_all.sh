@@ -1278,7 +1278,7 @@ expect "shell: ... the file" $S '^through-tee$'
 expect "shell: mv" $S '^moved-u$'
 expect "shell: touch" $S '^touched$'
 expect "shell: free (Hamnix's, reading /proc/meminfo): total, used, free" $S '^Mem: +[0-9]+ +[0-9]+ +[0-9]+$'
-expect "shell: df (reading /proc/mounts)" $S '^sd0 +/sd +vfat +rw$'
+expect "shell: df (reading /proc/mounts): the card's size, used, free, use" $S '^sd0 +vfat +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+% /sd$'
 expect "shell: date before the clock is set says so and fails" $S '^date-unset 1$'
 expect "shell: setdate, then date" $S '^2026-11-27 12:00:0[0-9] UTC$'
 up="$(sed -n 's/^\([0-9]*\)\.[0-9]* \([0-9]*\)\.[0-9]*$/\1 \2/p' $S | tail -1)"

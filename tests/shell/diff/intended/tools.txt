@@ -1113,6 +1113,16 @@ hamsh$ date +%s | wc
 date: the clock is not set (date -s sets it)
 0 0 0
 --- status 0
+@ 229 | df shows each file system's size, what is used and what is free, in 1K blocks, and the use (2026-12-16; from /proc/mounts, which has the sizes now: the memory file system's and the card's, '-' where a file system cannot tell); 0.8 printed the mount table
+=== df
+hamsh$ df
+Filesystem Type NK-blocks Used Free Use% Mounted on
+tmpfs tmpfs N N N N% /
+rom romfs - - - - /bin
+dev devfs - - - - /dev
+fd fd - - - - /fd
+proc proc - - - - /proc
+--- status 0
 @ 230 | free has a 'used' column, and the numbers stand under their headings, since 2026-12-15
 === free
 hamsh$ free

@@ -3,45 +3,161 @@
 # this is ordinary source here and is changed where needed (docs/PROVENANCE.md).
 # user/df.ad
 #
-# Hamnix `df` — read /proc/mounts and dump it. GNU df also reports
-# block usage; we don't have stat-on-mountpoint yet so we just
-# echo the mount table. Matches `df -P` shape without the size
-# columns: device + mountpoint + fstype. Comes from the M16.65
-# /proc/mounts entry that procfs renders unconditionally.
+# df [-k | -h]: the file systems, their size, what is used and what is
+# free, from /proc/mounts ("device mountpoint type options size free",
+# bytes, "-" where the file system cannot tell): in 1K blocks (-k, the
+# default) or with a unit (-h: 980K, 1.5M, 12M; powers of 1024, rounded
+# up, as GNU df -h).  Use% is used / size, rounded up.  Until 2026-12-16
+# it printed the mount table without sizes (the QA pass's C34/C64).
 
-from lib.clihelp import help_if
 extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_close(fd: int32) -> int32
-extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+from lib.cli import cli_prog, cli_usage, cli_opt, cli_i, cli_bad, cli_cannot, out_s, out_c, out_n, out_sw, out_u64w, out_uw, out_nl
+
+df_h: int32 = 0                     # 1: -h, with a unit
+mt_buf: Array[2048, uint8]
 
 
-def strlen_u8(s: Ptr[uint8]) -> uint64:
-    n: uint64 = 0
-    while s[n] != 0:
-        n = n + 1
-    return n
+# The k-th blank-separated word of line [a, b): where it starts, its length.
+def word(p: Ptr[uint8], a: uint64, b: uint64, k: uint32, len_out: Ptr[uint64]) -> uint64:
+    i: uint64 = a
+    w: uint32 = 0
+    while i < b:
+        while i < b and p[i] == 32:
+            i = i + 1
+        if i >= b:
+            break
+        j: uint64 = i
+        while j < b and p[j] != 32:
+            j = j + 1
+        if w == k:
+            len_out[0] = j - i
+            return i
+        w = w + 1
+        i = j
+    len_out[0] = 0
+    return b
 
 
-def write_str(fd: int32, s: Ptr[uint8]):
-    sys_write(fd, s, strlen_u8(s))
+# A number of bytes (a word of digits); -1: "-" or no word.
+def num(p: Ptr[uint8], at: uint64, n: uint64) -> int64:
+    if n == 0 or p[at] < 48 or p[at] > 57:
+        return -1
+    v: int64 = 0
+    i: uint64 = 0
+    while i < n and p[at + i] >= 48 and p[at + i] <= 57:
+        v = v * 10 + cast[int64](p[at + i] - 48)
+        i = i + 1
+    return v
+
+
+# One column of 9: a number of bytes in 1K blocks (rounded up), or with a
+# unit; "-" when not known.
+def col(v: int64):
+    if v < 0:
+        out_s("        -")
+        return
+    u: uint64 = cast[uint64](v)
+    if df_h == 0:
+        out_u64w((u + 1023) / 1024, 9)
+        return
+    if u < 1024:
+        out_u64w(u, 9)
+        return
+    units: Ptr[uint8] = "KMGT"
+    k: uint32 = 0
+    d: uint64 = 1024
+    while k < 3 and u > d * 1024 - 1:
+        d = d * 1024
+        k = k + 1
+    # tenths, rounded up
+    t: uint64 = (u * 10 + d - 1) / d
+    if t < 100:
+        out_uw(cast[uint32](t / 10), 6, 32)
+        out_c(46)
+        out_c(cast[uint8](48 + t % 10))
+    else:
+        out_u64w((u + d - 1) / d, 8)
+    out_c(units[k])
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
-    help_if(argc, argv, "usage: df   (the mounted file systems)\n", 1)
+    cli_prog = "df"
+    cli_usage = "usage: df [-k | -h]   (size, used and free of each file system; -k: in 1K blocks, -h: with a unit)"
+    while True:
+        c: int32 = cli_opt(argc, argv, "kh")
+        if c == 0:
+            break
+        if c == 104:
+            df_h = 1
+        else:
+            df_h = 0
+    if cli_i < argc:
+        cli_bad("no operands: ", cast[Ptr[uint8]](argv[cast[uint64](cli_i)]))
     fd: int32 = sys_open("/proc/mounts")
     if fd < 0:
-        write_str(2, "df: cannot open /proc/mounts\n")
+        cli_cannot("open", "/proc/mounts")
         return 1
-    # Print a simple header so the output matches what users expect
-    # from `df` even without size columns (GNU df without -h prints
-    # 1K-blocks; ours just lists the table).
-    write_str(1, "Filesystem    Mountpoint   Type   Options\n")
-    buf: Array[1024, uint8]
-    while True:
-        n: int64 = sys_read(fd, &buf[0], 1024)
-        if n <= 0:
+    p: Ptr[uint8] = &mt_buf[0]
+    n: uint64 = 0
+    while n < 2048:
+        r: int64 = sys_read(fd, &p[n], 2048 - n)
+        if r <= 0:
             break
-        sys_write(1, &buf[0], cast[uint64](n))
+        n = n + cast[uint64](r)
     sys_close(fd)
+    out_sw("Filesystem", 12)
+    out_sw("Type", 7)
+    if df_h != 0:
+        out_s("     Size     Used     Free")
+    else:
+        out_s("1K-blocks     Used     Free")
+    out_s(" Use% Mounted on")
+    out_nl()
+    a: uint64 = 0
+    while a < n:
+        b: uint64 = a
+        while b < n and p[b] != 10:
+            b = b + 1
+        ln: uint64 = 0
+        dv: uint64 = word(p, a, b, 0, &ln)
+        dn: uint64 = ln
+        mp: uint64 = word(p, a, b, 1, &ln)
+        mn: uint64 = ln
+        ty: uint64 = word(p, a, b, 2, &ln)
+        tn: uint64 = ln
+        sz0: uint64 = word(p, a, b, 4, &ln)
+        size: int64 = num(p, sz0, ln)
+        fr0: uint64 = word(p, a, b, 5, &ln)
+        free: int64 = num(p, fr0, ln)
+        if dn > 0 and mn > 0:
+            out_n(&p[dv], dn)
+            k: uint64 = dn
+            while k < 11:
+                out_c(32)
+                k = k + 1
+            out_c(32)
+            out_n(&p[ty], tn)
+            k = tn
+            while k < 6:
+                out_c(32)
+                k = k + 1
+            out_c(32)
+            used: int64 = -1
+            if size >= 0 and free >= 0 and free <= size:
+                used = size - free
+            col(size)
+            col(used)
+            col(free)
+            if used >= 0 and size > 0:
+                pc: uint64 = (cast[uint64](used) * 100 + cast[uint64](size) - 1) / cast[uint64](size)
+                out_uw(cast[uint32](pc), 4, 32)
+                out_c(37)
+            else:
+                out_s("    -")
+            out_c(32)
+            out_n(&p[mp], mn)
+            out_nl()
+        a = b + 1
     return 0

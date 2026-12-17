@@ -23,6 +23,8 @@ in RAM, as tests/sd/runlevel_card.py), then the saved card on the PC:
   -  on the PC: the names are gone (mtools), the FSInfo sector's count is
      the number of free entries in the FAT (counted here), fsck.fat -n
      finds nothing at all
+  -  df (2026-12-16): the card's size and free bytes, and the memory file
+     system's; a card whose FSInfo does not know its count: counted
 
 Exit status 0 if every check passed."""
 import os
@@ -90,6 +92,21 @@ def main():
     check(f0[0] == f0[1], "the build's card (mformat): its FSInfo count is the FAT's free entries (%r)" % (f0,))
 
     r = rc.Run(card0)
+    # df (2026-12-16): /proc/mounts has each file system's size and free
+    # bytes; the card's are its clusters and the FSInfo count
+    spc = open(card0, "rb").read()[13] * 512
+    # (the boot makes /sd/home and its history file: a few clusters fewer)
+    o = out(r.sh("cat /proc/mounts | grep sd0 ; df | grep -e sd0 -e tmpfs ; df -h | grep sd0"))
+    w = o[0].split() if o else []
+    fr = int(w[5]) // spc if len(w) == 6 and w[5].isdigit() else -1
+    check(len(o) == 4 and w[4] == str(f0[3] * spc) and f0[1] - 8 <= fr <= f0[1]
+          and o[2].split()[:5] == ["sd0", "vfat", str((f0[3] * spc + 1023) // 1024), str(((f0[3] - fr) * spc + 1023) // 1024), str((fr * spc + 1023) // 1024)]
+          and o[2].endswith("% /sd") and o[3].split()[2].endswith("M"),
+          "df: the card's size, used and free in 1K blocks are its clusters and its FSInfo count (%d of %d free; %d on the PC); -h with a unit (%r)" % (fr, f0[3], f0[1], o))
+    o = out(r.sh("df | grep tmpfs ; x = 'y' * 100000 ; echo $x > /tmp/big ; df | grep tmpfs ; rm /tmp/big"))
+    u = [int(l.split()[3]) for l in o if l.startswith("tmpfs")]
+    check(len(u) == 2 and u[1] - u[0] >= 97 and o[0].split()[1:3] != ["-", "-"],
+          "df: memory's file system (/): a file of 100,000 bytes adds as much to its used column (%r)" % o)
     o = out(r.sh("mkdir /sd/E1 '/sd/An empty folder' /sd/E1/in ; rmdir /sd/E1/in ; echo a-$status ; rmdir /sd/E1 '/sd/An empty folder' ; echo b-$status ; ls /sd | grep -c -i -e E1 -e empty"))
     check(o == ["a-0", "b-0", "0"], "rmdir: a nested empty directory, then its parent and one with a long name; the card lists none of them (%r)" % o)
     o = out(r.sh("mkdir /sd/full ; echo x > /sd/full/f ; rmdir /sd/full ; echo c-$status ; rm /sd/full ; echo d-$status ; ls /sd/full"))
@@ -135,6 +152,22 @@ def main():
     check(0 <= f0[1] - f1[1] <= 8, "... and everything the test made is free again: %d clusters free before, %d after (home and the history file)" % (f0[1], f1[1]))
     check(2 <= f1[2] < f1[3] + 2, "... the hint for the next free cluster is a cluster of the volume (%d)" % f1[2])
     fsck(card1, "the saved card")
+
+    # a card whose FSInfo sector does not know its count (0xFFFFFFFF): df
+    # counts the FAT's free entries once, and the count follows from then on
+    card2 = os.path.join(W, "card-nocount.img")
+    shutil.copy(card0, card2)
+    with open(card2, "r+b") as f:
+        d = f.read(512)
+        info = struct.unpack_from("<H", d, 48)[0]
+        f.seek(info * 512 + 488)
+        f.write(struct.pack("<I", 0xFFFFFFFF))
+    r = rc.Run(card2)
+    o = out(r.sh("cat /proc/mounts | grep sd0 ; cp /sd/PATTERN.BIN /sd/P2.BIN ; cat /proc/mounts | grep sd0"))
+    want = -(-40000 // spc)
+    check(len(o) == 2 and fr >= 0 and o[0].split()[5:] == [str(fr * spc)] and o[1].split()[5:] == [str((fr - want) * spc)],
+          "df on a card whose FSInfo does not know its free clusters: counted in the FAT, the same as the count kept above (%d), and a file of 40,000 bytes takes %d clusters from it (%r)" % (fr, want, o))
+    r.end()
     return 1 if fails else 0
 
 

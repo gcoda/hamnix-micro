@@ -59,7 +59,7 @@ from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from fs.dirsink import DirSink, ds_lines, ds_num
 from kernel.mpu import PieceSet, MPU_PIECES
 from kernel.sched.core import Thread, threads, current_thread, sched_now, sched_kill_pid, sched_note_pid, sched_stop_pid, sched_hang_pid, PF_PARKED, thread_kstack_used, proc_ustack_used, sched_switches, handler_stack_used, handler_stack_size, boot_stack_used, reap_kstack_max, proc_ustack_max, proc_ustack_max_name, KSTACK_DEFAULT, STACK_GUARD, THREAD_MAX, T_UNUSED, T_READY, T_RUNNING, T_BLOCKED, T_ZOMBIE, TF_PROC, TF_USER, TF_THREAD
-from mm.slab import kheap, uheap, km_reserve, km_data_refused, xheap, xheap_on, ext_ram_bytes, kc_fast, kc_ext, kc_live, kc_peak, kc_name, kc_policy, KC_N, KP_BULK, KP_ANY, km_water, km_ext_ctx, km_ext_bad, km_spill, km_bulk_fast, km_xreserve
+from mm.slab import km_data_avail, kheap, uheap, km_reserve, km_data_refused, xheap, xheap_on, ext_ram_bytes, kc_fast, kc_ext, kc_live, kc_peak, kc_name, kc_policy, KC_N, KP_BULK, KP_ANY, km_water, km_ext_ctx, km_ext_bad, km_spill, km_bulk_fast, km_xreserve
 from mm.page_alloc import pa_pages_live, PAGE_SIZE
 from mm.heap import Heap, heap_total, heap_free_bytes, heap_largest_free, heap_free_blocks
 from mm.parena import pa_start, pa_end, pa_used, pa_peak, pa_n_fail, parena_largest_free, pa2_start, pa2_end, parena_used_ext, parena_largest_free_ext, parena_is_ext
@@ -72,6 +72,7 @@ from drivers.tty.console import con_rx_bytes, con_rx_irqs, con_rx_dropped, con_r
 from drivers.tty.conmux import mux_on, mux_sessions, mux_errors, mux_leave_drops, mux_last_end, mux_frames_in, mux_frames_out
 from kernel.print import kmsg_held_total, kmsg_lost_total
 from fs.norvfs import nv_df
+from fs.fat import fat_df, FAT_DF_UNKNOWN
 from fs.p9c import P9Conn, p9c_conn, p9_live, p9_waited
 from fs.tmpfs import tmpfs_file_cap
 from board.config import P9C_MAX, P9C_TAGS
@@ -721,14 +722,27 @@ def _render_blocks(b: Ptr[PBuf]):
         i = i + 1
 
 
+# /proc/mounts (2026-12-16): "device mountpoint type options size free",
+# size and free in bytes where the file system can tell, "-" where it
+# cannot (before, only the flash's and the card's hmfs had them, as "2024K,
+# free 2000K").  The memory file system's size is what it holds and what
+# the memory it takes its pages from could still give it (km_data_avail):
+# it has no size of its own, it shares that memory with the programs.
 def _render_mounts(b: Ptr[PBuf]):
-    pb_s(b, "tmpfs         /            tmpfs  rw\n")
-    pb_s(b, "rom           /bin         romfs  ro\n")
-    pb_s(b, "dev           /dev         devfs  rw\n")
-    pb_s(b, "fd            /fd          fd     rw\n")
-    pb_s(b, "proc          /proc        proc   rw\n")
+    used: uint64 = pa_pages_live * PAGE_SIZE
+    av: uint64 = km_data_avail()
+    _df_line(b, "tmpfs         /            tmpfs  rw  ", used + av, av)
+    pb_s(b, "rom           /bin         romfs  ro   - -\n")
+    pb_s(b, "dev           /dev         devfs  rw   - -\n")
+    pb_s(b, "fd            /fd          fd     rw   - -\n")
+    pb_s(b, "proc          /proc        proc   rw   - -\n")
     if proc_fat_mounted != 0:
-        pb_s(b, "sd0           /sd          vfat   rw\n")
+        tot: uint64 = 0
+        fr: uint64 = 0
+        if fat_df(&tot, &fr) != 0 and fr != FAT_DF_UNKNOWN:
+            _df_line(b, "sd0           /sd          vfat   rw  ", tot, fr)
+        else:
+            pb_s(b, "sd0           /sd          vfat   rw   - -\n")
     _mounts_hm(b)
 
 
@@ -750,10 +764,11 @@ def _mounts_hm(b: Ptr[PBuf]):
 @noinline
 def _df_line(b: Ptr[PBuf], head: Ptr[uint8], tot: uint64, fr: uint64):
     pb_s(b, head)
-    pb_u(b, tot / 1024, 0, 32)
-    pb_s(b, "K, free ")
-    pb_u(b, fr / 1024, 0, 32)
-    pb_s(b, "K\n")
+    pb_c(b, 32)
+    pb_u(b, tot, 0, 32)
+    pb_c(b, 32)
+    pb_u(b, fr, 0, 32)
+    pb_c(b, 10)
 
 
 def _cl(b: Ptr[PBuf], label: Ptr[uint8], v: uint64):

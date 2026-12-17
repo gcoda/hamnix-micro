@@ -26,6 +26,7 @@ status is the number of failures.
 """
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -174,7 +175,8 @@ def main():
     o = r.sh("ls /n/flash")
     check("found" not in o.split("ls /n/flash", 1)[-1], "rm")
     o = r.sh("df")
-    check("/n/flash" in o and "norfs" in o and "free" in o, "df lists /n/flash with its size and free space")
+    # (since 2026-12-16 df's columns: size, used, free in 1K blocks, use)
+    check(any(re.match(r"^flash0 +norfs +\d+ +\d+ +\d+ +\d+% /n/flash$", l) for l in o.split("\n")), "df lists /n/flash with its size, what is used and free space")
     o = r.sh("mkflashfs")
     check("mkflashfs: not done: the device is not blank" in o and "fs norfs, mounted at /n/flash" in o, "a second mkflashfs is refused: the device holds a file system")
     o = r.sh("cat /n/flash/hello")
