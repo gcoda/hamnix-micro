@@ -31,13 +31,20 @@ console do), of exactly that width, and the terminal's screen is looked at:
      when it starts with a compound statement's keyword or ns, enter, spawn
      (2026-12-12: it waited behind a "> " prompt for a blank line); `if 1:`
      still opens one
-  0  (first) without $COLUMNS the editor prints what it always did: CR, the
-     prompt, the text, ESC [ K, CR, ESC [ n C; no cursor-up or line feed
+  0  (first) without $COLUMNS the one-row editor: a key typed at the end is
+     echoed as itself, nothing else; no cursor-up or line feed
+  9  what a key costs (2026-12-16: every key painted the whole line again,
+     a line of 1000 characters typed cost half a megabyte): 1000 characters
+     typed are 1000 bytes; a character put in at the start of a long line,
+     a backspace in its middle, Delete, Left, Home, End and Ctrl-K each
+     send what they change and no more; the screen is the line after each
+     (one row and COLUMNS=40)
 
 Exit status 0 if every check passed."""
 import os
 import re
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "sd"))
@@ -99,6 +106,8 @@ class Term:
                     self.y += n
                 elif f == b"C":
                     self.x = min(self.cols - 1, self.x + n)
+                elif f == b"D":
+                    self.x = max(0, self.x - n)
                 elif f == b"K":
                     del self.row(self.y)[self.x:]
                 elif f == b"J":
@@ -108,6 +117,8 @@ class Term:
                 continue
             if c == 13:
                 self.x = 0
+            elif c == 8:
+                self.x = max(0, self.x - 1)
             elif c == 10:
                 self.y += 1
                 self.row(self.y)
@@ -146,15 +157,81 @@ def main():
     sync()
     line = "echo " + "".join("%02d-abcdefg" % i for i in range(14)) + " END"
     r.tr.write(line.encode())
-    got = r.tr.read_until(b"\r\x1b[%dC" % (7 + len(line)), 30)
+    got = r.tr.read_until(line[-3:].encode(), 30)
     r.tr.write(b"\x15")
-    r.tr.read_until(b"\x1b[K\r", 20)
-    lastp = got[got.rfind(b"\rhamsh$ "):]
-    check(lastp == b"\rhamsh$ " + line.encode() + b"\x1b[K\r\x1b[%dC" % (7 + len(line)) and b"\n" not in got and b"\x1b[1A" not in got and re.search(rb"\x1b\[\d+A", got) is None,
-          "without $COLUMNS (the console): the one-row editor, byte for byte: CR, prompt, text, ESC[K, CR, ESC[nC; no line feed, no cursor-up")
+    got2 = r.tr.read_until(b"\x1b[K", 20)
+    check(got == line.encode() and got2 == b"\x1b[%dD\x1b[K" % len(line),
+          "without $COLUMNS (the console): the one-row editor: each key typed at the end echoed as itself, no line feed, no cursor-up; Ctrl-U: back to the prompt, clear (%r, %r)" % (got[-20:], got2))
+
+    # what a key costs (9): a line of 1000 characters, then keys that edit it
+    def screen_of(line, cur, cols):
+        full = "hamsh$ " + line
+        if cols is None:
+            return [full.rstrip()], (7 + cur, 0)
+        w = cols - 1
+        rows = [full[i:i + w].rstrip() for i in range(0, len(full), w)]
+        t = 7 + cur
+        return rows, (t % w, t // w)
+
+    def keycost(cols):
+        sync()
+        term = Term(cols if cols else 4000)
+        term.feed(b"hamsh$ ")
+
+        def settle(name, want, pos):
+            """Feed the terminal until it shows want with the cursor at pos: the bytes that took."""
+            n = 0
+            end = time.monotonic() + 60
+            while True:
+                have = term.text()
+                while have and have[-1] == "":
+                    have.pop()
+                if have == want and (term.x, term.y) == pos:
+                    return n, ""
+                if time.monotonic() > end:
+                    return n, "%s: %r at %r, not %r at %r" % (name, have[-1:], (term.x, term.y), want[-1:], pos)
+                r.tr._fill(0.2)
+                d, r.tr.pending = r.tr.pending, b""
+                n += len(d)
+                term.feed(d)
+
+        line = "echo " + "".join("%04d-" % i for i in range(199))
+        cur = len(line)
+        r.tr.write(line.encode())
+        n, why = settle("typing", *screen_of(line, cur, cols))
+        sent = [("type 1000", n)]
+        # (key, what it does to (line, cur))
+        steps = [("Home", b"\x01", lambda l, c: (l, 0)),
+                 ("5 x Right", b"\x1b[C" * 5, lambda l, c: (l, c + 5)),
+                 ("X at 5", b"X", lambda l, c: (l[:c] + "X" + l[c:], c + 1)),
+                 ("End", b"\x05", lambda l, c: (l, len(l))),
+                 ("500 x Left", b"\x1b[D" * 500, lambda l, c: (l, c - 500)),
+                 ("Backspace mid", b"\x7f", lambda l, c: (l[:c - 1] + l[c:], c - 1)),
+                 ("Delete mid", b"\x1b[3~", lambda l, c: (l[:c] + l[c + 1:], c)),
+                 ("Ctrl-K", b"\x0b", lambda l, c: (l[:c], c)),
+                 ("y at end", b"y", lambda l, c: (l + "y", c + 1)),
+                 ("Backspace end", b"\x7f", lambda l, c: (l[:-1], c - 1))]
+        for name, k, f in steps + [("Ctrl-U", b"\x15", lambda l, c: (l[c:], 0))]:
+            if why:
+                break
+            line, cur = f(line, cur)
+            r.tr.write(k)
+            n, why = settle(name, *screen_of(line, cur, cols))
+            # at most: the text from the change to the end, a cursor move
+            # (in rows: up, across, and a row's ESC[K CR LF each), the clear
+            rows = (len(line) + 7) // 39 + 1 if cols else 0
+            sent.append((name, n, len(line) - cur + rows * 6 + 16 if name in ("X at 5", "Backspace mid", "Delete mid") else 12 * max(1, k.count(b"\x1b") + k.count(b"\x7f"))))
+        return not why, sent, why
+
+    ok, sent, why = keycost(None)
+    print("[wrap] bytes sent, one row: %s" % sent, flush=True)
+    check(ok and sent[0][1] == 1000 and all(n <= most for _, n, most in sent[1:]), "one row: 1000 characters typed are 1000 bytes; Home, Right, a character put in, End, Left, Backspace, Delete, Ctrl-K in the line: the screen right after each, no key paints the whole line again %s" % why)
 
     W = 40
     r.sh("export COLUMNS=%d" % W)
+    ok, sent, why = keycost(W)
+    print("[wrap] bytes sent, COLUMNS=40: %s" % sent, flush=True)
+    check(ok and sent[0][1] <= 1000 + 26 * 6 and all(n <= most for _, n, most in sent[1:]), "COLUMNS=40: the same in rows of 39 (%d bytes for 1000 characters) %s" % (sent[0][1], why))
     line = "echo " + "".join("%02d-abcdefg" % i for i in range(14)) + " END"
     full = "hamsh$ " + line
     want = [full[i:i + W - 1] for i in range(0, len(full), W - 1)]
@@ -174,10 +251,10 @@ def main():
     for i, ch in enumerate(line.encode()):
         r.tr.write(bytes([ch]))
         sofar = "hamsh$ " + line[:i + 1]
-        # the repaint ends with the cursor parked: ESC [ n C, or a bare CR for column 0
+        # (2026-12-16) the key is echoed as itself; the one that fills a row
+        # is followed by CR LF ESC [ K: the cursor on a fresh row
         col = len(sofar) % (W - 1)
-        end = (b"\r\x1b[%dC" % col) if col else b"\r"
-        got = r.tr.read_until(end, 20) if col else r.tr.read_until(b"\n\x1b[K\r", 20)
+        got = r.tr.read_until(bytes([ch]), 20) if col else r.tr.read_until(b"\r\n\x1b[K", 20)
         term.feed(got)
         exp = [sofar[j:j + W - 1].rstrip() for j in range(0, len(sofar), W - 1)]
         while exp and exp[-1] == "":
@@ -250,8 +327,8 @@ def main():
     # a trailing colon after a command's argument is not a block
     scr, raw = run(b"echo Note:", W)
     scr2, raw2 = run([b"if 1:\r", b"    echo blk-ok\r"], W)
-    check(scr[:2] == ["hamsh$ echo Note:", "Note:"] and scr[2].startswith("hamsh$ echo end") and "blk-ok" in scr2 and any(l.startswith("> ") for l in scr2),
-          "`echo Note:` runs at once (no block, no \"> \" prompt) (%r); `if 1:` still opens a block, ended by a blank line (%r)" % (scr[:2], [l for l in scr2 if l][:4]))
+    check(scr[:2] == ["hamsh$ echo Note:", "Note:"] and scr[2].startswith("hamsh$") and "blk-ok" in scr2 and any(l.startswith("> ") for l in scr2),
+          "`echo Note:` runs at once (no block, no \"> \" prompt) (%r); `if 1:` still opens a block, ended by a blank line (%r)" % (scr[:4], [l for l in scr2 if l][:4]))
 
     r.end()
     return 1 if fails else 0

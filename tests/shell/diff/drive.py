@@ -116,16 +116,54 @@ def unescape(t):
     return re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), t).encode("latin-1")
 
 
+def row(l):
+    """A line as the transcript shows it.  BS and ESC [ n C and D move the
+    cursor, ESC [ K clears to the end, a character is written where the
+    cursor is, as on a terminal.  A CR (or ESC [ H, ESC [ 2J) moves to the
+    start, and the text written next replaces the whole row (a clearing
+    before it does nothing): the text after the last CR, as this always
+    took.  Until 2026-12-16 only
+    that: the line editor painted the whole line again from a CR for every
+    key; now a key sends what it changed (a character, the text after it
+    and the cursor sent back, ESC [ K)."""
+    out, x, fresh = [], 0, False
+    for m in re.finditer(r"\x1b\[([0-9;?]*)([A-Za-z])|(\x08)|(\r)|([^\x1b\x08\r])", l):
+        if m.group(3):
+            x = max(0, x - 1)
+        elif m.group(4):
+            x = 0
+            fresh = True
+        elif m.group(5) is not None:
+            if fresh:
+                out, x = [], 0          # (a move between the CR and the text: as before, the text from the row's start)
+                fresh = False
+            while len(out) < x:
+                out.append(" ")
+            if x < len(out):
+                out[x] = m.group(5)
+            else:
+                out.append(m.group(5))
+            x += 1
+        else:
+            n = int(m.group(1)) if m.group(1).isdigit() else 1
+            f = m.group(2)
+            if f == "C":
+                x += n
+            elif f == "D":
+                x = max(0, x - n)
+            elif f == "K" and not fresh:
+                del out[x:]
+            elif f == "H" or (f == "J" and m.group(1) == "2"):
+                x = 0
+                fresh = True
+    return "".join(out)
+
+
 def clean(b):
     t = b.decode("latin-1")
-    t = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", t)
     lines = []
     for l in t.replace("\r\n", "\n").split("\n"):
-        segs = [x for x in l.split("\r") if x]
-        l = segs[-1] if segs else ""
-        while "\b" in l:
-            l = re.sub(r"[^\b]?\b", "", l, count=1)
-        lines.append(l.rstrip())
+        lines.append(row(l).rstrip())
     return [l for l in lines if "echo QQQ-" not in l and "LVL[" not in l and "GGG-" not in l and '__import__("time").sleep(' not in l]
 
 
@@ -156,7 +194,9 @@ for _ in range(8):
 else:
     out.write("--- NO ANSWER FROM THE FIRST SHELL\n"); sys.exit(2)
 for _ in range(3): pump(0.1)
-pos = len(buf)
+# from the start of the prompt's line (the prompt is printed once, part of
+# it may be in the buffer already)
+pos = bytes(buf).rfind(b"\n") + 1
 limit = 20.0
 mode = ""
 k = 0

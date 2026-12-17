@@ -1192,6 +1192,16 @@ hamsh$ kill %1
 === ps | grep ptest
 hamsh$ ps | grep ptest
 --- status 1
+@ 308 | keypress with no words ends at once (it has nothing to type), so the shell's line editor gets a and q, and Ctrl-C abandons that line. Since 2026-12-16 the editor sends only what a key changes, so the transcript is the row as the terminal shows it, "hamsh$ aq^C"; before, every key painted the line again from a CR and only the "^C" after the last CR was left of it
+=== !nowait keypress
+=== !keys a
+=== !keys q\x03
+=== echo after keypress
+hamsh$ keypress
+hamsh$ aq^C
+hamsh$ echo after keypress
+after keypress
+--- status 0
 @ 309 | srv dials and mounts network 9P servers too since 2026-12-04 (srv ADDRESS NAME, srv -m ...): its usage says so. Since 2026-12-12 also -P and -k KEYLINE (the call in the clear; the server's key: docs/9p.md "Encryption between machines").
 === srv
 hamsh$ srv

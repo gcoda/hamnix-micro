@@ -13262,6 +13262,20 @@ def _ed_emit_prompt():
 ed_cols: uint64 = 0             # the terminal's columns; 0: not known, one row
 ed_row:  uint64 = 0             # the cursor's row below the line's first
 ed_rows: uint64 = 0             # the lowest row painted
+# Hamnix Micro (2026-12-16): a key repaints only what it changed.  Until
+# then every key painted the whole line again (CR, prompt, text, ESC [ K,
+# CR, ESC [ n C): a line of 1000 characters typed or pasted cost half a
+# megabyte to the terminal.  Now a character typed at the end is that
+# character, a backspace there "\b ESC[K", a character put in the middle
+# the text from it to the end and the cursor sent back, a cursor key a
+# cursor move.  For that the editor remembers where the terminal's cursor
+# is (ed_tx: its column; ed_row: its row) and how much of the line is
+# painted (ed_tend: in columns from the prompt's start).  History, Tab,
+# Ctrl-L, Ctrl-R and the heartbeat still paint the whole line, which
+# sets these again.
+ed_tx:   uint64 = 0             # the terminal cursor's column (in its row)
+ed_tend: uint64 = 0             # the painted line's end, in columns from the prompt's start
+ed_defer: uint64 = 0            # 1 + where an unfinished UTF-8 character starts (not painted yet); 0 none
 
 
 def _ed_csi_n(n: uint64, final: uint8):
@@ -13276,6 +13290,9 @@ def _ed_width():
     ed_cols = 0
     ed_row = 0
     ed_rows = 0
+    ed_tx = ed_prompt_len
+    ed_tend = ed_prompt_len
+    ed_defer = 0
     c: Ptr[uint8] = env_get(cast[Ptr[uint8]]("COLUMNS"))
     wb: Array[16, uint8]
     if cast[uint64](c) == 0:
@@ -13403,6 +13420,9 @@ def _ed_redraw_rows():
     _ed_putc(13)
     if t % wd > 0:
         _ed_csi_n(t % wd, 67)
+    ed_tx = t % wd
+    ed_tend = ed_prompt_len + _ed_chars(0, ed_len)
+    ed_defer = 0
 
 
 def _ed_to_end():
@@ -13443,15 +13463,120 @@ def _ed_redraw():
     if ed_len > 0:
         sh_out(1, &ed_buf[0], ed_len)
     _ed_esc(cast[Ptr[uint8]]("\x1b[K"))   # clear to end of line
-    # Park the cursor: CR back to column 0, then forward by the prompt
-    # width plus the in-line cursor offset.
-    _ed_putc(13)
-    target: uint64 = ed_prompt_len + _ed_chars(0, ed_cur)
-    if target > 0:
-        # ESC[<n>C — cursor forward n columns.
-        _ed_esc(cast[Ptr[uint8]]("\x1b["))
-        write_cstr1(render_int(cast[int64](target)))
-        _ed_putc(67)                      # 'C'
+    # Park the cursor: back from the text's end over what follows the
+    # cursor (2026-12-16; it was CR and forward over the prompt and the
+    # text before the cursor)
+    ed_tend = ed_prompt_len + _ed_chars(0, ed_len)
+    ed_tx = ed_tend
+    _ed_move(0, ed_prompt_len + _ed_chars(0, ed_cur))
+    ed_defer = 0
+
+
+def _ed_move(trow: uint64, tcol: uint64):
+    # the terminal's cursor from (ed_row, ed_tx) to (trow, tcol), relative
+    if trow < ed_row:
+        _ed_csi_n(ed_row - trow, 65)
+    elif trow > ed_row:
+        _ed_csi_n(trow - ed_row, 66)
+    if tcol == 0 and ed_tx > 0:
+        _ed_putc(13)
+    elif tcol + 1 == ed_tx:
+        _ed_putc(8)
+    elif tcol < ed_tx:
+        _ed_csi_n(ed_tx - tcol, 68)
+    elif tcol > ed_tx:
+        _ed_csi_n(tcol - ed_tx, 67)
+    ed_row = trow
+    ed_tx = tcol
+
+
+def _ed_show(p: uint64):
+    # After a key: the buffer is as it was before byte p (p = ed_len: only
+    # the cursor moved), the terminal shows the line as it was painted.
+    # Paint from p to the end, clear what is left of the old line, put the
+    # cursor at ed_cur.  The rows of a line longer than the terminal is
+    # wide are those of _ed_redraw_rows, column for column.
+    if ed_local_echo == 0:
+        return
+    if ed_defer != 0 and ed_defer - 1 < p:
+        p = ed_defer - 1
+    ed_defer = 0
+    while p > 0 and p < ed_len and (ed_buf[p] & 0xC0) == 0x80:
+        p = p - 1                         # from the start of a character
+    wd: uint64 = 0x40000000               # one row: no width
+    if ed_cols != 0:
+        wd = ed_cols - 1
+    tp: uint64 = ed_prompt_len + _ed_chars(0, p)
+    tend: uint64 = tp + _ed_chars(p, ed_len)
+    if ed_cols != 0 and tp % wd == 0 and tp / wd > ed_rows:
+        _ed_redraw_rows()                 # the change starts on a row not painted
+        return
+    if p < ed_len or tend < ed_tend:
+        _ed_move(tp / wd, tp % wd)
+    # the text from p on, in rows of wd columns
+    col: uint64 = ed_tx
+    row: uint64 = ed_row
+    i: uint64 = p
+    while i < ed_len:
+        if col >= wd:
+            _ed_esc(cast[Ptr[uint8]]("\x1b[K\r\n"))
+            col = 0
+            row = row + 1
+        n: uint64 = 0
+        k: uint64 = 0
+        while i + n < ed_len and (k < wd - col or (ed_buf[i + n] & 0xC0) == 0x80):
+            if (ed_buf[i + n] & 0xC0) != 0x80:
+                k = k + 1
+            n = n + 1
+        sh_out(1, &ed_buf[i], n)
+        i = i + n
+        col = col + k
+    if tend < ed_tend:
+        if ed_rows > row:
+            _ed_esc(cast[Ptr[uint8]]("\x1b[J"))   # the line got shorter by a row or more
+            ed_rows = row
+        else:
+            _ed_esc(cast[Ptr[uint8]]("\x1b[K"))
+    elif row > ed_rows:
+        ed_rows = row
+    ed_tend = tend
+    ed_row = row
+    ed_tx = col
+    t: uint64 = ed_prompt_len + _ed_chars(0, ed_cur)
+    if t / wd > ed_rows:
+        # the cursor after a text that fills its last row: on a fresh row
+        _ed_move(ed_rows, ed_tx)
+        _ed_esc(cast[Ptr[uint8]]("\r\n\x1b[K"))
+        ed_rows = ed_rows + 1
+        ed_row = ed_rows
+        ed_tx = 0
+    _ed_move(t / wd, t % wd)
+
+
+def _ed_insert_key(c: uint8):
+    # a byte typed: put in at the cursor and shown; the first bytes of a
+    # UTF-8 character wait for its last one (painted whole then)
+    p: uint64 = ed_cur
+    _ed_insert_at_cursor(c)
+    if ed_cur == p:
+        return                            # the line is full (ed_truncated)
+    if c >= 0x80:
+        l: uint64 = p
+        while l > 0 and (ed_buf[l] & 0xC0) == 0x80:
+            l = l - 1
+        need: uint64 = 1
+        b: uint8 = ed_buf[l]
+        if (b & 0xE0) == 0xC0:
+            need = 2
+        elif (b & 0xF0) == 0xE0:
+            need = 3
+        elif (b & 0xF8) == 0xF0:
+            need = 4
+        if ed_cur - l < need and ed_local_echo != 0:
+            if ed_defer == 0 or ed_defer - 1 > l:
+                ed_defer = l + 1
+            return
+    _ed_show(p)
 
 
 # Escape-parser state. 0 = ground, 1 = saw ESC, 2 = saw ESC[ (CSI),
@@ -13656,6 +13781,12 @@ def ed_readline() -> int64:
         if _diag_fd2_is_bridged() == 0 and sub_shell == 0:
             sh_out(2, cast[Ptr[uint8]]("[hamsh:stage-08] ed-readline-first\n"),
                       cstr_len(cast[Ptr[uint8]]("[hamsh:stage-08] ed-readline-first\n")))
+            # the marker took the prompt's line: the prompt again, below
+            # it, where the keys are painted (2026-12-16: the editor paints
+            # only what a key changes, from where it left the cursor)
+            if ed_local_echo != 0:
+                _ed_putc(13)
+                _ed_emit_prompt()
     ed_len = 0
     ed_cur = 0
     ed_truncated = 0
@@ -13706,13 +13837,13 @@ def ed_readline() -> int64:
                 ed_esc_state = 0
                 if c == 98:
                     ed_cur = _ed_word_left()
-                    _ed_redraw()
+                    _ed_show(ed_len)
                 elif c == 102:
                     ed_cur = _ed_word_right()
-                    _ed_redraw()
+                    _ed_show(ed_len)
                 elif c == 100:
                     _ed_delete_range(ed_cur, _ed_word_right())
-                    _ed_redraw()
+                    _ed_show(ed_cur)
                 elif c == 127 or c == 8:
                     _ed_kill_word_back()
             continue
@@ -13736,14 +13867,14 @@ def ed_readline() -> int64:
                     ed_cur = _ed_word_left()
                 else:
                     ed_cur = _ed_left()
-                _ed_redraw()
+                _ed_show(ed_len)
                 continue
             if c == 67:                       # 'C' — Right
                 if ed_esc_mod != 0:
                     ed_cur = _ed_word_right()
                 else:
                     ed_cur = _ed_right()
-                _ed_redraw()
+                _ed_show(ed_len)
                 continue
             if c == 65:                       # 'A' — Up (older)
                 _ed_hist_prev()
@@ -13753,23 +13884,23 @@ def ed_readline() -> int64:
                 continue
             if c == 72:                       # 'H' — Home
                 ed_cur = 0
-                _ed_redraw()
+                _ed_show(ed_len)
                 continue
             if c == 70:                       # 'F' — End
                 ed_cur = ed_len
-                _ed_redraw()
+                _ed_show(ed_len)
                 continue
             if c == 126:                      # '~' — terminated param key
                 if ed_esc_param == 3:         # ESC[3~ — Delete
                     if ed_cur < ed_len:
                         _ed_delete_range(ed_cur, _ed_right())
-                        _ed_redraw()
+                        _ed_show(ed_cur)
                 elif ed_esc_param == 1 or ed_esc_param == 7:   # Home
                     ed_cur = 0
-                    _ed_redraw()
+                    _ed_show(ed_len)
                 elif ed_esc_param == 4 or ed_esc_param == 8:   # End
                     ed_cur = ed_len
-                    _ed_redraw()
+                    _ed_show(ed_len)
                 continue
             # Any other final byte: unrecognised CSI — ignore.
             continue
@@ -13779,10 +13910,10 @@ def ed_readline() -> int64:
             ed_esc_state = 0
             if c == 72:                       # Home
                 ed_cur = 0
-                _ed_redraw()
+                _ed_show(ed_len)
             elif c == 70:                     # End
                 ed_cur = ed_len
-                _ed_redraw()
+                _ed_show(ed_len)
             continue
 
         # --- ground state ---------------------------------------------
@@ -13822,20 +13953,20 @@ def ed_readline() -> int64:
                 bs: uint64 = _ed_left()
                 _ed_delete_range(bs, ed_cur)
                 ed_cur = bs
-                _ed_redraw()
+                _ed_show(bs)
             continue
         if c == 4:                            # Ctrl-D — delete under the cursor (the line is not empty)
             if ed_cur < ed_len:
                 _ed_delete_range(ed_cur, _ed_right())
-                _ed_redraw()
+                _ed_show(ed_cur)
             continue
         if c == 2:                            # Ctrl-B — left
             ed_cur = _ed_left()
-            _ed_redraw()
+            _ed_show(ed_len)
             continue
         if c == 6:                            # Ctrl-F — right
             ed_cur = _ed_right()
-            _ed_redraw()
+            _ed_show(ed_len)
             continue
         if c == 16:                           # Ctrl-P — as Up
             _ed_hist_prev()
@@ -13848,11 +13979,11 @@ def ed_readline() -> int64:
             continue
         if c == 1:                            # Ctrl-A — Home
             ed_cur = 0
-            _ed_redraw()
+            _ed_show(ed_len)
             continue
         if c == 5:                            # Ctrl-E — End
             ed_cur = ed_len
-            _ed_redraw()
+            _ed_show(ed_len)
             continue
         if c == 21:                           # Ctrl-U — kill to line start
             _ed_kill_to_start()
@@ -13894,8 +14025,7 @@ def ed_readline() -> int64:
             # Other control bytes are not editing keys — ignore.
             continue
         # Printable byte: insert at the cursor.
-        _ed_insert_at_cursor(c)
-        _ed_redraw()
+        _ed_insert_key(c)
 
 
 def _ed_insert_at_cursor(c: uint8):
@@ -13949,7 +14079,7 @@ def _ed_kill_to_start():
         return
     _ed_delete_range(0, ed_cur)
     ed_cur = 0
-    _ed_redraw()
+    _ed_show(0)
 
 
 def _ed_kill_to_end():
@@ -13957,7 +14087,7 @@ def _ed_kill_to_end():
     if ed_cur >= ed_len:
         return
     _ed_delete_range(ed_cur, ed_len)
-    _ed_redraw()
+    _ed_show(ed_cur)
 
 
 def _ed_kill_word_back():
@@ -13973,7 +14103,7 @@ def _ed_kill_word_back():
         j = j - 1
     _ed_delete_range(j, ed_cur)
     ed_cur = j
-    _ed_redraw()
+    _ed_show(j)
 
 
 def _ed_clear_screen():

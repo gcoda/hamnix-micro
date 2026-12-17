@@ -1820,7 +1820,25 @@ OpenSSH.
 
 ### 8.6b A long line at the prompt
 
-The shell's line editor repaints the line being typed after every key:
+**What a key sends** (2026-12-16, emulator only). The line editor sends
+the terminal only what a key changed: a character typed at the end is that
+character; Backspace there is BS and "clear to the end of the row"; a
+character put in (or taken out) in the middle is the text from there to
+the end, the clearing if the line got shorter, and the cursor moved back
+(`ESC [ n D`, or BS for one column); Left, Right, Home and End are a
+cursor move. It remembers for that where the terminal's cursor is and how
+much of the line is painted. History (Up, Down), Tab, Ctrl-L, Ctrl-R and a
+heartbeat line still paint the whole line, as before. Until then every key
+painted the whole line again (CR, the prompt, the text, "clear to the
+end", CR, forward to the cursor): a line of 1,000 characters typed or
+pasted at the QEMU board's console cost 518,403 bytes, now 1,000; in rows
+of 39 (below) 596,778, now 1,150; a character put in at the start of that
+line 1,002 bytes, a cursor key 1 to 10 (`tests/shell/linewrap_check.py`
+measures each). What another program prints while a line is being typed
+(a job in the background) is no longer painted over by the next key: the
+line is where it was, as in bash; Ctrl-L paints it again.
+
+The editor painted the whole line after every key:
 CR, the prompt, the text, "clear to the end of the row". That is right
 while the line fits in one row of the terminal; beyond it the text wraps,
 CR goes to the start of the last row, and the line is painted again from
@@ -1840,9 +1858,10 @@ width is:
   rows of 79.
 * else not known (the QEMU boards, whose console is a PC terminal of any
   width, though they emulate a panel; a shell over ssh or cpu): the
-  one-row editor as it always was, byte for byte, and a line that reaches
-  the terminal's right edge is painted on a new row for every key until
-  `export COLUMNS=...` says the width. (Not guessed as 80 there: the
+  one-row editor, and a line that reaches the terminal's right edge goes
+  on as the terminal wraps it (until 2026-12-16 it was painted on a new
+  row for every key) while keys that move back over a row's start may not
+  find it, until `export COLUMNS=...` says the width. (Not guessed as 80 there: the
   recorded sessions of the tests type lines longer than that at the QEMU
   boards and compare what comes back.)
 
