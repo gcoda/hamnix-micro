@@ -452,7 +452,25 @@ try:
         o += 2
         nops = struct.unpack_from("<I", di, o)[0]
         opsl = struct.unpack_from("<%dH" % nops, di, o + 4)
+        o += 4 + 2 * nops
+        evl = struct.unpack_from("<%dH" % struct.unpack_from("<I", di, o)[0], di, o + 4)
     check(ok and "microsoft.com" in ext and 0x1009 in opsl and 0x100D in opsl, "mtp: GetDeviceInfo: Microsoft's extension, %d operations" % (nops if ok else -1))
+    check(ok and sorted(evl) == [0x4002, 0x4003, 0x400A], "mtp: GetDeviceInfo: the events ObjectAdded, ObjectRemoved, StoreFull (%s)" % (" ".join("%04x" % e for e in evl) if ok else None))
+    # the events: mtpd writes them to /dev/usb/mtpevent, the kernel sends
+    # them on the interface's interrupt endpoint (16 bytes, then an empty
+    # packet: a host reads them into a larger buffer)
+    mif = [f for f in ifs if f[2] == 6][0]
+    mev = [e & 7 for e, t in mif[5] if t == 3 and e & 0x80][0]
+    E = Host(mev, 0)
+    nev = [0]
+
+    def events(n, timeout=10):
+        d = E.read(16 * n, timeout)
+        nev[0] += len(d) // 16
+        return [struct.unpack_from("<IHHII", d, 16 * k) for k in range(len(d) // 16)]
+
+    def is_ev(e, code, p):
+        return e[0] == 16 and e[1] == 4 and e[2] == code and e[4] == p
     _, code, _ = mtp(M, 0x1002, (1,))
     check(code == 0x2001, "mtp: OpenSession")
     sids, code, _ = mtp(M, 0x1004)
@@ -500,6 +518,8 @@ try:
     t = uart.sh("ls /tmp/many | wc -l")
     check(code == 0x2001 and code3 == 0x2001 and n3 == 499 and many.get("f250.txt", (0,))[0] not in list(struct.unpack_from("<%dI" % max(n3, 0), hd3, 4)) and t is not None and re.search(r"^\s*499\s*$", t, re.M) is not None,
           "mtp: DeleteObject of one of the 500: 499 left on the device and in the folder's handles")
+    ev = events(1)
+    check(len(ev) == 1 and is_ev(ev[0], 0x4003, many.get("f250.txt", (0,))[0]), "mtp: ... and the event ObjectRemoved with its handle (%s)" % ev)
     body = b"sent over MTP\n" * 20
     info = struct.pack("<IHHIHIIIIIIIHII", 0x10001, 0x3000, 0, len(body), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) + mtp_pstr("frompc.txt") + b"\0\0\0"
     _, code, prm = mtp(M, 0x100C, (0x10001, 0xFFFFFFFF), info)
@@ -512,6 +532,17 @@ try:
     _, code, _ = mtp(M, 0x100B, (newh,))
     t = uart.sh("ls /tmp")
     check(code == 0x2001 and t is not None and "frompc.txt" not in t, "mtp: DeleteObject: gone from /tmp")
+    ev = events(2)
+    check(len(ev) == 2 and is_ev(ev[0], 0x4002, newh) and is_ev(ev[1], 0x4003, newh) and ev[0][3] != ev[1][3],
+          "mtp: events: ObjectAdded when its data was in, ObjectRemoved when it was deleted, each with its transaction (%s)" % ev)
+    info = struct.pack("<IHHIHIIIIIIIHII", 0x10001, 0x3001, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0) + mtp_pstr("pcdir") + b"\0\0\0"
+    _, code, prm = mtp(M, 0x100C, (0x10001, 0xFFFFFFFF), info)
+    dh = prm[2] if len(prm) >= 3 else 0
+    ev = events(1)
+    _, code2, _ = mtp(M, 0x100B, (dh,))
+    ev += events(1)
+    check(code == 0x2001 and code2 == 0x2001 and len(ev) == 2 and is_ev(ev[0], 0x4002, dh) and is_ev(ev[1], 0x4003, dh),
+          "mtp: a folder made by the PC: ObjectAdded at once, ObjectRemoved when deleted (%s)" % ev)
     # names from the PC up to what the file system takes, never cut (until
     # 2026-12-17 mtpd cut them to 63 characters): 243 in /tmp (a path of
     # 248 bytes: the system's paths are 255 bytes, a few less under a mount
@@ -551,6 +582,9 @@ try:
     d1, _, _ = send_obj(nh, n64)
     e1, _, _ = send_obj(nh, "D" * 64, fmt=0x3001)
     t2 = uart.sh("ls /n/flash ; cat /n/flash/" + n63)
+    ev = events(3)
+    check(len(ev) == 3 and is_ev(ev[0], 0x4002, lh) and is_ev(ev[1], 0x4003, lh) and ev[2][2] == 0x4002,
+          "mtp: events for the long names: the 243 made and deleted, the 63 made; none for those refused (%s)" % ev)
     ok = (t is not None and "norfs" in t and nh != 0 and c1 == 0x2001 and c2 == 0x2001 and d1 == 0xA806 and e1 == 0xA806 and t2 is not None
           and ("\n" + n63 + "\n") in t2 and "\n63\n" in t2 and "NNNNNNNN" not in t2 and "DDDDDDDD" not in t2)
     check(ok, "mtp: on norfs (bound at /tmp/nor): a name of 63 characters made whole; 64, a file and a folder: refused, Invalid_Dataset (0x%04x 0x%04x), nothing made%s"
@@ -571,6 +605,13 @@ try:
     fmax = meminfo("FileMax")
     room = fmax
     bigfile = True
+    # the object's ObjectInfo first, while /tmp has room for mtpd's record
+    # of it in its index there and for the (empty) file: since 2026-12-17
+    # SendObjectInfo makes the file; with /tmp full it would be refused
+    # there (Store_Full too, but not the case under test), or not, as the
+    # index's last page has room
+    info = struct.pack("<IHHIHIIIIIIIHII", 0x10001, 0x3000, 0, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) + mtp_pstr("toobig.bin") + b"\0\0\0"
+    _, code, prm = mtp(M, 0x100C, (0x10001, 0xFFFFFFFF), info)
     if fmax > 128 * 1024:
         t = uart.sh("cat /bin/hamsh > /tmp/fill0 ; wc -c /tmp/fill0 ; wc -c /bin/hamsh")
         sz = [int(x) for x in re.findall(r"^\s*(\d+)\s", t or "", re.M)]
@@ -583,8 +624,6 @@ try:
                 break
         room = 0
     big = bytes(range(256)) * ((room + 16384) // 256)
-    info = struct.pack("<IHHIHIIIIIIIHII", 0x10001, 0x3000, 0, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) + mtp_pstr("toobig.bin") + b"\0\0\0"
-    _, code, prm = mtp(M, 0x100C, (0x10001, 0xFFFFFFFF), info)
     t0 = time.monotonic()
     mtid[0] += 1
     M.send(struct.pack("<IHHI", 12, 1, 0x100D, mtid[0]))
@@ -599,6 +638,11 @@ try:
     check(code == 0x2001 and code2 == 0x200C and t is not None and "toobig.bin" not in t and bigfile,
           "mtp: SendObject of %d bytes, more than /tmp can take (FileMax %d kB, %d kB left): Store_Full (0x%04x), no truncated file left%s (%.0f s)"
           % (len(big), fmax // 1024, room // 1024, code2 or 0, "" if fmax <= 128 * 1024 else "; a copy of /bin/hamsh (more than 256 KB) was whole" if bigfile else "; a copy of /bin/hamsh (more than 256 KB) was CUT", time.monotonic() - t0))
+    ev = events(2)
+    check(len(ev) == 2 and is_ev(ev[0], 0x4003, prm[2] if len(prm) >= 3 else -1) and is_ev(ev[1], 0x400A, 0x10001),
+          "mtp: ... and the events ObjectRemoved (the object SendObjectInfo made) and StoreFull (%s)" % ev)
+    z = num("sysbus.usbd ZlpIn %d" % mev)
+    check(z == nev[0], "mtp: each of the %d events (16 bytes, a whole packet) ended by an empty packet (%d)" % (nev[0], z))
     st = ctl(0xA1, 0x67, 0, [f[0] for f in ifs if f[2] == 6][0], 4)
     check(st == b"\x04\x00\x01\x20", "mtp: GET_DEVICE_STATUS: OK (%r)" % st)
     # ---- net ----

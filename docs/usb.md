@@ -115,7 +115,7 @@ drops).
 |--|--|--|
 | serial, 9p | CDC communications (ACM: line coding, control line state), CDC data | interrupt IN 8 bytes (never used), bulk OUT and IN 64 |
 | drive | mass storage, SCSI, bulk-only | bulk IN and OUT 64 |
-| mtp | still image, PIMA 15740 (6/1/1), string "MTP" | bulk IN and OUT 64, interrupt IN 16 (events: none sent) |
+| mtp | still image, PIMA 15740 (6/1/1), string "MTP" | bulk IN and OUT 64, interrupt IN 16 (events: `/dev/usb/mtpevent`) |
 | net | CDC communications (NCM 1.0: header, union, Ethernet networking with the MAC string and 1514-byte segments, NCM), CDC data with alternate settings 0 (no endpoints) and 1 | interrupt IN 16, bulk IN and OUT 64 |
 | ecm | the same with ECM (subclass 6, no NCM descriptor) | the same |
 
@@ -435,9 +435,23 @@ at file level, while the device goes on using them (unlike `drive`).
   system, hmfs and FAT) or a path of more than 255 bytes is refused with
   Invalid_Dataset (0xA806) and nothing is made. A name of 255 bytes on
   the device is shown to the PC as its first 254. `mtpd` on the Teensy:
-  11.4 KB of code and 3.7 KB of static data (9.3 KB and 6.0 KB with the
-  table). No events (a file the
-  device makes appears when the PC lists the folder again), no
+  11.6 KB of code and 3.7 KB of static data (9.3 KB and 6.0 KB with the
+  table).
+* Events (since 2026-12-17, emulator only): ObjectAdded when a file the
+  PC sent has its data in (a folder: when it is made), ObjectRemoved when
+  the PC deleted one, or when a SendObject was refused and the object
+  its SendObjectInfo made went again, and StoreFull when the storage
+  had no room. So a PC's other windows and programs on the same device
+  see the change. `mtpd` writes each event (16 bytes: an MTP event
+  container with one parameter, the transaction of the operation) to
+  `/dev/usb/mtpevent`; the kernel queues up to 4 and sends them on the
+  function's interrupt endpoint as the host polls, each followed by an
+  empty packet (it is a whole packet of 16, and libmtp reads events into
+  24 bytes); a write never waits for the host: with 4 waiting (a host
+  that reads no events) it fails with EAGAIN and that event is dropped.
+  Not sent: events for what the device itself changes (a file made in
+  the shell appears when the PC lists the folder again). Teensy: the kernel
+  about 1 KB of code and 72 bytes of data, `mtpd` 0.4 KB of code. No
   thumbnails, no renames, no dates; free space is a fixed guess (1 MiB of
   2 MiB: the system has no statfs).
 
@@ -969,7 +983,8 @@ alone (nothing installs it).
 * **MS OS descriptors** (the 0xEE string, BOS/MS OS 2.0 compatible ids):
   none. Windows binds MTP and NCM by class; if a Windows version needs a
   compatible id for NCM in a composite device, that is where to add it.
-* **MTP events, renames, dates, thumbnails**; free space is a guess.
+* **MTP events for the device's own changes, renames, dates,
+  thumbnails**; free space is a guess.
 * **A stall for programs**: usbdisk pads instead (allowed by BOT).
 * **Kernel room**: the Feather's kernel code must stay below the `/bin`
   window at 0x60000 (an MPU sub-region boundary); 4.6 KB are left. The
