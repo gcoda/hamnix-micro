@@ -644,7 +644,11 @@ with the place; the book opened there.)
   skip: `small N` in the resume file sets it, 5 to 60 s), across chapter
   and file boundaries (the book is one timeline); previous chapter (its
   start, or the one before within 3 s of it) and next; the chapter list
-  (tap one to play it); the volume. Keys: space, left/right (30 s), `,`
+  (tap one, or Enter, to play it from its start; play on a book less than
+  0.5 s from its end starts it again from the beginning, but a chapter
+  chosen in the list plays even then: its tail, and the book ends as
+  usual. Until 2026-12-17, emulator only, a last chapter that short,
+  chosen in the list, started the book again); the volume. Keys: space, left/right (30 s), `,`
   and `.` (the small skip), `[` and `]` (chapters), `s` sleep, `c` the
   list, `x` speed, `+`/`-`, Esc back.
 - **The sleep timer**: off, 15, 30, 45, 60 minutes, end of chapter (tap to

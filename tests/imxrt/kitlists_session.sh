@@ -82,12 +82,12 @@ sh 'sleep 1'
 frame li-many-list
 for k in 1 2 3; do touch_ swipe 160 440 160 120 4 20; sh 'sleep 1'; done
 frame li-many-fling
-keys down 498                           # to the 499th (the list opened at the first)
+keys down 499                           # to the 500th, the last (the list opened at the first)
 sh 'sleep 1'
 frame li-many-end
-key enter                               # it plays (0.05 s), then the 500th, and the book is finished
-                                        # (Enter on the 500th itself would start the book again: its
-                                        # end was less than 0.5 s away)
+key enter                               # it plays (0.05 s) and the book is finished (until
+                                        # 2026-12-17 Enter on it started the book again: its end
+                                        # was less than 0.5 s away; the test took the 499th)
 sh 'sleep 2'
 frame li-many-500
 touch_ tap 52 359                       # -10 s: back across 199 files

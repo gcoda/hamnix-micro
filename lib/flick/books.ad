@@ -1389,6 +1389,18 @@ def bk_play():
     bk_save()
 
 
+# A chapter chosen in the list, the book not playing: it plays from the
+# chapter's start, even when that is less than 0.5 s from the book's end
+# (bk_play would take that for a finished book and start it again: until
+# 2026-12-17, Enter on a short last chapter did); its tail plays and the
+# book ends as a book does.
+def _play_chosen():
+    if bk_cur < 0:
+        return
+    _start_at(bk_file, bk_pos)
+    bk_save()
+
+
 # Pause: the device holds the queue (play waits); the place is saved.
 def bk_pause():
     if bk_state != 1:
@@ -2037,7 +2049,7 @@ def bk_tap(x: int32, y: int32) -> uint32:
                 ch_shown = c
                 bk_chapter(cast[uint32](c))
                 if bk_state == 0:
-                    bk_play()
+                    _play_chosen()
                 bk_view = 1
                 return 1
         return 0
@@ -2103,7 +2115,7 @@ def bk_key(c: uint32) -> uint32:
         if c == 13 or c == 10:
             bk_chapter(cast[uint32](ch_sel))
             if bk_state == 0:
-                bk_play()
+                _play_chosen()
             bk_view = 1
             return 1
         if c == 27 or c == 8 or c == 127:

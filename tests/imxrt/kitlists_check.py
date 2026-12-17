@@ -157,11 +157,11 @@ def main(fdir, font, shell):
     f = need('li-many-end')
     if f:
         got = run(f, 24, 9, 80, 480, 40, r'(\d+)  \d{3}')
-        check(got[-4:] == [496, 497, 498, 499] and find(f, 24, '499  499', TXT, 446, 460), f'Audiobooks: the down key 498 times: the 499th, the last row ({got})')
+        check(got[-4:] == [497, 498, 499, 500] and find(f, 24, '500  500', TXT, 446, 460), f'Audiobooks: the down key 499 times: the 500th, the last row ({got})')
     f = need('li-many-500')
     if f:
         check(title(f, 'Many') and state(f, 'Chapter 500 of 500') and not find(f, 58, 'Chapter 500 of 500  Playing', DIM, 44, 58),
-              'Audiobooks: Enter: the 499th plays, then the 500th, and the book is finished')
+              'Audiobooks: Enter on the 500th, 0.05 s long: it plays and the book is finished (it started the book again)')
     f = need('li-many-back')
     if f:
         check(state(f, 'Chapter 301 of 500'), 'Audiobooks: -10 s from the end of the 500th (0.05 s each): back across 199 files, to the 301st')
