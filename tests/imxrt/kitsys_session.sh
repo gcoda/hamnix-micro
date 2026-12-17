@@ -456,21 +456,24 @@ sh 'sleep 1'
 touch_ swipe 160 476 160 200            # home
 touch_ tap 160 172                      # Music
 # Music's file chosen with the keys and the device read on one line, as
-# soon as it says "playing" at 44100 Hz (the book is 8000), looked at
-# every 0.1 s of the guest's time for 3 s.  Up ten times (the first row,
-# from wherever the selection was), down six: sine-marker (44100 Hz, 1.1
-# s), Enter.  Until 2026-12-16 this was a tap at (160, 334), the list's
-# first row in view, and which file that was depended on where the list
-# stood when Music was opened again: its scroll is kept from before and
-# the chosen row (the file that played last) brought into view by as
-# little as it takes (lib/flick/scroll.ad sl_show), so the row under the
-# finger came from the list's history: sine-marker in most runs, bad-24bit
-# in one gate (refused; high-96k and low-8bit after it, never 44100: "off"
-# when read), low-8bit in another (2026-12-16, both).  Music's sound starts
-# 0.5 to 0.7 s after the key -- the book's play ended, Music's started, the
-# output stopped at the book's 8000 Hz with its ramp down (0.3 s at that
-# rate) and started at 44100.
-sh 'echo key up up up up up up up up up up down down down down down down enter > /dev/model/cardkb ; for i in range(30): { sleep 0.1 ; t = open("/dev/audioctl").read() ; if "state playing" in t and "rate 44100" in t: { break } } ; echo books-6; cat /dev/audioctl'
+# soon as its title is no longer the book's ("10 End": /dev/audioctl's own
+# title line is the stream that has the sound; sine-marker, or the file
+# after it should the book take longer than its 1.1 s to give the sound
+# up), looked at every 0.1 s of the guest's time
+# for 3 s.  Up ten times (the first row, from wherever the selection was),
+# down six: sine-marker (44100 Hz, 1.1 s), Enter.  Until 2026-12-16 this
+# was a tap at (160, 334), the list's first row in view, and which file
+# that was depended on where the list stood when Music was opened again:
+# its scroll is kept from before and the chosen row (the file that played
+# last) brought into view by as little as it takes (lib/flick/scroll.ad
+# sl_show), so the row under the finger came from the list's history:
+# sine-marker in most runs, bad-24bit in one gate (refused; high-96k and
+# low-8bit after it, never 44100: "off" when read), low-8bit in another
+# (2026-12-16, both).  And the reading waited for the output to run at
+# 44100 Hz, which it does from Music's first block while the book's stream,
+# not yet paused by Audiobooks, still plays (resampled) and is the title:
+# "10 End, playing" (gate2, 2026-12-16, the first run with the keys).
+sh 'echo key up up up up up up up up up up down down down down down down enter > /dev/model/cardkb ; for i in range(30): { sleep 0.1 ; t = open("/dev/audioctl").read() ; if "state playing" in t and "\ntitle 10 End\n" not in t: { break } } ; echo books-6; cat /dev/audioctl'
 touch_ swipe 160 476 160 200            # home
 touch_ tap 266 172                      # Audiobooks (open: to the front)
 frame books-yielded
