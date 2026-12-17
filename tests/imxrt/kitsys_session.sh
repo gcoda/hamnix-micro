@@ -401,14 +401,10 @@ seg notify
 # next again: adpcm (1 s); 5 s later adpcm has ended, bad-24bit was
 # skipped, and the rest play on (high-96k, low-8bit, sine-marker: 5.9 s)
 # Music is closed on the same line, once the last file, sine-marker, plays
-# (asked every 0.1 s of the guest's time, 3 s at most): which file plays
-# when it closes decides where its list stands when it is opened again
-# below (the file playing is brought into view), so which row the tap at
-# (160, 334) for books-6 finds.  With the close typed as a command of its
-# own, the host's time between the two chose the file: on a loaded PC it
-# was high-96k, the row tapped low-8bit (8000 Hz: never "rate 44100", it
-# ended, books-6 "low-8bit, off"; gate of 2026-12-16).  Closed at 2.5 s
-# instead (adpcm), the row tapped was "A long tone": the row moves with it.
+# (asked every 0.1 s of the guest's time, 3 s at most), so that the file
+# that played last is the same in every run.  (It was meant to decide
+# which row the tap for books-6 below found; it did not decide it alone,
+# and books-6 now chooses its file with the keys.)
 tapsh 246 228 "sleep 5; echo music-6; cat /dev/audioctl; for i in range(30): { if \"title sine-marker\" in open(\"/dev/audioctl\").read(): { break } ; sleep 0.1 } ; echo swipe 160 2 160 200 > /dev/model/touch; sleep $SETTLE"
 sh 'sleep 1'
 sh 'echo music-7; cat /dev/audioctl'
@@ -459,18 +455,22 @@ touch_ tap 160 288
 sh 'sleep 1'
 touch_ swipe 160 476 160 200            # home
 touch_ tap 160 172                      # Music
-# (the row tapped and the device read on one line, as soon as it says
-# "playing" at 44100 Hz (the book is 8000), looked at every 0.1 s of the
-# guest's time for 3 s: the row is
-# the one Music's close above left in view (sine-marker, 44100 Hz; until
-# 2026-12-16 the comment said "adpcm", one second long), and Music's sound starts 0.5 to 0.7 s after the
-# tap -- the book's play ended, Music's started, the output stopped at the
-# book's 8000 Hz with its ramp down (0.3 s at that rate) and started at
-# 44100.  Until 2026-12-16 the reading came a second and two typed commands
-# after the tap, and found it playing only because the emulated output took
-# 0.5 s to stop: the model's bit clock stood still during the ramp down,
-# tests/imxrt/kitsys/devices.ad _k_stop)
-tapsh 160 334 'for i in range(30): { sleep 0.1 ; t = open("/dev/audioctl").read() ; if "state playing" in t and "rate 44100" in t: { break } } ; echo books-6; cat /dev/audioctl'
+# Music's file chosen with the keys and the device read on one line, as
+# soon as it says "playing" at 44100 Hz (the book is 8000), looked at
+# every 0.1 s of the guest's time for 3 s.  Up ten times (the first row,
+# from wherever the selection was), down six: sine-marker (44100 Hz, 1.1
+# s), Enter.  Until 2026-12-16 this was a tap at (160, 334), the list's
+# first row in view, and which file that was depended on where the list
+# stood when Music was opened again: its scroll is kept from before and
+# the chosen row (the file that played last) brought into view by as
+# little as it takes (lib/flick/scroll.ad sl_show), so the row under the
+# finger came from the list's history: sine-marker in most runs, bad-24bit
+# in one gate (refused; high-96k and low-8bit after it, never 44100: "off"
+# when read), low-8bit in another (2026-12-16, both).  Music's sound starts
+# 0.5 to 0.7 s after the key -- the book's play ended, Music's started, the
+# output stopped at the book's 8000 Hz with its ramp down (0.3 s at that
+# rate) and started at 44100.
+sh 'echo key up up up up up up up up up up down down down down down down enter > /dev/model/cardkb ; for i in range(30): { sleep 0.1 ; t = open("/dev/audioctl").read() ; if "state playing" in t and "rate 44100" in t: { break } } ; echo books-6; cat /dev/audioctl'
 touch_ swipe 160 476 160 200            # home
 touch_ tap 266 172                      # Audiobooks (open: to the front)
 frame books-yielded
