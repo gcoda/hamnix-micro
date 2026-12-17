@@ -77,6 +77,21 @@ SWIPE: int32 = 60                   # ... and counts after this far
 HOME_SWIPE: int32 = 200             # up from the bottom: short (SWIPE..) the keyboard, this far home
 FAR_SWIPE: int32 = 160              # in the open apps, from the left edge: short back, this far (half the screen) home
 TAP: int32 = 14                     # a tap moves less than this
+# A fast swipe from an edge is first seen further in: the touch panel is
+# polled every 20 ms (drivers/input/ft6336.ad) and the chip scans on its
+# own (taken as every 8-17 ms; not measured), so at 1.5 px/ms the first
+# point can be 30-50 px from where the finger landed.  At the first move, a
+# press that was not at an edge but within EDGE_FAST of one (not the top:
+# its swipe closes the app; the bottom only off a list, which is flung up
+# from its last row as fast, and not in Files or the editor, whose rows
+# and text are lists of their own) is taken as an edge swipe when the finger moves
+# away from that edge by a pixel every EDGE_VMS ms or faster (0.25 px/ms)
+# and, at that speed, was within EDGE of it EDGE_BACK ms (one poll) before
+# the press was seen (edge_late; the numbers: docs/flick-micro.md, "Fast
+# edge swipes").
+EDGE_FAST: int32 = 48
+EDGE_BACK: int32 = 20
+EDGE_VMS: int32 = 4
 
 SCR_HOME: uint32 = 0
 SCR_NOTIF: uint32 = 1
@@ -1749,6 +1764,34 @@ def hs_add(x: int32, t: uint32):
     hs_n = hs_n + 1
 
 
+# The first move after a press that was not at an edge (x, y at time tm;
+# the press at g_x0, g_y0, hs_t[0]): the edge it came from fast (1 left,
+# 2 right, 4 bottom: g_edge's numbers), or 0.  `d0` is how far the press was
+# seen from that edge, `d` how far the finger has moved away from it since,
+# `o` sideways; the time between is taken as a poll at least.
+def edge_from(d0: int32, d: int32, o: int32, dt: int32) -> uint32:
+    if o < 0:
+        o = 0 - o
+    if d0 < EDGE or d0 >= EDGE_FAST or d <= o or d * EDGE_VMS < dt:
+        return 0
+    if d0 - d * EDGE_BACK / dt < EDGE:
+        return 1
+    return 0
+
+
+def edge_late(x: int32, y: int32, tm: uint32) -> uint32:
+    dt: int32 = cast[int32](tm - hs_t[0])
+    if dt < EDGE_BACK:
+        dt = EDGE_BACK
+    if edge_from(g_x0, x - g_x0, y - g_y0, dt) != 0:
+        return 1
+    if (scr != SCR_APPS or run_n == 0) and edge_from(W - 1 - g_x0, g_x0 - x, y - g_y0, dt) != 0:
+        return 2
+    if sl_cur == cast[Ptr[Scroll]](0) and g_app == 0 and edge_from(H - 1 - g_y0, g_y0 - y, x - g_x0, dt) != 0:
+        return 4                        # (not a list flung up from its last row, nor Files' or the editor's)
+    return 0
+
+
 def touch(x: int32, y: int32, b: uint32, tm: uint32):
     if b != 0 and g_down == 0:
         hs_n = 0
@@ -1803,6 +1846,17 @@ def touch(x: int32, y: int32, b: uint32, tm: uint32):
         return
     if g_down == 0:
         return
+    if b != 0 and hs_n == 1 and g_edge == 0 and sw_lift < 0 and sw_drag == 0:
+        le: uint32 = edge_late(x, y, tm)
+        if le != 0:
+            # a fast swipe from that edge, first seen further in: the
+            # list and the pressed look let go, as for a press at the edge
+            g_edge = le
+            if sl_cur != cast[Ptr[Scroll]](0):
+                sl_cancel(sl_cur)
+                sl_cur = cast[Ptr[Scroll]](0)
+            sb_px = -1
+            dirty = 1
     if b != 0:
         hs_add(x, tm)
     was: uint32 = 0

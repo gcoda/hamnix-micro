@@ -87,6 +87,51 @@ glass, 2026-12-13, David: one card was a little tricky to get on this small
 screen at 500 and 300; the one-card range is now wider (a swipe flings two
 cards from 800 pixels a second, three from 1200).
 
+**Fast edge swipes** (2026-12-17). A finger that starts a swipe at the
+edge is moving when the touch panel first reports it, and the report comes
+late: the FT6336U scans the glass on its own (its period taken as 8 to 17
+ms; not measured) and the driver reads it every 20 ms, so the first point
+flick gets can be 20 to 37 ms after the finger landed, at 1.5 px/ms 30 to
+55 pixels in, past the 24-pixel edge. A model of it (the finger landing 0
+to 12 px from the edge at a steady speed, the chip's scan and the poll at
+random phases, 20,000 swipes a speed) missed the edge this often until
+then, and with the rule below:
+
+| speed (px/ms; 1 px = 0.15 mm) | 0.3 | 0.6 | 1.0 | 1.5 | 2.0 | 3.0 |
+|--|--|--|--|--|--|--|
+| missed before, scan every 8 / 17 ms | 0 / 0 % | 1 / 4 % | 17 / 19 % | 40 / 40 % | 55 / 55 % | 70 / 70 % |
+| missed now | 0 / 0 % | 0 / 0 % | 0 / 1 % | 0 / 5 % | 8 / 12 % | 30 / 30 % |
+
+The rule (`edge_late` in `user/progs/flick.ad`): at the first move after a
+press that was not at an edge, a press seen within 48 pixels of the left,
+right or bottom edge (`EDGE_FAST`) is an edge swipe from it when the finger
+moves away from that edge faster than 0.25 px/ms (a pixel every 4 ms;
+`EDGE_VMS`) and, at that speed, was within the 24 pixels one poll (20 ms,
+`EDGE_BACK`) before the press was seen: the place extrapolated back along
+the first two points, with their own times (`/dev/draw/event`'s). Not the
+top edge: its swipe closes the app, and lists start under it; the bottom
+edge only for a press that is not on a list, nor in Files or the editor,
+whose rows and text are lists of their own (Music's list and Files', flung
+up from the last row at y 440, went home in the first tries of it). A press then
+lets go of the list or the button it was on, as one at the edge does; a
+finger that lifts within 14 px is still a tap where it went down (a tap at
+the edge always was one). Alternatives looked at: a faster poll while the
+finger is down does nothing for the first point, which the idle poll finds;
+a 10 ms poll throughout halves the lead and doubles the bus time (a poll is
+about 0.8 ms of 100 kHz I2C, waited for at priority 3: 4 % of the processor
+at 20 ms, 8 % at 10); a wider edge for every touch would take lists and
+buttons from 24 to 48 px in from the edge. The cost of the rule: a swipe
+that truly starts 24 to 48 px from a side edge and moves away from it fast
+is taken as the edge's (in the open apps, a fast swipe to the right from
+there goes back instead of moving the cards). Tested in `kitpolish` (the
+touch model's `LATE`: the finger lands that long before the driver's first
+read): from the left edge at 1.5 px/ms first seen at x 34, from the bottom
+at 2 px/ms at y 448, from the right at 2 px/ms at x 280: the notifications,
+home, the open apps (each did nothing before); as fast from x 60: nothing;
+Music's list flung up from y 440 (1 px/ms): flung, not home;
+the Audiobooks' back key and a list row tapped at x 26 with the finger
+rolling 8 px inwards in 20 ms: taps. Emulator only.
+
 In an app every key goes to the app (the terminal needs Esc, the arrows and
 Ctrl, which the CardKB makes as Fn + a letter), so the shell's own keys are
 F1..F4 (Fn+1..Fn+4 on the CardKB), which no program on this system reads.

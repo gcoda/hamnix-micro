@@ -66,6 +66,20 @@ def main(fdir, font, shell):
               'home: the fourth row\'s name ends at y 423, the hint is at 436, 12 clear rows between them (1 until 2026-12-15)')
         check(K.read_cells(f, 6, 4, 7, BAR) == '14:30', 'home: the bar\'s clock is the zone\'s, 14:30')
 
+    # ---- fast edge swipes, first seen 30-40 px in (the finger landed before the first read)
+    f = need('po-edge-fast-left')
+    if f:
+        check(K.title(f, 'Notifications'), 'a fast swipe from the left edge (1.5 px/ms), first seen at x 34: the notifications (it did nothing)')
+    f = need('po-edge-fast-bottom')
+    if f:
+        check(K.title(f, 'Home'), 'a fast swipe up from the bottom edge (2 px/ms), first seen at y 448: home')
+    f = need('po-edge-fast-right')
+    if f:
+        check(K.title(f, 'Open apps'), 'a fast swipe from the right edge (2 px/ms), first seen at x 280: the open apps')
+    f = need('po-edge-fast-mid')
+    if f:
+        check(K.title(f, 'Home'), 'a swipe as fast from x 60 (past 48 px from the edge): no edge swipe, home stays')
+
     # ---- the Clock
     f = need('po-clock')
     if f:
@@ -216,6 +230,14 @@ def main(fdir, font, shell):
     f = need('po-books-btnpress')
     if f:
         check(f.at(130, 288) == lit(0x4a9eff), 'Audiobooks: the play button under the finger is lit')
+    f = need('po-edge-tap-back')
+    if f:
+        check(K.text_at(f, 96, 46, 'Audiobooks', TXT, 2) and K.read_cells(f, 24, 430, 20, SURF) == 'Twelve',
+              'a tap on the back key at x 26 whose finger rolled 8 px inwards in 20 ms: a tap (the library), not an edge swipe')
+    f = need('po-edge-tap-row')
+    if f:
+        check(K.text_at(f, 58, 32, 'Twelve', TXT) and K.text_at(f, 58, 50, 'Chapter ', DIM),
+              'a tap on a list row at x 26 that rolled the same: a tap ("Twelve": back to the book, its player)')
 
     # ---- Files and the editor
     f = need('po-files-long')

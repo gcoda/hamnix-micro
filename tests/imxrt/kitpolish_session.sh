@@ -39,6 +39,20 @@ sh 'flick -d 0 -o 0 &'
 sh 'sleep 2'
 frame po-home
 
+# ---- fast edge swipes as the glass sees them: the finger lands LATE ms
+# before the driver's first read (the chip's scan and the 20 ms poll), so a
+# fast one is first seen 30-40 px in, past the 24-pixel edge; taken as edge
+# swipes by their speed (flick's edge_late).  Each moves 3-4 px every 2 ms
+touch_ swipe 4 240 244 240 80 2 20      # 1.5 px/ms from x 4, first seen at x 34: the notifications
+frame po-edge-fast-left
+touch_ swipe 160 478 160 238 60 2 15    # 2 px/ms up from y 478, first seen at y 448: home
+frame po-edge-fast-bottom
+touch_ swipe 316 240 76 240 60 2 18     # 2 px/ms from x 316, first seen at x 280: the open apps
+frame po-edge-fast-right
+key f1
+touch_ swipe 60 240 300 240 60 2        # as fast, but from x 60 (past 48): no edge, home stays
+frame po-edge-fast-mid
+
 # ---- the Clock: the zone's name under the zone's time
 touch_ tap 266 64
 sh 'sleep 1'
@@ -155,6 +169,16 @@ frame po-chapter-12
 touch_ down 160 288                     # play/pause held
 frame po-books-btnpress
 touch_ up
+# taps near the left edge whose finger rolls 8 px inwards in the first
+# 20 ms (0.4 px/ms: fast enough to be taken for an edge swipe first seen
+# late): still taps, as at the edge.  The back key (x 12..48) at x 26: the
+# library; "Twelve", its last row, at x 26: back to the book
+touch_ swipe 26 48 34 48 1 20
+sh 'sleep 1'
+frame po-edge-tap-back
+touch_ swipe 26 440 34 440 1 20
+sh 'sleep 1'
+frame po-edge-tap-row
 key f4
 
 # ---- Files: a long name ends in "..."; the date is the zone's

@@ -24,13 +24,19 @@
 #
 # The fingers and the camera, as files:
 #
-#   /dev/model/touch   tap X Y | swipe X0 Y0 X1 Y1 [STEPS [MS]] | down X Y |
+#   /dev/model/touch   tap X Y | swipe X0 Y0 X1 Y1 [STEPS [MS [LATE]]] | down X Y |
 #                      move X Y | up | wait MS: the finger on the touch
 #                      model, in the panel's native coordinates (portrait,
 #                      320 x 480: the shell's screen).  A swipe is a press at
 #                      the start, STEPS moves (default 8) MS apart (default
 #                      30 ms: longer than the driver's 20 ms poll, so every
-#                      step is seen), and the lift.  The finger of a tap or
+#                      step is seen), and the lift; LATE ms (default 0):
+#                      the finger landed that long before the driver's
+#                      first read, as on the glass, where the chip's own
+#                      scan and the 20 ms poll come after the touch, and
+#                      the first read sees it where it is by then (a fast
+#                      edge swipe first seen further in:
+#                      docs/flick-micro.md).  The finger of a tap or
 #                      a swipe moves by the system's clock, as a finger
 #                      does: where it is is worked out from the time when
 #                      the driver reads the chip, not put there by the
@@ -337,7 +343,8 @@ def _lift():
 # kitsys.sh), the first poll came after the first step, and a swipe from
 # x 2 was first seen at x 27, past flick's 24-pixel edge (2026-12-17,
 # KITSYS_LATENESS=40:30: kitphone's notifications did not open, the next
-# taps landed elsewhere).  A real finger's clock does not jump.
+# taps landed elsewhere).  A real finger's clock does not jump.  A swipe's
+# LATE puts that clock's start LATE ms before the first read, on purpose.
 tg_on: uint32 = 0
 tg_seen: uint32 = 0
 tg_t0: uint64 = 0
@@ -348,15 +355,17 @@ tg_y1: int32 = 0
 tg_steps: int32 = 0
 tg_ms: int32 = 0
 tg_k: int32 = 0
+tg_late: int32 = 0                  # the finger landed this long before the first read
 
 
 def _gesture_now(poll: uint32):
     irq: uint32 = cpu_irq_save()
-    if tg_on != 0 and tg_seen == 0:
-        if poll != 0:
-            tg_seen = 1
-            tg_t0 = sched_now()
-    elif tg_on != 0:
+    if tg_on != 0 and tg_seen == 0 and poll != 0:
+        tg_seen = 1
+        tg_t0 = sched_now()
+        if tg_t0 > cast[uint64](tg_late):
+            tg_t0 = tg_t0 - cast[uint64](tg_late)
+    if tg_on != 0 and tg_seen != 0:
         k: int32 = cast[int32]((sched_now() - tg_t0) / cast[uint64](tg_ms))
         if k > tg_steps:
             _lift()
@@ -370,8 +379,9 @@ def _gesture_now(poll: uint32):
 # The whole gesture, the writer asleep meanwhile (from the press until the
 # lift: the gesture's time from the driver's first read on, 2 s at most);
 # then 40 ms (two polls) for the driver to see the lift.
-def _gesture(x0: int32, y0: int32, x1: int32, y1: int32, steps: int32, ms: int32):
+def _gesture(x0: int32, y0: int32, x1: int32, y1: int32, steps: int32, ms: int32, late: int32):
     irq: uint32 = cpu_irq_save()
+    tg_late = late
     tg_x0 = x0
     tg_y0 = y0
     tg_x1 = x1
@@ -384,7 +394,7 @@ def _gesture(x0: int32, y0: int32, x1: int32, y1: int32, steps: int32, ms: int32
     _press(cast[uint32](x0), cast[uint32](y0))
     tg_on = 1
     cpu_irq_restore(irq)
-    thread_sleep(cast[uint64]((steps + 1) * ms))
+    thread_sleep(cast[uint64]((steps + 1) * ms - late))
     w: uint32 = 0
     _gesture_now(0)
     while tg_on != 0 and w < 400:
@@ -441,7 +451,7 @@ def _touch_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
         y: int32 = _num(&s, &ok[0])
         if ok[0] == 0 or dt_end(&s) == 0:
             return dt_fail(-22, "touch model: tap X Y")
-        _gesture(x, y, x, y, 1, 30)     # down for 60 ms
+        _gesture(x, y, x, y, 1, 30, 0)  # down for 60 ms
     elif dt_word(&s, "swipe") != 0:
         x0: int32 = _num(&s, &ok[0])
         y0: int32 = _num(&s, &ok[0])
@@ -449,13 +459,16 @@ def _touch_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
         y1: int32 = _num(&s, &ok[0])
         steps: int32 = 8
         ms: int32 = 30
+        late: int32 = 0
         if ok[0] != 0 and dt_end(&s) == 0:
             steps = _num(&s, &ok[0])
             if ok[0] != 0 and dt_end(&s) == 0:
                 ms = _num(&s, &ok[0])
-        if ok[0] == 0 or dt_end(&s) == 0 or steps < 1 or steps > 100 or ms < 1:
-            return dt_fail(-22, "touch model: swipe X0 Y0 X1 Y1 [STEPS [MS]]")
-        _gesture(x0, y0, x1, y1, steps, ms)
+                if ok[0] != 0 and dt_end(&s) == 0:
+                    late = _num(&s, &ok[0])
+        if ok[0] == 0 or dt_end(&s) == 0 or steps < 1 or steps > 100 or ms < 1 or late >= (steps + 1) * ms:
+            return dt_fail(-22, "touch model: swipe X0 Y0 X1 Y1 [STEPS [MS [LATE]]]")
+        _gesture(x0, y0, x1, y1, steps, ms, late)
     elif dt_word(&s, "down") != 0 or dt_word(&s, "move") != 0:
         x2: int32 = _num(&s, &ok[0])
         y2: int32 = _num(&s, &ok[0])
