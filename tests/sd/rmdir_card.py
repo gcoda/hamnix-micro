@@ -107,6 +107,29 @@ def main():
     u = [int(l.split()[3]) for l in o if l.startswith("tmpfs")]
     check(len(u) == 2 and u[1] - u[0] >= 97 and o[0].split()[1:3] != ["-", "-"],
           "df: memory's file system (/): a file of 100,000 bytes adds as much to its used column (%r)" % o)
+    # /proc/mounts is the reader's namespace (2026-12-17): /srv, a 9P mount,
+    # a bind, an unmount, more binds than the old fixed list's eight lines;
+    # df shows a 9P mount and /srv with "-", leaves binds of parts out but
+    # for -a
+    o = out(r.sh("mkdir /tmp/ex /tmp/b ; echo hi > /tmp/ex/f ; exportfs -s ex /tmp/ex &"))
+    o = out(r.sh("sleep 1 ; mount /srv/ex /n/ex ; cat /n/ex/f ; bind /tmp/ex /tmp/b ; cat /proc/mounts"))
+    mp = {l.split()[1]: l.split() for l in o if len(l.split()) == 6}
+    check(o[:1] == ["hi"] and mp.get("/n/ex", [])[:6] == ["/srv/ex", "/n/ex", "9p", "rw", "-", "-"]
+          and mp.get("/srv", [])[:6] == ["srv", "/srv", "srv", "rw", "-", "-"]
+          and mp.get("/tmp/b", [])[:3] == ["#t/tmp/ex", "/tmp/b", "tmpfs"] and mp.get("/tmp/b", ["x"] * 6)[4].isdigit()
+          and mp.get("/sd", [])[:3] == ["sd0", "/sd", "vfat"] and mp.get("/", [])[:3] == ["tmpfs", "/", "tmpfs"]
+          and mp.get("/bin", [])[2:6] == ["romfs", "ro", "-", "-"],
+          "/proc/mounts: the 9P mount (/srv/ex, 9p, - -), /srv, a bind of a part of the memory file system (its source, its sizes), / /sd /bin (%r)" % o)
+    o = out(r.sh("df ; echo a-a ; df -a"))
+    a = o.index("a-a") if "a-a" in o else len(o)
+    d, da = o[:a], o[a + 1:]
+    check(any(l.split() == ["/srv/ex", "9p", "-", "-", "-", "-", "/n/ex"] for l in d) and any(l.split() == ["srv", "srv", "-", "-", "-", "-", "/srv"] for l in d)
+          and not any(l.startswith("#") for l in d) and any(l.startswith("#t/tmp/ex") and l.endswith("/tmp/b") for l in da)
+          and len(da) > len(d),
+          "df: the 9P mount and /srv with '-'; binds of parts of a server only with -a (%r)" % o)
+    o = out(r.sh("unmount /n/ex ; grep -c /n/ex /proc/mounts ; for i in range(40): { mkdir /tmp/m$i ; bind /tmp/ex /tmp/m$i } ; wc -l < /proc/mounts ; df -a | grep -c /tmp/m ; tail -1 /proc/mounts"))
+    check(len(o) == 4 and o[0] == "0" and o[1].isdigit() and int(o[1]) >= 48 and o[2] == "40" and o[3].split()[:2] == ["#t/tmp/ex", "/tmp/m39"],
+          "unmount takes its line away; 40 binds more: every one a line of /proc/mounts and of df -a (the list had 8 at most) (%r)" % o)
     o = out(r.sh("mkdir /sd/E1 '/sd/An empty folder' /sd/E1/in ; rmdir /sd/E1/in ; echo a-$status ; rmdir /sd/E1 '/sd/An empty folder' ; echo b-$status ; ls /sd | grep -c -i -e E1 -e empty"))
     check(o == ["a-0", "b-0", "0"], "rmdir: a nested empty directory, then its parent and one with a long name; the card lists none of them (%r)" % o)
     o = out(r.sh("mkdir /sd/full ; echo x > /sd/full/f ; rmdir /sd/full ; echo c-$status ; rm /sd/full ; echo d-$status ; ls /sd/full"))

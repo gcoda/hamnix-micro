@@ -9,6 +9,11 @@
 # default) or with a unit (-h: 980K, 1.5M, 12M; powers of 1024, rounded
 # up, as GNU df -h).  Use% is used / size, rounded up.  Until 2026-12-16
 # it printed the mount table without sizes (the QA pass's C34/C64).
+# /proc/mounts is the namespace's binds and mounts (2026-12-17): a 9P mount
+# and /srv are lines of their own ("-" for what they cannot tell); a bind of
+# a part of a server ("#f/home" at /home) is on the file system its whole
+# server's line shows and is left out, as GNU df leaves bind mounts out,
+# unless -a.  The file is read a piece at a time: any number of lines.
 
 extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -16,6 +21,7 @@ extern def sys_close(fd: int32) -> int32
 from lib.cli import cli_prog, cli_usage, cli_opt, cli_i, cli_bad, cli_cannot, out_s, out_c, out_n, out_sw, out_u64w, out_uw, out_nl
 
 df_h: int32 = 0                     # 1: -h, with a unit
+df_a: int32 = 0                     # 1: -a, the binds of parts of servers too
 mt_buf: Array[2048, uint8]
 
 
@@ -84,12 +90,14 @@ def col(v: int64):
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
     cli_prog = "df"
-    cli_usage = "usage: df [-k | -h]   (size, used and free of each file system; -k: in 1K blocks, -h: with a unit)"
+    cli_usage = "usage: df [-a] [-k | -h]   (size, used and free of each file system; -k: in 1K blocks, -h: with a unit, -a: binds of parts of them too)"
     while True:
-        c: int32 = cli_opt(argc, argv, "kh")
+        c: int32 = cli_opt(argc, argv, "akh")
         if c == 0:
             break
-        if c == 104:
+        if c == 97:
+            df_a = 1
+        elif c == 104:
             df_h = 1
         else:
             df_h = 0
@@ -99,14 +107,6 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     if fd < 0:
         cli_cannot("open", "/proc/mounts")
         return 1
-    p: Ptr[uint8] = &mt_buf[0]
-    n: uint64 = 0
-    while n < 2048:
-        r: int64 = sys_read(fd, &p[n], 2048 - n)
-        if r <= 0:
-            break
-        n = n + cast[uint64](r)
-    sys_close(fd)
     out_sw("Filesystem", 12)
     out_sw("Type", 7)
     if df_h != 0:
@@ -115,49 +115,74 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         out_s("1K-blocks     Used     Free")
     out_s(" Use% Mounted on")
     out_nl()
-    a: uint64 = 0
-    while a < n:
-        b: uint64 = a
-        while b < n and p[b] != 10:
-            b = b + 1
-        ln: uint64 = 0
-        dv: uint64 = word(p, a, b, 0, &ln)
-        dn: uint64 = ln
-        mp: uint64 = word(p, a, b, 1, &ln)
-        mn: uint64 = ln
-        ty: uint64 = word(p, a, b, 2, &ln)
-        tn: uint64 = ln
-        sz0: uint64 = word(p, a, b, 4, &ln)
-        size: int64 = num(p, sz0, ln)
-        fr0: uint64 = word(p, a, b, 5, &ln)
-        free: int64 = num(p, fr0, ln)
-        if dn > 0 and mn > 0:
-            out_n(&p[dv], dn)
-            k: uint64 = dn
-            while k < 11:
-                out_c(32)
-                k = k + 1
-            out_c(32)
-            out_n(&p[ty], tn)
-            k = tn
-            while k < 6:
-                out_c(32)
-                k = k + 1
-            out_c(32)
-            used: int64 = -1
-            if size >= 0 and free >= 0 and free <= size:
-                used = size - free
-            col(size)
-            col(used)
-            col(free)
-            if used >= 0 and size > 0:
-                pc: uint64 = (cast[uint64](used) * 100 + cast[uint64](size) - 1) / cast[uint64](size)
-                out_uw(cast[uint32](pc), 4, 32)
-                out_c(37)
-            else:
-                out_s("    -")
-            out_c(32)
-            out_n(&p[mp], mn)
-            out_nl()
-        a = b + 1
+    p: Ptr[uint8] = &mt_buf[0]
+    n: uint64 = 0
+    while True:
+        r: int64 = sys_read(fd, &p[n], 2047 - n)
+        if r > 0:
+            n = n + cast[uint64](r)
+        a: uint64 = 0
+        while True:
+            b: uint64 = a
+            while b < n and p[b] != 10:
+                b = b + 1
+            if b == n and r > 0 and a + 2047 > n:
+                break                   # a line not yet whole: with the next read
+            line(p, a, b)
+            a = b + 1
+            if a >= n:
+                break
+        if a > n:
+            a = n
+        k: uint64 = 0
+        while a + k < n:
+            p[k] = p[a + k]
+            k = k + 1
+        n = k
+        if r <= 0:
+            break
+    sys_close(fd)
     return 0
+
+
+# One line of /proc/mounts, [a, b) of p.
+def line(p: Ptr[uint8], a: uint64, b: uint64):
+    ln: uint64 = 0
+    dv: uint64 = word(p, a, b, 0, &ln)
+    dn: uint64 = ln
+    mp: uint64 = word(p, a, b, 1, &ln)
+    mn: uint64 = ln
+    ty: uint64 = word(p, a, b, 2, &ln)
+    tn: uint64 = ln
+    sz0: uint64 = word(p, a, b, 4, &ln)
+    size: int64 = num(p, sz0, ln)
+    fr0: uint64 = word(p, a, b, 5, &ln)
+    free: int64 = num(p, fr0, ln)
+    if dn > 0 and mn > 0 and (df_a != 0 or p[dv] != 35):
+        out_n(&p[dv], dn)
+        k: uint64 = dn
+        while k < 11:
+            out_c(32)
+            k = k + 1
+        out_c(32)
+        out_n(&p[ty], tn)
+        k = tn
+        while k < 6:
+            out_c(32)
+            k = k + 1
+        out_c(32)
+        used: int64 = -1
+        if size >= 0 and free >= 0 and free <= size:
+            used = size - free
+        col(size)
+        col(used)
+        col(free)
+        if used >= 0 and size > 0:
+            pc: uint64 = (cast[uint64](used) * 100 + cast[uint64](size) - 1) / cast[uint64](size)
+            out_uw(cast[uint32](pc), 4, 32)
+            out_c(37)
+        else:
+            out_s("    -")
+        out_c(32)
+        out_n(&p[mp], mn)
+        out_nl()

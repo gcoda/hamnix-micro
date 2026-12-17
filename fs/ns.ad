@@ -935,6 +935,34 @@ def ns_render(g: uint32, buf: Ptr[uint8], cap: uint64) -> uint64:
     return good
 
 
+# The n-th entry of g's table, in the order made, the union's own
+# directory (MSELF) not counted: its mount point into frm and its target
+# ("#X/...") into to, NS_NAME_MAX + 1 bytes each; info[0] its flags,
+# info[1] bind or mount, info[2] its 9P connection (NS_NOCONN: none).  -1
+# past the last.  For /proc/mounts (fs/procfs.ad), which asks with n = 0,
+# 1, ... and looks at each entry's server outside the lock.
+def ns_nth(g: uint32, n: uint32, frm: Ptr[uint8], to: Ptr[uint8], info: Ptr[uint32]) -> int32:
+    rc: int32 = -1
+    mutex_lock(&ns_lock)
+    t: Ptr[NsTab] = _tab(g)
+    off: uint32 = 0
+    while off < t[0].len:
+        e: Ptr[uint8] = _at(t, off)
+        if (cast[uint32](e[2]) & MSELF) == 0:
+            if n == 0:
+                rt_memcpy(cast[uint64](frm), cast[uint64](_e_from(e)), cast[uint64](e[6]) + 1)
+                rt_memcpy(cast[uint64](to), cast[uint64](_e_to(e)), cast[uint64](e[7]) + 1)
+                info[0] = cast[uint32](e[2])
+                info[1] = cast[uint32](e[3])
+                info[2] = _e_conn(e)
+                rc = 0
+                break
+            n = n - 1
+        off = off + _e_size(e)
+    mutex_unlock(&ns_lock)
+    return rc
+
+
 # Figures for the tests and /proc: entries and bytes of g's table, and how
 # many groups share that table.
 def ns_stat(g: uint32, entries: Ptr[uint32], bytes: Ptr[uint32], sharers: Ptr[uint32]):

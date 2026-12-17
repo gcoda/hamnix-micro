@@ -71,14 +71,14 @@ from fs.vfs_mount import vfs_mount, vfs_umount, vfs_fs_kind, vfs_fs_rel, FS_KIND
 from fs.fat import fat_init, fat_lookup, fat_read, fat_listdir, fat_is_dir, fat_create, fat_write, fat_delete, fat_mkdir, fat_rmdir, fat_stat
 from kernel.block.blk import blk_init, blk_read_sectors, blk_write_sectors, blk_capacity_sectors
 from fs.dirsink import DirSink, ds_count, ds_num, ds_len, ds_lines
-from fs.ns import ns_refs, ns_init, ns_ref, ns_unref, ns_split, ns_add, ns_add_union, ns_remove, ns_set_label, ns_remove_label, ns_walk, ns_create_target, ns_children, ns_render, ns_line_in, MORDER, NS_BIND
+from fs.ns import ns_refs, ns_init, ns_ref, ns_unref, ns_split, ns_add, ns_add_union, ns_remove, ns_set_label, ns_remove_label, ns_walk, ns_create_target, ns_children, ns_render, ns_stat, ns_line_in, MORDER, NS_BIND
 from fs.p9c import p9c_init, p9c_connect, p9c_auth, p9c_same, p9c_discard, p9c_get, p9c_put, p9c_name, p9c_find_name, p9c_walk, p9c_open, p9c_create, p9c_read, p9c_write, p9c_clunk, p9c_forget, p9c_remove, p9c_stat, P9C_PIPES, P9C_DEVICE
 from fs.srv import srv_find, srv_post, srv_get, srv_remove, srv_name_of, srv_name, SRV_MAX, SRV_DEVICE
 from fs.ns import ns_conn_get, ns_conn_put, ns_conn_name, ns_conn_hooks, NS_MOUNT
 from kernel.pipe import pipe_readers, pipe_writers
 from fs.devtree import devtree_find, devtree_is_dir, devtree_list, devtree_read, devtree_write, devtree_can, devtree_valid, devtree_take_err, dt_errmsg, devtree_open, devtree_add, devtree_set_oc, devtree_text, dt_fail, DtOut, dt_s, dt_u, dt_c, DtIn, dt_in, dt_end, dt_word
 from fs.svcfs import svc_lookup, svc_render, svc_listdir, svc_ctl_text
-from fs.procfs import PBuf, pb_s, pb_u, pb_c, proc_fd_pid, proc_threads_pid, proc_syscall_pid, proc_mem_pid, proc_render_threads, proc_lookup, proc_note_pid, proc_ctl_pid, proc_ctl, proc_ns_pid, proc_pid_dir, proc_render, proc_listdir, proc_note, proc_set_time, proc_fat_mounted, proc_keys, PROC_BUF, PROC_REALTIME, PROC_POWER, PROC_KEYS, PROC_PROF
+from fs.procfs import PBuf, pb_s, pb_u, pb_c, proc_fd_pid, proc_threads_pid, proc_syscall_pid, proc_mem_pid, proc_render_threads, proc_lookup, proc_note_pid, proc_ctl_pid, proc_ctl, proc_ns_pid, proc_pid_dir, proc_render, proc_listdir, proc_note, proc_set_time, proc_fat_mounted, proc_keys, PROC_BUF, PROC_MOUNTS, PROC_REALTIME, PROC_POWER, PROC_KEYS, PROC_PROF
 from kernel.ktrace import trace_open, trace_close, trace_read, mem_read
 from kernel.power import power_ctl
 from kernel.pipe import pipe_init, pipe_alloc_chan, pipe_valid, pipe_owner, pipe_inc_reader, pipe_inc_writer, pipe_close_reader, pipe_close_writer, pipe_read, pipe_write, pipe_release_unbound
@@ -1119,6 +1119,13 @@ def _proc_open(rel0: Ptr[uint8], wants_write: uint32) -> int32:
     pcap: uint64 = PROC_BUF
     if which == PROC_PROF:
         pcap = PROF_OUT
+    if which == PROC_MOUNTS:
+        # a line for each entry of the reader's table: its two paths (the
+        # table's bytes) and at most 160 more (a /srv name of 63, the type,
+        # the options, two numbers, the spaces)
+        ne: Array[3, uint32]
+        ns_stat(_nsg(), &ne[0], &ne[1], &ne[2])
+        pcap = 128 + cast[uint64](ne[1]) + cast[uint64](ne[0]) * 160
     pcls: uint32 = KC_TEXT
     if which == PROC_PROF:
         pcls = KC_TRACE                 # kernel/prof.ad fills it with interrupts masked

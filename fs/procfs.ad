@@ -14,7 +14,8 @@
 #                       and a board's external RAM (Ext* lines) where it has some
 #   /proc/blocks        where each process's block is: address, size, on-chip
 #                       RAM or PSRAM (mm/parena.ad)
-#   /proc/mounts        "device mountpoint type options" (what `df` prints)
+#   /proc/mounts        "device mountpoint type options size free": the
+#                       reader's namespace, a line a bind or mount (`df`)
 #   /proc/realtime      "YYYY-MM-DDTHH:MM:SSZ <epoch>" or "unavailable 0"
 #                       (what `date` reads); WRITING a decimal number of
 #                       seconds since 1970 sets the clock (/bin/setdate)
@@ -73,7 +74,8 @@ from drivers.tty.conmux import mux_on, mux_sessions, mux_errors, mux_leave_drops
 from kernel.print import kmsg_held_total, kmsg_lost_total
 from fs.norvfs import nv_df
 from fs.fat import fat_df, FAT_DF_UNKNOWN
-from fs.p9c import P9Conn, p9c_conn, p9_live, p9_waited
+from fs.p9c import P9Conn, p9c_conn, p9_live, p9_waited, p9c_name
+from fs.ns import ns_nth, NS_NOCONN, MRDONLY, MORDER, MBEFORE, MAFTER, MCREATE
 from fs.tmpfs import tmpfs_file_cap
 from board.config import P9C_MAX, P9C_TAGS
 
@@ -722,53 +724,133 @@ def _render_blocks(b: Ptr[PBuf]):
         i = i + 1
 
 
-# /proc/mounts (2026-12-16): "device mountpoint type options size free",
-# size and free in bytes where the file system can tell, "-" where it
-# cannot (before, only the flash's and the card's hmfs had them, as "2024K,
-# free 2000K").  The memory file system's size is what it holds and what
-# the memory it takes its pages from could still give it (km_data_avail):
-# it has no size of its own, it shares that memory with the programs.
-def _render_mounts(b: Ptr[PBuf]):
-    used: uint64 = pa_pages_live * PAGE_SIZE
-    av: uint64 = km_data_avail()
-    _df_line(b, "tmpfs         /            tmpfs  rw  ", used + av, av)
-    pb_s(b, "rom           /bin         romfs  ro   - -\n")
-    pb_s(b, "dev           /dev         devfs  rw   - -\n")
-    pb_s(b, "fd            /fd          fd     rw   - -\n")
-    pb_s(b, "proc          /proc        proc   rw   - -\n")
-    if proc_fat_mounted != 0:
-        tot: uint64 = 0
-        fr: uint64 = 0
-        if fat_df(&tot, &fr) != 0 and fr != FAT_DF_UNKNOWN:
-            _df_line(b, "sd0           /sd          vfat   rw  ", tot, fr)
-        else:
-            pb_s(b, "sd0           /sd          vfat   rw   - -\n")
-    _mounts_hm(b)
+# /proc/mounts: "device mountpoint type options size free", one line for
+# each bind and mount of the READING process's namespace (fs/ns.ad), in the
+# order they were made, as Linux's /proc/mounts is its reader's mount
+# namespace and Plan 9's /proc/n/ns a process's own (since 2026-12-17; until
+# then a fixed list of the boot's file systems: no 9P mount, no /srv, no
+# bind).  size and free in bytes where the file system can tell, "-" where
+# it cannot (since 2026-12-16).  device: the server's name for a bind of a
+# whole server ("tmpfs" for #t, "sd0" for #f, ...), "/srv/NAME" for a 9P
+# mount, and the source as the namespace has it ("#f/home") for a bind of a
+# part of one: `df` leaves those out unless -a (their file system is the
+# line of its whole server).  options: rw or ro, then ",before" or ",after"
+# for a union member, ",create".  The memory file system's size is what it
+# holds and what the memory it takes its pages from could still give it
+# (km_data_avail): it has no size of its own, it shares that memory with
+# the programs.  The caller sizes buf from the table (fs/hvfs.ad).
+def proc_render_mounts(g: uint32, buf: Ptr[uint8], cap: uint64) -> uint64:
+    pb: PBuf
+    pb.p = buf
+    pb.n = 0
+    pb.cap = cap
+    frm: Array[128, uint8]
+    to: Array[128, uint8]
+    info: Array[3, uint32]
+    i: uint32 = 0
+    while ns_nth(g, i, &frm[0], &to[0], &info[0]) == 0:
+        _mount_line(&pb, &frm[0], &to[0], &info[0])
+        i = i + 1
+    return pb.n
 
 
-# The flash's and the card's lines (fs/norvfs.ad nv_df).
 @noinline
-def _mounts_hm(b: Ptr[PBuf]):
+def _pad(b: Ptr[PBuf], s: Ptr[uint8], w: uint32):
+    n: uint32 = 0
+    while s[n] != 0:
+        pb_c(b, cast[uint32](s[n]))
+        n = n + 1
+    pb_c(b, 32)
+    while n + 1 < w:
+        pb_c(b, 32)
+        n = n + 1
+
+
+@noinline
+def _mount_line(b: Ptr[PBuf], frm: Ptr[uint8], to: Ptr[uint8], info: Ptr[uint32]):
+    nm: Array[72, uint8]
+    c: uint8 = to[1]
+    whole: uint32 = cast[uint32](to[0] == 35 and to[2] == 0)
+    if c == 77 and info[2] != NS_NOCONN:
+        k: uint32 = 2                   # "#M<conn>": the connection's number is not a path
+        while to[k] >= 48 and to[k] <= 57:
+            k = k + 1
+        whole = cast[uint32](to[k] == 0)
+    dev: Ptr[uint8] = to
+    ty: Ptr[uint8] = "-"
     tot: uint64 = 0
     fr: uint64 = 0
-    k: uint32 = nv_df(0, &tot, &fr)
-    if proc_flash_mounted != 0 and k != 0:
-        if k == 2:
-            _df_line(b, "flash0        /n/flash     hmfs   rw  ", tot, fr)
-        else:
-            _df_line(b, "flash0        /n/flash     norfs  rw  ", tot, fr)
-    if nv_df(1, &tot, &fr) != 0:
-        _df_line(b, "card0         /n/card      hmfs   rw  ", tot, fr)
-
-
-@noinline
-def _df_line(b: Ptr[PBuf], head: Ptr[uint8], tot: uint64, fr: uint64):
-    pb_s(b, head)
-    pb_c(b, 32)
-    pb_u(b, tot, 0, 32)
-    pb_c(b, 32)
-    pb_u(b, fr, 0, 32)
-    pb_c(b, 10)
+    known: uint32 = 0
+    ro: uint32 = cast[uint32]((info[0] & MRDONLY) != 0)
+    if c == 116:
+        dev = "tmpfs"
+        ty = "tmpfs"
+        fr = km_data_avail()
+        tot = pa_pages_live * PAGE_SIZE + fr
+        known = 1
+    elif c == 99:
+        dev = "dev"
+        ty = "devfs"
+    elif c == 114:
+        dev = "rom"
+        ty = "romfs"
+        ro = 1
+    elif c == 100:
+        dev = "fd"
+        ty = "fd"
+    elif c == 112:
+        dev = "proc"
+        ty = "proc"
+    elif c == 115:
+        dev = "srv"
+        ty = "srv"
+    elif c == 102:
+        dev = "sd0"
+        ty = "vfat"
+        if proc_fat_mounted != 0 and fat_df(&tot, &fr) != 0 and fr != FAT_DF_UNKNOWN:
+            known = 1
+    elif c == 110 or c == 104:
+        dev = "flash0"
+        ty = "norfs"
+        card: uint32 = 0
+        if c == 104:
+            dev = "card0"
+            ty = "hmfs"
+            card = 1
+        k2: uint32 = nv_df(card, &tot, &fr)
+        if k2 == 2:
+            ty = "hmfs"
+        if k2 != 0 and (card != 0 or proc_flash_mounted != 0):
+            known = 1
+    elif c == 77:
+        ty = "9p"
+        nl: uint64 = p9c_name(cast[uint64](info[2]), &nm[0], 64)
+        if nl != 0:
+            nm[nl] = 0
+            dev = &nm[0]
+    if whole == 0:
+        dev = to                        # a part of a server: its source
+    _pad(b, dev, 14)
+    _pad(b, frm, 13)
+    _pad(b, ty, 7)
+    if ro != 0:
+        pb_s(b, "ro")
+    else:
+        pb_s(b, "rw")
+    if (info[0] & MORDER) == MBEFORE:
+        pb_s(b, ",before")
+    elif (info[0] & MORDER) == MAFTER:
+        pb_s(b, ",after")
+    if (info[0] & MCREATE) != 0:
+        pb_s(b, ",create")
+    if known != 0:
+        pb_c(b, 32)
+        pb_u(b, tot, 0, 32)
+        pb_c(b, 32)
+        pb_u(b, fr, 0, 32)
+        pb_c(b, 10)
+    else:
+        pb_s(b, " - -\n")
 
 
 def _cl(b: Ptr[PBuf], label: Ptr[uint8], v: uint64):
@@ -882,7 +964,7 @@ def proc_render(which: uint32, buf: Ptr[uint8], cap: uint64) -> uint64:
     elif which == PROC_MEMINFO:
         _render_meminfo(b)
     elif which == PROC_MOUNTS:
-        _render_mounts(b)
+        pb.n = proc_render_mounts(current_thread()[0].nsg, buf, cap)
     elif which == PROC_REALTIME:
         _render_realtime(b)
     elif which == PROC_POWER:

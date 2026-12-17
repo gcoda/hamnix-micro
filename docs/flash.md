@@ -109,7 +109,7 @@ when the command ends; a program's files are closed when it ends), at
 `halt`, and at `echo sync > /dev/flashctl`. Between those moments the
 file's old content is what a reader, and a power cut, find.
 
-**df** (`/proc/mounts`) shows the size, what is used and what a new file
+**df** (`/proc/mounts`, the namespace's binds and mounts) shows the size, what is used and what a new file
 could still take (`df -h` with a unit). `cat /dev/flashctl` has everything else:
 
 ```
