@@ -185,6 +185,7 @@ otype 'edit /sd/music/part1.raw'        # 43 KB: more than the editor holds
 okey enter
 sh 'sleep 2'
 frame editor-big
+sh 'echo big-ps; ps'                    # flick's block with the editor's text at its 16 KB (GROW_flick)
 touch_ swipe 160 2 160 200
 key f3                                  # the terminal again, through the open apps
 touch_ tap 160 240

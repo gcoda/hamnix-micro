@@ -288,6 +288,13 @@ def main(fdir, font, shell):
     # lists' places): with Files open the block is 96 KB since.)
     check(kf is not None and ke is not None and kz is not None and kf <= 96 and ke <= 96 and kz <= 80,
           f'memory: flick\'s block (80 KB at home) grows for Files ({kf} KB) and the editor ({ke} KB), within its 96 KB, and shrinks when they close ({kz} KB, the clipboard kept)')
+    # the editor's text at its 16 KB (a file of 43 KB, read-only): the
+    # largest block flick asks for, 112 KB, which GROW_flick
+    # (boards/teensy41/board.mk) keeps free behind it since 2026-12-16 (88
+    # KB before: Files' 96 and the editor's 112 were not kept)
+    kb = flick_kb('big-ps')
+    print(f'flick\'s block with the editor\'s text at 16 KB: {kb} KB')
+    check(kb is not None and kb <= 112, f'memory: with the editor full flick\'s block is {kb} KB, within the 112 KB GROW_flick keeps for it')
     m = re.search(r'files-end\s*\n(?:.*\n){0,40}?ProgArenaFailed:\s+(\d+)', txt)
     check(m is not None and m.group(1) == '0', 'memory: no program arena allocation failed')
 

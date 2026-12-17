@@ -865,6 +865,7 @@ grow into: tried, and left.)
 | after both close | 48 KB while the clipboard holds something, else 40 KB |
 | since six terminals (2026-12-14) | the grids of five more terminals are flick's static data: the block is 64 KB at home (48 with three, 2026-12-12), 80 with Files or the editor, and `GROW_flick` is 88 KB; all of it in PSRAM where there is some |
 | since the phone's polish and the polish pass (both 2026-12-15) | the block is 80 KB at home and 96 KB with Files or the editor (section 6f has the arithmetic) |
+| `GROW_flick` 112 KB (2026-12-16) | the largest block flick asks for: the editor's text at its 16 KB, 112 KB (measured in `kitsys_files`, a 43 KB file opened). It is no limit: it is how much room the kernel keeps free behind flick's block when it places it, so that Files' 96 KB and the editor's 112 KB can be grown into; at 88 KB the room beyond 88 was not kept and a program loaded after flick could take it. The same 128 KB alignment as at 88 (section 6f; emulator only) |
 | `/bin/edit` | 1.2 KB of flash; a 10 KB block for the moment it runs |
 | icons (2 at 32 pixels, 12 at 16) | 2.9 KB of the kernel's flash |
 | kernel heap | nothing kept. Reading a folder takes the kernel's listing window (8 KB; the handbook's section 17, "How large a directory may be") for a moment; `fs/hvfs.ad` takes a quarter of that, down to 512 bytes, when the heap has no 8 KB piece (with the terminal open it has a few KB, in pieces), so folders list then too |
@@ -1077,7 +1078,9 @@ home, as since the phone's polish; with Files open it is now 96 KB, not
 its 8 KB stack and Files' tables with the clipboard (4,736 bytes), and
 these 336 bytes do not fit them. It is in PSRAM, and goes back to 80 KB
 when Files closes. `GROW_flick` (88 KB, written for a flick of 64 KB at
-home) was not changed: it wants a look now that flick is 80.
+home) was not changed: it wants a look now that flick is 80. (Looked at
+2026-12-16: raised to 112 KB, the block with the editor full, not lowered:
+the table above.)
 
 Tested in `kitpolish` (`tests/imxrt/kitpolish.sh`, a step of `make
 test-teensy`; its session `kitpolish_session.sh`, its checks

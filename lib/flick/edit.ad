@@ -67,7 +67,7 @@ EC_LNUM: uint32 = 0x555566
 EC_SEL: uint32 = 0x24406a
 EC_BOX: uint32 = 0x24243a
 
-ED_MAX: uint32 = 16384              # the most text the editor holds (flick's block: 72 KB at most, GROW_flick)
+ED_MAX: uint32 = 16384              # the most text the editor holds (flick's block: 112 KB then, GROW_flick)
 ED_TB: int32 = 40                   # the toolbar (28 until 2026-12-16: its buttons were 32 x 22, too small for a finger)
 ED_FB: int32 = 28                   # a row of the find bar
 ED_LH: int32 = 13                   # a row of text

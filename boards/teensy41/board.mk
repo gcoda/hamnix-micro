@@ -41,10 +41,18 @@ GROW_cut := 131072
 GROW_uniq := 196608
 GROW_exportfs := 65536
 # flick's heap (lib/flick/fheap.ad: Files' tables, the editor's text, the
-# clipboard) behind its 64 KiB (40 until 2026-12-12, 48 until 2026-12-14:
-# the grids of two and then five more terminals, lib/flick/term.ad, TM_MAX):
-# an 88 KiB region, in the PSRAM (EXTMEM_flick below).
-GROW_flick := 90112
+# clipboard) behind its data and stack.  GROW_flick is no limit: it is how
+# far the kernel keeps the memory behind flick's block free when it places
+# it (kernel/proc.ad _block_alloc), so that the block can grow there.  The
+# block is 80 KiB at home (8 KiB of stack, 69 KB of data and .bss), 96 KiB
+# with Files open (4,736 bytes of tables) and 112 KiB with the editor's
+# text at its 16 KiB (ED_MAX, lib/flick/edit.ad; + 1 KiB of its tables):
+# blocks grow in eighths of the 128 KiB region flick is aligned to.  It
+# was 88 KiB (since 2026-12-12, when the block was 64 KiB at home), so the
+# room for Files and the editor beyond 88 KiB was not kept and could be
+# taken by a program loaded after flick ("no memory" with megabytes of
+# PSRAM free).  112 KiB since 2026-12-16 (the same 128 KiB alignment).
+GROW_flick := 114688
 # Where programs' memory comes from when PSRAM is fitted (kernel/proc.ad
 # _place; without PSRAM everything is on-chip): a block that is or may grow
 # to 128 KiB goes to PSRAM first (PROC_EXT_MIN, config.ad), and these choose
