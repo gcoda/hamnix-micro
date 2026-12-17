@@ -32,6 +32,9 @@
 #                        $B/modem.log is its log
 #                        and the card has etc/phone.conf (poll 20, sleep on):
 #                        the boot shell starts phoned as a service
+#   KITSYS_LATENESS=GAP:STALL  the emulator stopped for 1..STALL ms every
+#                        0..GAP ms (tests/imxrt/lateness.py): a busy host on
+#                        purpose, for the checks that must not depend on it
 #   KITSYS_MODEM=NAME    ... the modem's personality (generic, simcom,
 #                        quectel; default quectel)
 set -uo pipefail
@@ -139,7 +142,17 @@ for f in $B/gen/mp3/*.mp3; do $B/mp3ref/mp3ref "$f" $B/mp3ref/$(basename "$f" .m
 # clock is not the same from run to run, and no check may depend on it.
 # One did: the underrun part, until the driver stopped starting a dry
 # stream on less than a block (drivers/audio/audio.ad).  The amounts of
-# sound, their order and their content do not depend on it.
+# sound, their order and their content do not depend on it.  Two more did
+# until 2026-12-16 (kitsys_session.sh): the parts' "sleep 1" before the
+# capture is stopped (m8.mp3's last frames still to come) and the sounds
+# timed by the system's clock to hit the output's ramp down after its idle
+# time (all missed it).  Both now wait by the sound's clock: drain() for
+# the frames to have gone out, wout() for the sink's place (the model's
+# "out").  Shown with the host's lateness made on purpose: the emulator
+# stopped (SIGSTOP) for 1 to 30 ms at random every 0 to 40 ms, the way a
+# busy host leaves it (KITSYS_LATENESS=40:30), 18 of 18 runs failed the
+# ramp check and 4 of 18 m8.mp3 before; after, 0 of 30 (and 0 of 18 at
+# 150:15).
 QFLAGS="-M mps2-an500 -nographic -monitor none -serial stdio -no-reboot -icount shift=0,sleep=on"
 rm -f $B/uart.in $B/frames.bin $B/audio.bin; mkfifo $B/uart.in; : > $B/shell.out
 if [ -n "$QPHONE" ]; then
@@ -151,6 +164,13 @@ if [ -n "$QPHONE" ]; then
 fi
 setpriv --pdeathsig TERM timeout 1800 "$QEMU" $QFLAGS -serial file:$B/frames.bin -serial file:$B/audio.bin $QPHONE -device loader,file=$B/card.img,addr=0x20200000 -kernel $B/hmicro.elf <$B/uart.in >$B/shell.out 2>$B/shell.err &
 QPID=$!; exec 9>$B/uart.in
+# KITSYS_LATENESS=GAP:STALL: a busy host on purpose (tests/imxrt/lateness.py)
+LPID=""
+if [ -n "${KITSYS_LATENESS:-}" ]; then
+    QEMUPID=""     # QEMU itself, the child of the timeout that $QPID is
+    for i in $(seq 50); do QEMUPID=$(ps -o pid= --ppid $QPID | head -1); QEMUPID=${QEMUPID// /}; [ -n "$QEMUPID" ] && break; sleep 0.1; done
+    [ -n "$QEMUPID" ] && { python3 -I tests/imxrt/lateness.py $QEMUPID ${KITSYS_LATENESS/:/ } > $B/lateness.log 2>&1 & LPID=$!; }
+fi
 wait_for() { local n="${2:-1}" i=0; while [ "$(grep -cF -- "$1" $B/shell.out 2>/dev/null)" -lt "$n" ]; do i=$((i+1)); [ $i -gt 900 ] && return 1; kill -0 $QPID 2>/dev/null || return 1; sleep 0.1; done; }
 say() { printf '%s' "$1" >&9; }
 m=0
@@ -182,6 +202,7 @@ else
     bad "the shell never printed its prompt"
 fi
 wait $QPID; exec 9>&-; rm -f $B/uart.in
+[ -n "$LPID" ] && { kill $LPID 2>/dev/null; wait $LPID 2>/dev/null; echo "[kitsys] info: $(cat $B/lateness.log)"; }
 if [ -n "$MODEMPID" ]; then
     ( echo quit > $B/modem.ctl ) & qw=$!
     for i in $(seq 30); do kill -0 $MODEMPID 2>/dev/null || break; sleep 0.1; done

@@ -56,10 +56,15 @@
 #                      little-endian.  Read: "fs F rem R te 0|1 mqs 0|1
 #                      frames N empty N unserved N overflow N badcfg N
 #                      dmairqs N irqs N fifoerr N dmaerr N captured N
-#                      ticks N bench N turns N": fs is the rate the clock registers make by
+#                      ticks N bench N firstempty MS/OUT turns N out N": fs is the rate the clock registers make by
 #                      the model's own arithmetic (rem: millionths of a Hz
 #                      over), mqs 1 when the SAI, GPR2 (MQS on, divider 0)
-#                      and the clock gates are as MQS needs
+#                      and the clock gates are as MQS needs; out: where
+#                      the sink is (0 off, 1 sound, 2 ramp up, 3 ramp down,
+#                      4 and 5 0 V held, 6 off at its next block), for a
+#                      test that waits by the sound's clock; firstempty:
+#                      when (system ms) a tick of the bit clock first found
+#                      the FIFO empty and where the sink was ("-": never)
 #   /dev/model/battery PERCENT MILLIVOLTS charging|discharging|full ("-"
 #                      for one the gauge does not know): a fuel gauge with
 #                      that reading is on the board, and /dev/battery
@@ -99,7 +104,7 @@ from tests.imxrt.models.ft6336_model import ftm_reset, ftm_touch, ftm_lift, ftm_
 from soc.imxrt.reg import reg_rd
 from drivers.rtc.snvsdev import snvs_start
 from tests.imxrt.models.snvs_model import msn_reset, msn_clock_fn, msn_clock_set
-from soc.imxrt1062.mqs import mqs_init, mqs_start, mqs_stop, mqs_irqs, mqs_fifo_errors, mqs_dma_errors, mqs_turns, MQS_BLOCK, MQS_RATE_MIN, MQS_RATE_MAX
+from soc.imxrt1062.mqs import mqs_init, mqs_start, mqs_stop, mqs_irqs, mqs_fifo_errors, mqs_dma_errors, mqs_turns, mqs_phase, mqs_on, MQS_BLOCK, MQS_RATE_MIN, MQS_RATE_MAX
 from drivers.audio.audio import audio_init, audio_fill, au_s, au_cap, au_on, au_ring0, au_hw_rate, au_gain, AS_USED, AS_RING, AS_BOARD, AU_NS
 from tests.imxrt.models.sai_model import msa_tick, msa_fs, msa_mqs_ok, msa_out_fn, msa_out_set, msa_tcsr, msa_frames, msa_empty, msa_unserved, msa_overflow, msa_badcfg
 from tests.imxrt.models.edma_model import mdm_irq_fn, mdm_irq_set, mdm_irqs
@@ -629,6 +634,7 @@ kau_fs: uint32 = 0
 kau_cap: uint32 = 0
 kau_captured: uint64 = 0
 kau_ticks: uint64 = 0
+kau_e_at: uint64 = 0                    # the first FIFO-empty tick: system ms << 8 | where the sink was (out) << 4 ... (_audio_rd)
 kau_bench: uint64 = 0                   # TIMER1 counts (25 MHz) the last bench took
 
 
@@ -668,7 +674,13 @@ def model_timer_handler():
     kau_acc = kau_acc + cast[uint64](kau_fs)
     n: uint32 = cast[uint32](kau_acc / cast[uint64](KAU_TICK_HZ))
     kau_acc = kau_acc % cast[uint64](KAU_TICK_HZ)
+    e0: uint64 = msa_empty
     msa_tick(n)
+    if msa_empty != e0 and kau_e_at == 0:
+        ph: uint64 = 0
+        if mqs_on != 0:
+            ph = cast[uint64](mqs_phase) + 1
+        kau_e_at = (sched_now() << 8) | (ph << 4) | 1
     cpu_irq_restore(irq)
 
 
@@ -734,8 +746,25 @@ def _audio_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     dt_u(&o, kau_ticks)
     dt_s(&o, " bench ")
     dt_u(&o, kau_bench)
+    # the first tick that found the FIFO empty: the system's ms and where
+    # the sink was then (as "out" below), "-" when none did
+    dt_s(&o, " firstempty ")
+    if kau_e_at == 0:
+        dt_c(&o, 45)
+    else:
+        dt_u(&o, kau_e_at >> 8)
+        dt_c(&o, 47)
+        dt_u(&o, (kau_e_at >> 4) & 15)
     dt_s(&o, " turns ")
     dt_u(&o, cast[uint64](mqs_turns))
+    # where the output is: 0 off, else 1 + the sink's phase (1 sound, 2
+    # ramp up, 3 ramp down, 4 and 5 0 V held, 6 off at the next block):
+    # a test waits for a phase by the sound's own clock
+    ph: uint64 = 0
+    if mqs_on != 0:
+        ph = cast[uint64](mqs_phase) + 1
+    dt_s(&o, " out ")
+    dt_u(&o, ph)
     dt_c(&o, 10)
     return devtree_text(&t[0], o.n, buf, n, pos)
 

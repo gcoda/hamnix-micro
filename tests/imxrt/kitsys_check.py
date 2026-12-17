@@ -731,8 +731,12 @@ def main(fdir, font, shell):
     if f:
         check(text_at(f, 100, 50, 'Ab tone', TXT, 2) and text_at(f, 100, 82, 'Playing', DIM), 'music: next: "Ab tone" playing')
     check(c.get('title') == 'Ab tone' and c.get('state') == 'playing' and c.get('rate') == '16000', f'music: /dev/audioctl: Ab tone playing at 16000 Hz ({c.get("title")}, {c.get("state")}, {c.get("rate")})')
-    c = ctl('music-6')
-    check(c.get('title') in ('high-96k', 'low-8bit', 'sine-marker') and int(c.get('underruns', '0').split()[0]) == 1, f'music: played on to the next files by itself ({c.get("title")}, {c.get("state")}), no underrun added')
+    c5, c = c, ctl('music-6')
+    # (on a failure: the count and silence at music-5 and music-6, and each
+    # stream's own count, to say where an extra one came from)
+    sl = re.search(r'\nmusic-6\s*\n((?:.*\n){0,20})', txt)
+    sl = [l for l in (sl.group(1).splitlines() if sl else []) if l.startswith('stream ')]
+    check(c.get('title') in ('high-96k', 'low-8bit', 'sine-marker') and int(c.get('underruns', '0').split()[0]) == 1, f'music: played on to the next files by itself ({c.get("title")}, {c.get("state")}), no underrun added (underruns and silence: at music-5 {c5.get("underruns")}, at music-6 {c.get("underruns")}; {sl})')
     c = ctl('music-7')
     check(c.get('state') in ('idle', 'off') and c.get('buffer', '').split()[2] == '0', f'music: closed: the sound stopped, nothing queued ({c.get("state")}, {c.get("buffer")})')
     f = need('music-notes')

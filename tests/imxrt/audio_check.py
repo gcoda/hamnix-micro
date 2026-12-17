@@ -360,12 +360,17 @@ def mix_wait(txt):
         ok('rate N mix: a 44100 Hz sound into the output that runs at 22050 Hz with only a paused stream: written in %s ms (20 at most), the output not stopped for it (still 22050 Hz, %d starts)' % (m.group(1), a[2]))
     else:
         bad('rate N mix: into the running 22050 Hz output: took %s ms; /dev/audioctl before %s, after %s (state, rate, starts)' % (m.group(1) if m else '?', b, a))
-    m = re.search(r'^mixw-down((?: \d+){7})\s*\n.* turns (\d+)\s*$', txt, re.M)
-    ts = [int(x) for x in m.group(1).split()] if m else []
-    if m and max(ts) <= 20 and int(m.group(2)) >= 1:
-        ok('rate N mix: seven sounds, six of them 2.08 to 2.33 s after the one before (the idle time is 2 s, the ramp down 0.1 s): %s ms each (20 at most); %s of them found the output in its ramp down, which turned round' % (' '.join(str(t) for t in ts), m.group(2)))
+    # mixw-down TURNS-BEFORE then pairs: the sink's place ("out" of the
+    # model) waited for, the ms the sound's writer took; the first sound
+    # starts the idle time
+    m = re.search(r'^mixw-down((?: -?\d+){10})\s*\n.* turns (\d+) out \d+\s*$', txt, re.M)
+    v = [int(x) for x in m.group(1).split()] if m else []
+    if v:
+        ms, at, dt = [v[1], v[3], v[5], v[7], v[9]], [v[2], v[4], v[6], v[8]], int(m.group(2)) - v[0]
+    if v and max(ms) <= 20 and at[0] == 3 and at[1] == 3 and at[2] in (4, 5) and at[3] == 0 and dt == 3:
+        ok('rate N mix: sounds written as the output ramps down after its idle time, half way down, while it holds 0 V, and once it is off: %s ms each (20 at most); the first three turned the ramp round (turns +%d), the last started the output' % (' '.join(str(x) for x in ms[1:]), dt))
     else:
-        bad('rate N mix: sounds at the output\'s ramp down: ms each %s, turns %s (20 ms at most; one turn at least)' % (ts, m.group(2) if m else '?'))
+        bad('rate N mix: sounds at the output\'s ramp down: %s (turns before, then ms of the first; where the sink was (3 ramp down, 4-5 0 V, 0 off) and the ms of each: 20 ms at most, and 3 turns: %s)' % (v, (int(m.group(2)) - v[0]) if v else '?'))
     b, a = ctl('mixw-plain-before'), ctl('mixw-plain-after')
     m = re.search(r'^mixw-plain (\d+)\s*$', txt, re.M)
     if b and a and m and b[1] == 22050 and a[1] == 44100 and a[2] == b[2] + 1 and 80 <= int(m.group(1)) <= 300:
@@ -401,7 +406,8 @@ def main(argv):
         if int(mqs) != 1:
             bad(info + ': the SAI / GPR2 / clock gates are not set up for MQS')
         if int(empty) or int(unserved) or int(overflow) or int(badcfg) or int(fifoerr) or int(dmaerr):
-            bad(info + ': model errors: FIFO empty %s, unserved %s, overflow %s, bad set-up %s, FIFO errors %s, DMA errors %s' % (empty, unserved, overflow, badcfg, fifoerr, dmaerr))
+            fe = re.search(r'seg-%s\s*\n.* firstempty (\S+)' % re.escape(name), txt)
+            bad(info + ': model errors: FIFO empty %s, unserved %s, overflow %s, bad set-up %s, FIFO errors %s, DMA errors %s (the first empty at system ms / sink place: %s)' % (empty, unserved, overflow, badcfg, fifoerr, dmaerr, fe.group(1) if fe else '?'))
         else:
             ok(info + ': the FIFO never ran empty, every DMA request served (%s DMA interrupts so far)' % dmairqs)
         if name == 'notify':

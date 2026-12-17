@@ -43,30 +43,38 @@ sh "echo panel-rb; grep 'panel: read back' /dev/kmesg; cat /dev/screen/ctl"
 # ---- sound (docs/audio.md; tests/imxrt/audio_check.py checks the capture) ----
 # Each part: capture on, play, wait for the ring to drain, capture off, then
 # "seg-NAME" and the model's counters, then /dev/audioctl.
-seg() { sh "echo capture off > /dev/model/audio; echo seg-$1; cat /dev/model/audio; cat /dev/audioctl"; }
+seg() { sh "echo capture off > /dev/model/audio; echo seg-$1; cat /dev/model/audio; cat /dev/audioctl; echo seg-at \$(cat /dev/ticks)"; }
+# Wait, by the sound's clock, until what was played has gone out: no stream
+# left (a stream ends when its ring has played out), then 1024 more frames
+# from the SAI model (the two blocks of the DMA's buffer and the FIFO), or
+# the output off.  Until 2026-12-16 a part slept 1 s of the system's clock
+# here; on a busy PC the sound's clock falls behind it (kitsys.sh, -icount),
+# and with the host stalled a third of the time m8.mp3's last 112 frames were
+# still to come when the capture stopped (2 of 6 runs).
+sh 'def drain(): { for i in range(500): { if "streams 0\n" in open("/dev/audioctl").read(): { break } ; sleep 0.02 } ; f0 = int(open("/dev/model/audio").read().split()[9]) ; for i in range(500): { m = open("/dev/model/audio").read().split() ; if m[5] == "0" or int(m[9]) >= f0 + 1024: { break } ; sleep 0.01 } }'
 sh 'cat /dev/audioctl'
 sh 'ls /sd/music'
 sh 'echo vol 100 > /dev/audioctl'
 for f in sine-marker adpcm low-8bit high-96k; do
     sh 'echo capture on > /dev/model/audio'
     sh "play /sd/music/$f.wav"
-    sh 'sleep 1'
+    sh 'drain()'
     seg $f.wav
 done
 # MP3 (lib/mp3/minimp3.ad): four files, and one started 1 s in (play -t)
 for f in s44 m22v m8 st48; do
     sh 'echo capture on > /dev/model/audio'
     sh "play /sd/mp3/$f.mp3"
-    sh 'sleep 1'
+    sh 'drain()'
     seg $f.mp3
 done
 sh 'echo capture on > /dev/model/audio'
 sh 'play -t 1000 /sd/mp3/s44.mp3'
-sh 'sleep 1'
+sh 'drain()'
 seg s44.mp3_t1000
 sh 'echo capture on > /dev/model/audio'
 sh 'play -s 150 /sd/mp3/st48.mp3'
-sh 'sleep 1'
+sh 'drain()'
 seg st48.mp3_s150
 sh 'play -i /sd/mp3/s44.mp3 /sd/mp3/m22v.mp3 "/sd/books/One File.mp3"'
 # an underrun: the second half written 1 s after the first, through the
@@ -81,7 +89,7 @@ sh 'play -i /sd/mp3/s44.mp3 /sd/mp3/m22v.mp3 "/sd/books/One File.mp3"'
 # rest, and a second underrun: when the sound's clock had slipped against
 # the system's on a busy host (kitsys.sh), 2 of 24 runs.
 sh 'echo capture on > /dev/model/audio'
-sh 'echo rate 44100 > /dev/audioctl; f = open("/dev/audio", "wb") ; f.write(open("/sd/music/part1.raw", "rb").read()) ; sleep 1 ; b = open("/sd/music/part2.raw", "rb").read() ; f.write(b[:256]) ; sleep 0.008 ; f.write(b[256:]) ; f.close() ; sleep 1'
+sh 'echo rate 44100 > /dev/audioctl; f = open("/dev/audio", "wb") ; f.write(open("/sd/music/part1.raw", "rb").read()) ; sleep 1 ; b = open("/sd/music/part2.raw", "rb").read() ; f.write(b[:256]) ; sleep 0.008 ; f.write(b[256:]) ; f.close() ; drain()'
 seg underrun
 # the mixer (drivers/audio/audio.ad): every open of /dev/audio a stream.
 # Three plays at once, each started a little after the one before; two that
@@ -90,16 +98,16 @@ seg underrun
 # last stream line), then paused and its play ended; one at 22050 Hz over
 # one at 44100
 sh 'echo capture on > /dev/model/audio'
-sh 'play -q /sd/mp3/mix/mix-a.wav &; sleep 0.15 ; play -q /sd/mp3/mix/mix-b.wav &; sleep 0.1 ; play -q /sd/mp3/mix/mix-c.wav ; echo mix3-ctl ; cat /dev/audioctl ; sleep 1.5'
+sh 'play -q /sd/mp3/mix/mix-a.wav &; sleep 0.15 ; play -q /sd/mp3/mix/mix-b.wav &; sleep 0.1 ; play -q /sd/mp3/mix/mix-c.wav ; echo mix3-ctl ; cat /dev/audioctl ; drain()'
 seg mix3
 sh 'echo capture on > /dev/model/audio'
-sh 'play -q /sd/mp3/mix/loud-a.wav &; sleep 0.1 ; play -q /sd/mp3/mix/loud-b.wav ; sleep 1'
+sh 'play -q /sd/mp3/mix/loud-a.wav &; sleep 0.1 ; play -q /sd/mp3/mix/loud-b.wav ; drain()'
 seg clip
 sh 'echo vol 50 > /dev/audioctl ; echo capture on > /dev/model/audio'
 sh 'play -q /sd/mp3/mix/mix-a.wav &; sleep 0.1 ; play -q "/sd/music/A long tone.wav" &; sleep 2 ; for l in $(grep "^stream " /dev/audioctl) { sid = l.split()[1] ; spid = l.split()[3] } ; echo stream $sid vol 50 > /dev/audioctl ; echo vol-ctl ; cat /dev/audioctl ; sleep 0.6 ; echo stream $sid pause > /dev/audioctl ; sleep 0.3 ; echo kill > /proc/$spid/ctl ; sleep 0.5'
 seg vol
 sh 'echo vol 100 > /dev/audioctl ; echo capture on > /dev/model/audio'
-sh 'play -q /sd/mp3/mix/mix-a.wav &; sleep 0.1 ; play -q /sd/music/low-8bit.wav ; sleep 1.5'
+sh 'play -q /sd/mp3/mix/mix-a.wav &; sleep 0.1 ; play -q /sd/music/low-8bit.wav ; drain()'
 seg resample
 sh 'play /sd/music/bad-24bit.wav; echo play-status $status'
 sh 'play /sd/music/none.wav; echo play-status $status'
@@ -110,18 +118,27 @@ sh 'sleep 3; echo idle-check; cat /dev/audioctl'   # off again after the idle ti
 # played and paused: the output runs on at 22050 with nothing playing.  A
 # 44100 Hz sound is written into that, timed (/dev/ticks, ms) from its
 # `rate` command to the close of /dev/audio: mixed in, resampled, the
-# output not started again.  Then six more, each a little later after the
-# one before than the output's idle time (2 s): they come while the output
-# ramps down (MQS: 100 ms and two blocks) or just before or after, and
-# must not wait for the ramp either (the sink turns round: "turns" of
-# /dev/model/audio).  Last, the same sound with a plain `rate 44100` into
+# output not started again.  Then four more, each when the output has
+# been idle for its idle time (2 s) and ramps down (MQS: 100 ms and two
+# blocks at 0 V) or is off: they must not wait for the ramp either (the
+# sink turns round: "turns" of /dev/model/audio).  Last, the same sound with a plain `rate 44100` into
 # the paused 22050 Hz output: that one waits for the ramp and starts the
 # output at its own rate, as before.  Every timed step is on one line (the
 # guest's time).
 sh 'def tk(): { return int(open("/dev/ticks").read()) }'
 sh 'def snd(r): { a = tk() ; f = open("/dev/audioctl", "w") ; f.write(r) ; f.close() ; f = open("/dev/audio", "w") ; f.write("abcd" * 4000) ; f.close() ; return tk() - a }'
 sh 'play -q "/sd/music/A long tone.wav" &; sleep 0.5 ; echo pause > /dev/audioctl ; echo mixw-before ; cat /dev/audioctl ; a = snd("rate 44100 mix") ; echo mixw-running $a ; sleep 0.3 ; echo mixw-after ; cat /dev/audioctl'
-sh 't = "" ; for w in ["2.08", "2.13", "2.18", "2.23", "2.28", "2.33"]: { a = snd("rate 44100 mix") ; sleep $w ; t = t + " " + str(a) } ; a = snd("rate 44100 mix") ; echo mixw-down$t $a ; cat /dev/model/audio'
+# The sounds at the ramp down are written when the sink is where they are
+# meant to hit it (the model's "out", polled every 2 ms of the guest's
+# time): as its ramp down begins, half way down it (50 ms into the 104 ms),
+# while it holds 0 V, and once it is off.  Until 2026-12-16 they came 2.08
+# to 2.33 s after the one before, by the system's clock, while the idle
+# time and the ramp go by the sound's: on a busy PC the sound's clock falls
+# behind the system's (kitsys.sh, -icount) and every one of the seven
+# missed the ramp ("turns 0", 1 of 7 loaded runs).  A 50 ms sleep can only
+# be shorter by the sound's clock, so it stays inside the ramp.
+sh 'def wout(lo, hi): { for i in range(2000): { o = int(open("/dev/model/audio").read().split()[-1]) ; if o >= lo and o <= hi: { return o } ; sleep 0.002 } ; return -1 }'
+sh 'tb = open("/dev/model/audio").read().split()[-3] ; a1 = snd("rate 44100 mix") ; p1 = wout(3, 3) ; b1 = snd("rate 44100 mix") ; p2 = wout(3, 3) ; sleep 0.05 ; b2 = snd("rate 44100 mix") ; p3 = wout(4, 5) ; b3 = snd("rate 44100 mix") ; p4 = wout(0, 0) ; b4 = snd("rate 44100 mix") ; echo mixw-down $tb $a1 $p1 $b1 $p2 $b2 $p3 $b3 $p4 $b4 ; cat /dev/model/audio'
 sh 'echo resume > /dev/audioctl ; sleep 0.3 ; echo pause > /dev/audioctl ; echo mixw-plain-before ; cat /dev/audioctl ; a = snd("rate 44100") ; echo mixw-plain $a ; sleep 0.3 ; echo mixw-plain-after ; cat /dev/audioctl'
 sh 'for l in $(grep "^stream " /dev/audioctl) { spid = l.split()[3] } ; echo kill > /proc/$spid/ctl ; echo flush > /dev/audioctl ; echo resume > /dev/audioctl ; sleep 3 ; echo mixw-end ; cat /dev/audioctl'
 

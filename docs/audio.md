@@ -452,8 +452,13 @@ has ended and its ring has played out.
   (handbook 12b), flick takes every waiting line in one turn of its loop
   with one chime, and a `mix` sound's write returns at once (1 ms in the
   kit test, `tests/imxrt/audio_check.py` `mix_wait`: into the running
-  22050 Hz output, and seven sounds timed around the ramp down, of which
-  the sink turned round for five). What still waits, for the ramp, is a
+  22050 Hz output, and four sounds written where the sink is meant to be
+  found, by the model's own report of it: as its ramp down begins, half way
+  down, while it holds 0 V, and once it is off; the first three turn it
+  round). The test waits for those places by the sound's clock (2026-12-16:
+  timed by the system's clock, 2.08 to 2.33 s after the one before, the
+  sounds all missed the ramp on a busy PC, whose emulator's sound clock
+  falls behind the system's; `tests/imxrt/kitsys.sh`). What still waits, for the ramp, is a
   plain `rate N` (a player's file at another rate: 145 ms in the test).
   Costs on the Teensy: the kernel +1.9 KB of code and 48 bytes with the
   plumber's queue and the stat change of the same day; flick +0.3 KB.
