@@ -25,6 +25,7 @@ mount checks are replaced by one line, "[pcmount] skipped: REASON".
 Prints "[pcmount] ok:" or "FAIL:" per check; exit status = failures.
 """
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -45,6 +46,33 @@ def check(cond, msg):
     print(("[pcmount] ok: " if cond else "[pcmount] FAIL: ") + msg, flush=True)
     if not cond:
         fails += 1
+
+
+def holders(d):
+    """The mount namespaces that still have a mount at d, by a process of each (readable ones), and the
+    FUSE connections the kernel has, each with its waiting requests: "conn N waiting W ...; ns ... NAME(PID)"."""
+    conns = []
+    try:
+        for c in sorted(os.listdir("/sys/fs/fuse/connections")):
+            try:
+                conns.append("conn %s waiting %s" % (c, open("/sys/fs/fuse/connections/%s/waiting" % c).read().strip()))
+            except OSError:
+                pass
+    except OSError:
+        pass
+    seen = {}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            ns = os.readlink(os.path.join("/proc", pid, "ns", "mnt"))
+            if ns in seen:
+                continue
+            if any(" %s " % d in l for l in open(os.path.join("/proc", pid, "mountinfo"))):
+                seen[ns] = "%s(%s)" % (open(os.path.join("/proc", pid, "comm")).read().strip(), pid)
+        except OSError:
+            continue
+    return "; ".join(conns) + "; mounted at DIR in: " + (" ".join("%s %s" % kv for kv in seen.items()) or "no namespace this user can read")
 
 
 def who_in(d):
@@ -125,7 +153,8 @@ def main(argv):
     else:
         log = open(os.path.join(work, "mount.log"), "w")
         p = subprocess.Popen([sys.executable, "-I", os.path.join(TOOLS, "hm9p.py"), "--cmd", emu, "mount", mnt],
-                             stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=dict(os.environ, HMFUSE_TIMEOUT="3"))
+                             stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=dict(os.environ, HMFUSE_TIMEOUT="3", HM9P_STACKS="1"))
+        nsp = None                              # a process in a mount namespace of its own (below)
         try:
             t0 = time.time()
             while time.time() - t0 < 120 and not mounted(mnt) and p.poll() is None:
@@ -205,6 +234,18 @@ def main(argv):
             # the tool after close() has returned, one request at a time over the serial line; the last
             # file was closed a moment ago, and the read before it held every request up for 5 s).  A
             # user tries again, and so does this, every half second for 20 s, saying so.
+            # A copy of the mount in another mount namespace, as any program that makes one while DIR is
+            # mounted has (unshare, bubblewrap, a service's private /tmp): the unmount here does not end
+            # it, and until 2026-12-16 the tool then waited for ever on /dev/fuse (the gates' "still
+            # running after 40 s"; tools/hmfuse.py now also ends when DIR is gone from its own namespace)
+            try:
+                nsp = subprocess.Popen(["setpriv", "--pdeathsig", "TERM", "unshare", "-Urm", "--propagation", "private", "sleep", "120"],
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(0.5)
+                if nsp.poll() is not None:
+                    nsp = None              # not allowed here (no user namespaces): the check without it
+            except OSError:
+                nsp = None
             t2 = time.time()
             tries = 0
             seen = ""
@@ -225,17 +266,27 @@ def main(argv):
                 rc = None
             still = mounted(mnt)
             ok = rc == 0 and not still
-            check(ok, "fusermount3 -u DIR: the tool gives the console back and ends with status 0; nothing is mounted")
+            check(ok, "fusermount3 -u DIR: the tool gives the console back and ends with status 0; nothing is mounted%s"
+                  % (" (with a copy of the mount in another mount namespace, unshare -Urm)" if nsp else " (no other mount namespace: unshare -Urm not allowed here)"))
             if not ok:
-                # what was seen, for whoever meets this again
+                # what was seen, for whoever meets this again: who still has DIR mounted (another mount
+                # namespace made while it was mounted keeps it, and the tool's read of /dev/fuse then never
+                # ends), the FUSE connections, and where the tool's threads are (SIGUSR1: faulthandler)
+                print("[pcmount]   %s" % holders(mnt), flush=True)
+                if p.poll() is None:
+                    p.send_signal(signal.SIGUSR1)
+                    time.sleep(1)
                 log.flush()
                 print("[pcmount]   fusermount3 -u (%d tries): status %d, %r; the tool: %s after %.1f s; DIR %s; the tool's output: %r"
                       % (tries, ur.returncode, (ur.stderr or ur.stdout).strip(), "still running (killed)" if rc is None else "status %d" % rc,
                          time.time() - t2, "still mounted" if still else "not mounted",
-                         open(os.path.join(work, "mount.log")).read()[-600:]), flush=True)
+                         open(os.path.join(work, "mount.log")).read()[-4000:]), flush=True)
         finally:
             if p.poll() is None:
                 p.kill()
+            if nsp is not None and nsp.poll() is None:
+                nsp.kill()
+                nsp.wait()
             if mounted(mnt):
                 hmfuse.unmount(mnt)
 

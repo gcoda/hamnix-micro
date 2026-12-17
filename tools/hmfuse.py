@@ -10,7 +10,10 @@ fusermount, which every Linux desktop has setuid).
 Not run directly: `tools/hm9p.py [TRANSPORT] mount DIR` (docs/9p.md).
 
     serve(client, mountpoint)     runs until the directory is unmounted
-                                  (`fusermount3 -u DIR`) or a signal
+                                  (`fusermount3 -u DIR`) or a signal; it
+                                  also ends when DIR is no longer mounted
+                                  in its own mount namespace, though a copy
+                                  of the mount lives on in another
 
 What it is: one request at a time over the one 9P connection, so a read
 that waits on the device (a console, a pipe) holds every other user of the
@@ -24,6 +27,8 @@ has none); a file can be cut to any length the device's server takes.
 import array
 import errno
 import os
+import re
+import select
 import shutil
 import signal
 import socket
@@ -149,9 +154,26 @@ def patient(client, limit):
     client._rpc = rpc
 
 
+def mounted_here(mountpoint):
+    """Whether mountpoint is a mount point in this process's mount namespace
+    (/proc/self/mountinfo; octal escapes as the kernel writes them).
+    mountpoint: its real path, worked out before it was mounted (looking it
+    up now would be a request to this very file system)."""
+    want = mountpoint
+    try:
+        for l in open("/proc/self/mountinfo"):
+            f = l.split(" ")
+            if len(f) > 4 and re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), f[4]) == want:
+                return True
+    except OSError:
+        return True                     # cannot tell: as if it were
+    return False
+
+
 class Fs:
-    def __init__(self, client, fd):
+    def __init__(self, client, fd, mountpoint=None):
         self.c, self.fd = client, fd
+        self.mp = mountpoint
         self.path = {1: "/"}            # nodeid -> the device's path
         self.node = {"/": 1}
         self.nextnode = 2
@@ -323,6 +345,26 @@ class Fs:
 
     def loop(self):
         while True:
+            # The end is a read that fails with ENODEV, which the kernel gives
+            # when the file system is unmounted everywhere.  A mount namespace
+            # made by any other program while DIR was mounted (unshare,
+            # bubblewrap, a service's private /tmp) has a copy of the mount, and
+            # `fusermount3 -u DIR` here does not unmount that one: the read
+            # would wait for ever (2026-12-16: the tool still running 40 s after
+            # the unmount, now and then in the tests beside a gate; made on
+            # purpose with `unshare -Urm` during the mount).  So the tool also
+            # ends when DIR is no longer mounted in its own namespace: it looks
+            # once a second while no request comes; closing /dev/fuse ends the
+            # connection, and the copies' users get errors.
+            if self.mp is not None:
+                try:
+                    r, _, _ = select.select([self.fd], [], [], 1.0)
+                except InterruptedError:
+                    continue
+                if not r:
+                    if not mounted_here(self.mp):
+                        return
+                    continue
             try:
                 req = os.read(self.fd, 1 << 20)
             except InterruptedError:
@@ -380,6 +422,7 @@ def serve(client, mountpoint, ready=None, p9=None):
     if not os.path.isdir(mountpoint):
         raise hm9p.P9Error("mount: %s is not a directory" % mountpoint)
     patient(client, float(os.environ.get("HMFUSE_TIMEOUT", "10")))
+    here = os.path.realpath(mountpoint)
     fd = mount(mountpoint)
 
     def stop(*_):
@@ -390,7 +433,7 @@ def serve(client, mountpoint, ready=None, p9=None):
     try:
         if ready:
             ready()
-        Fs(client, fd).loop()
+        Fs(client, fd, here).loop()
     finally:
         for s, h in zip(sigs, old):
             signal.signal(s, h)

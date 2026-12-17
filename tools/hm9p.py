@@ -613,6 +613,11 @@ def main(argv):
     # (one module, whether this file was started or imported: the other
     # tools import hm9p, and its classes must be these)
     sys.modules.setdefault("hm9p", sys.modules[__name__])
+    if os.environ.get("HM9P_STACKS"):
+        # SIGUSR1 prints where every thread is (tests/9p/pcmount_test.py, for a tool that does not end)
+        import faulthandler
+        import signal
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
     net = known = server_key = None
     plaintext = False
     tty = cmd = tcp = unix = where = key = ssh = None
