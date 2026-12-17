@@ -1572,8 +1572,24 @@ The volume is the whole device, or the first FAT32 partition (type 0Bh or
 exFAT (cards of 64 GB and more as sold) and FAT16 are not read, and the
 kernel's log says which it found (`grep fat: /dev/kmesg`). Names are VFAT's: a long name (up to 255
 characters) has long-name slots before its 8.3 entry, a name is found by
-its long or its short name, ignoring case, and a name in mixed case is
-kept with long-name slots. A name is looked for from the place of the
+its long or its short name, ignoring the case of ASCII letters, and a name
+in mixed case is kept with long-name slots. Names are UTF-8, as everywhere
+in the system (since 2026-12-17, emulator only; a long name's characters
+outside ASCII were read as one byte each, the low one of the UTF-16 unit,
+and written as one unit a byte): a long name's UTF-16 is read into UTF-8
+and written from it, a character beyond U+FFFF (an emoji) a surrogate
+pair. A long name a PC wrote whose UTF-8 is more than 255 bytes (85 CJK
+characters fill 255) is listed and opened by its 8.3 name. A short name's
+bytes above 127 are code page 850's, as mtools writes them ("ÉTÉ.TXT" and,
+with its case flags, "naïve.txt": 8.3 alone, no long name; a name typed
+with é finds É there). A name the device makes with any character outside
+ASCII always gets a long name, and its 8.3 alias has one `_` for each such
+character (`CAF_CO~1.MP3`); a name that is not UTF-8 is refused there ("not
+a name a file on the card can have"). Case is ignored in ASCII letters only:
+`été.txt` and `Été.txt` are two files on the device (on a PC, one).
+`tests/sd/utf8_card.py`: a card made by `mkfs.fat` and mtools in UTF-8 on
+the PC, listed, opened and written by the device, read back by mtools and
+`fsck.fat`. A name is looked for from the place of the
 name found last in that folder, round to it (since 2026-12-17, emulator
 only; four folders are remembered, all forgotten at any write to the
 card): a folder's names looked up in their order, as `ls -l`, flick's
@@ -3150,7 +3166,8 @@ These follow from the design above; the README has the full list.
   it, as it is typed (a few bytes less where a mount point's name is
   shorter than what it stands for: in practice a directory and a name of
   248 bytes together always work). A name, one part of a path, is 255
-  bytes in the RAM file system, 255 characters on the card's FAT, 255
+  bytes in the RAM file system, 255 bytes on the card's FAT (the card
+  holds 255 UTF-16 units; a longer name a PC wrote goes by its 8.3 name), 255
   bytes in hmfs (`/n/card`, a flash made with `mkflashfs -t hmfs`), 63 in
   norfs (the flash's default). Past either limit every tool and the
   shell's redirections end with a status that is not 0 and say "too

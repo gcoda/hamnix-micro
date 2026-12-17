@@ -1757,6 +1757,14 @@ python3 -I tests/sd/swap_card.py $B $MACHINE > $B/swap-card.txt 2>&1; swrc=$?
 cat $B/swap-card.txt
 nsw="$(grep -c '^\[swap\] ok: ' $B/swap-card.txt)"
 [ $swrc -eq 0 ] && [ "$nsw" -ge 23 ] && ok "a card pulled, put in and changed: $nsw checks" || bad "a card pulled, put in and changed: status $swrc, $nsw checks ok (23, or 27 where the PC has fsck.fat)"
+# Names outside ASCII on the card (tests/sd/utf8_card.py): a card made on
+# the PC (mkfs.fat, mtools in UTF-8) listed, opened and written in UTF-8,
+# read back on the PC (mtools, the aliases, fsck.fat) and after a restart.
+echo "[test] --- 11g2. names in UTF-8 on the card: a card from the PC, names made on the device (tests/sd/utf8_card.py)"
+python3 -I tests/sd/utf8_card.py $B $MACHINE > $B/utf8-card.txt 2>&1; u8rc=$?
+cat $B/utf8-card.txt
+nu8="$(grep -c '^\[utf8card\] ok: ' $B/utf8-card.txt)"
+[ $u8rc -eq 0 ] && [ "$nu8" -ge 14 ] && ok "names in UTF-8 on the card: $nu8 checks" || bad "names in UTF-8 on the card: status $u8rc, $nu8 checks ok (14, or 15 where the PC has fsck.fat)"
 # The clock, the time zone, dates on files, SNTP (tests/time/time_test.py):
 # /dev/time and /dev/timezone, date, ls -l, the card's times read on the PC,
 # sntp against servers of the test's own on 127.0.0.1.

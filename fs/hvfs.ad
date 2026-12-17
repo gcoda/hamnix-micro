@@ -28,10 +28,9 @@
 #   #d   the /fd names of the calling process (see below).
 #   #p   /proc (fs/procfs.ad).
 #   #f   a FAT32 volume on block device "ram0", if one is there (Hamnix's
-#        fs/fat.ad, unmodified, over kernel/block/blk.ad).  Files can be
-#        read, created, overwritten, appended to and removed; long names can
-#        be read, new names must be 8.3 (what Hamnix's write path supports);
-#        no mkdir, no rename, and a redirection cannot target it yet.
+#        fs/fat.ad over kernel/block/blk.ad).  Files and directories can
+#        be read, created, overwritten, appended to and removed, with long
+#        names in UTF-8 (docs/handbook.md, /sd); no rename.
 #   #n   the flash file system, when one is mounted (fs/norvfs.ad over
 #        fs/norfs.ad or fs/hmfs.ad; docs/flash.md): bound at /n/flash.
 #   #h   the card's hmfs, the file hamnix.fs at the top of the card's FAT
@@ -589,8 +588,11 @@ def _fat_open(rel: Ptr[uint8], mode: uint32, wants_write: uint32) -> int32:
     if found == 0 and (mode & OCREATE) == 0:
         return _err(ENOENT, "file does not exist")
     if found == 0 or (mode & OTRUNC) != 0:
-        if fat_create(_pc(rel)) != 0:
-            return _err(EINVAL, "FAT: cannot create the file (new names must be 8.3; is the directory there, is the volume full?)")
+        fc: int32 = fat_create(_pc(rel))
+        if fc == -3:
+            return _err(EINVAL, "FAT: not a name a file on the card can have")
+        if fc != 0:
+            return _err(EINVAL, "FAT: cannot create the file (is the directory there, is the volume full?)")
         size = 0
     ln: uint32 = _slen(rel)
     pcopy: uint64 = kmalloc_c(cast[uint64](ln) + 1, KC_SMALL)

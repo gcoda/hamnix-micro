@@ -22,6 +22,16 @@
 # the file by its real name (case-insensitive, vfat-style) — not just by
 # its 8.3 alias. _lookup_in_dir verifies the slot-chain checksum binds
 # to the trailing 8.3 entry before accepting a long-name match.
+#
+# Names are UTF-8 (Hamnix Micro, 2026-12-17): a long name's UTF-16 is
+# read into UTF-8 and written from it, a character beyond U+FFFF a
+# surrogate pair; a long name whose UTF-8 is more than 255 bytes (the
+# system's most) is listed and found by its 8.3 name.  A short name's
+# bytes above 127 are code page 850's, as mtools writes them ("ÉTÉ.TXT",
+# "naïve.txt": 8.3 alone, the second with its case flags).  A name the
+# device makes with any character outside ASCII always gets a long name;
+# its 8.3 alias has one '_' for each such character.  Case is ignored in
+# ASCII letters only.
 
 from kernel.block.blk import (
     blk_read_sectors, blk_write_sectors, blk_capacity_sectors,
@@ -36,6 +46,7 @@ from fs.dirsink import DirSink, ds_put, ds_len
 from mm.slab import kmalloc, kfree, kmalloc_c, KC_FS
 from kernel.sched.core import current_task_uid
 from drivers.rtc.cmos import rtc_fat_now, rtc_fat_to_unix
+from lib.utf8 import utf8_get, utf8_put, utf8_ok, u16_len, u16_unit, u16_feed, u16_end, U8_BAD
 
 extern def memcpy(dst: Ptr[uint8], src: Ptr[uint8], n: uint64) -> Ptr[uint8]
 
@@ -351,6 +362,49 @@ def _to_upper(c: uint8) -> uint8:
     return c
 
 
+# Code page 850's upper half (what a short name's bytes 128..255 are read
+# as: the Western European one, which mtools writes and which has every
+# letter of Latin-1 with its capital; Linux and Windows in the US read 437,
+# which differs from 0x9B on): 128 code points, two bytes each,
+# little-endian.
+def _oem(b: uint32) -> uint32:
+    t: Ptr[uint8] = "\xc7\x00\xfc\x00\xe9\x00\xe2\x00\xe4\x00\xe0\x00\xe5\x00\xe7\x00\xea\x00\xeb\x00\xe8\x00\xef\x00\xee\x00\xec\x00\xc4\x00\xc5\x00\xc9\x00\xe6\x00\xc6\x00\xf4\x00\xf6\x00\xf2\x00\xfb\x00\xf9\x00\xff\x00\xd6\x00\xdc\x00\xf8\x00\xa3\x00\xd8\x00\xd7\x00\x92\x01\xe1\x00\xed\x00\xf3\x00\xfa\x00\xf1\x00\xd1\x00\xaa\x00\xba\x00\xbf\x00\xae\x00\xac\x00\xbd\x00\xbc\x00\xa1\x00\xab\x00\xbb\x00\x91\x25\x92\x25\x93\x25\x02\x25\x24\x25\xc1\x00\xc2\x00\xc0\x00\xa9\x00\x63\x25\x51\x25\x57\x25\x5d\x25\xa2\x00\xa5\x00\x10\x25\x14\x25\x34\x25\x2c\x25\x1c\x25\x00\x25\x3c\x25\xe3\x00\xc3\x00\x5a\x25\x54\x25\x69\x25\x66\x25\x60\x25\x50\x25\x6c\x25\xa4\x00\xf0\x00\xd0\x00\xca\x00\xcb\x00\xc8\x00\x31\x01\xcd\x00\xce\x00\xcf\x00\x18\x25\x0c\x25\x88\x25\x84\x25\xa6\x00\xcc\x00\x80\x25\xd3\x00\xdf\x00\xd4\x00\xd2\x00\xf5\x00\xd5\x00\xb5\x00\xfe\x00\xde\x00\xda\x00\xdb\x00\xd9\x00\xfd\x00\xdd\x00\xaf\x00\xb4\x00\xad\x00\xb1\x00\x17\x20\xbe\x00\xb6\x00\xa7\x00\xf7\x00\xb8\x00\xb0\x00\xa8\x00\xb7\x00\xb9\x00\xb3\x00\xb2\x00\xa0\x25\xa0\x00"
+    k: uint32 = (b - 128) * 2
+    return cast[uint32](t[k]) | (cast[uint32](t[k + 1]) << 8)
+
+
+# The short-name byte of character cp outside ASCII: its capital if it is
+# a small letter of Latin-1, then its place in code page 850; 0 if it has
+# none.
+def _oem_byte(cp: uint32) -> uint32:
+    if cp >= 0xE0 and cp <= 0xFE and cp != 0xF7:
+        cp = cp - 0x20
+    b: uint32 = 128
+    while b < 256:
+        if _oem(b) == cp:
+            return b
+        b = b + 1
+    return 0
+
+
+# The next character of name[i[0]..] as a short name's byte: ASCII as it
+# is, others in code page 850 (_oem_byte); 0 at the end, 0x100 for one
+# that is not UTF-8 or has no such byte.  i[0] moves past it.
+def _oem_next(name: Ptr[uint8], i: Ptr[uint32]) -> uint32:
+    c: uint32 = cast[uint32](name[i[0]])
+    if c < 0x80:
+        if c != 0:
+            i[0] = i[0] + 1
+        return c
+    cp: uint32 = utf8_get(name, i[0] + 4, i)
+    if cp == U8_BAD:
+        return 0x100
+    b: uint32 = _oem_byte(cp)
+    if b == 0:
+        return 0x100
+    return b
+
+
 def fat_name_to_83(name: Ptr[char], out: Ptr[uint8]) -> int32:
     # Fill `out[0..11]` with the 8.3-padded form. `name` is a
     # NUL-terminated cstring (already stripped of the /mnt/ prefix).
@@ -361,54 +415,48 @@ def fat_name_to_83(name: Ptr[char], out: Ptr[uint8]) -> int32:
     # TRY_ELSE.PY: the short entry of "try_else.py", which a lookup,
     # write, create or delete then took for it.  Small letters are
     # fine (the short form is in capitals; the case flags keep them).
-    k0: int32 = 0
-    dots: int32 = 0
-    while name[k0] != 0:
-        c0: int32 = name[k0] & 0xFF
-        if c0 == 46:
-            dots = dots + 1
-        elif c0 <= 32 or c0 == 43 or c0 == 44 or c0 == 59 or c0 == 61 or c0 == 91 or c0 == 93 or c0 == 34 or c0 == 42 or c0 == 47 or c0 == 58 or c0 == 60 or c0 == 62 or c0 == 63 or c0 == 92 or c0 == 124 or c0 >= 127:
-            return 0
-        k0 = k0 + 1
-    if dots > 1 or name[0] == 46 or name[0] == 0:
-        return 0
-    stem: int32 = 0
-    while name[stem] != 0 and name[stem] != 46:
-        stem = stem + 1
-    if stem > 8:
-        return 0
-    i: int32 = 0
-    # 8-char stem, space-padded
+    # A character outside ASCII is its code page 850 byte (2026-12-17:
+    # "ÉTÉ.TXT" finds the entry mtools wrote with 0x90; "été.txt" too, as
+    # the case of Latin-1's letters is ignored here); one without such a
+    # byte, or bytes that are not UTF-8, make it no 8.3 name.
     j: int32 = 0
-    while j < 8:
+    while j < 11:
         out[j] = 32                          # space
         j = j + 1
-    while j < 11:
-        out[j] = 32
-        j = j + 1
-    # Read up to 8 chars of stem until '.' or NUL.
-    while i < 8:
-        c: int32 = name[i]
-        if c == 0 or c == 46:                # NUL or '.'
+    nm: Ptr[uint8] = cast[Ptr[uint8]](name)
+    i: Array[1, uint32]
+    i[0] = 0
+    part: uint32 = 0                         # 0 the stem, 1 the extension
+    k: uint32 = 0                            # characters in the part
+    any: uint32 = 0
+    while True:
+        c0: uint32 = _oem_next(nm, &i[0])
+        if c0 == 0:
             break
-        out[i] = _to_upper(cast[uint8](c & 0xFF))
-        i = i + 1
-    # Skip past any chars until '.' or NUL.
-    while name[i] != 0 and name[i] != 46:
-        i = i + 1
-    if name[i] == 0:
-        return 1
-    i = i + 1                                # past the '.'
-    if name[i] == 0:
-        return 0                             # "NAME." is not an 8.3 name
-    # Read up to 3 chars of extension.
-    k: int32 = 0
-    while k < 3 and name[i] != 0:
-        out[8 + k] = _to_upper(cast[uint8](name[i] & 0xFF))
-        i = i + 1
-        k = k + 1
-    if name[i] != 0:
-        return 0                             # extension too long
+        if c0 == 0x100:
+            return 0
+        if c0 == 46:
+            if any == 0 or part != 0:
+                return 0                     # a leading or a second dot
+            part = 1
+            k = 0
+        elif c0 <= 32 or c0 == 43 or c0 == 44 or c0 == 59 or c0 == 61 or c0 == 91 or c0 == 93 or c0 == 34 or c0 == 42 or c0 == 47 or c0 == 58 or c0 == 60 or c0 == 62 or c0 == 63 or c0 == 92 or c0 == 124 or c0 == 127:
+            return 0
+        elif part == 0:
+            if k >= 8:
+                return 0                     # the stem is longer than 8
+            out[k] = _to_upper(cast[uint8](c0))
+            k = k + 1
+        else:
+            if k >= 3:
+                return 0                     # extension too long
+            out[8 + k] = _to_upper(cast[uint8](c0))
+            k = k + 1
+        any = 1
+    if any == 0 or (part == 1 and k == 0):
+        return 0                             # "" and "NAME." are not 8.3 names
+    if out[0] == 0xE5:
+        out[0] = 0x05                        # (0xE5 first marks a deleted entry)
     return 1
 
 
@@ -743,6 +791,20 @@ def _fat_resolve_dir(path: Ptr[char]) -> uint64:
         start = cast[uint64](nxt)
 
 
+# One byte of a short name as UTF-8 at buf[o[0]..]: a byte above 127 code
+# page 850's character; a capital (of ASCII or Latin-1) in small letters
+# when its case flag says so ("naïve.txt" as mtools writes it: NAÏVE.TXT,
+# both flags).  0 when it does not fit below max.
+def _sfn_put(buf: Ptr[uint8], o: Ptr[uint32], max: uint32, c: uint32, lo: uint32) -> uint32:
+    if c >= 128:
+        c = _oem(c)
+        if c >= 0xC0 and c <= 0xDE and c != 0xD7:
+            c = c + lo
+    elif c >= 65 and c <= 90:
+        c = c + lo
+    return utf8_put(buf, o, max, c)
+
+
 def _emit_name(buf: Ptr[uint8], pos: uint64, max: uint64,
                entry: Ptr[uint8]) -> uint64:
     # Format an 8.3 directory entry as "NAME.EXT\n" in buf at `pos`,
@@ -750,45 +812,42 @@ def _emit_name(buf: Ptr[uint8], pos: uint64, max: uint64,
     # the trailing spaces in both halves.  Byte 12's case flags (Windows
     # NT's, which mtools writes too: 0x08 the name in lower case, 0x10
     # the extension) are honoured: "adpcm.wav" stored as ADPCM.WAV without
-    # a long name lists as adpcm.wav.
-    lo_name: uint8 = 0
-    lo_ext: uint8 = 0
+    # a long name lists as adpcm.wav.  Bytes above 127 are code page 850's
+    # (2026-12-17), in UTF-8: up to 3 bytes each.
+    lo_name: uint32 = 0
+    lo_ext: uint32 = 0
     if (entry[12] & 0x08) != 0:
         lo_name = 32
     if (entry[12] & 0x10) != 0:
         lo_ext = 32
-    out: uint64 = pos
+    o: Array[1, uint32]
+    o[0] = cast[uint32](pos)
+    m: uint32 = cast[uint32](max)
     # Name half (8 bytes).
     i: uint64 = 0
     while i < 8:
-        c: uint8 = entry[i]
+        c: uint32 = cast[uint32](entry[i])
         if c == 0x20:                          # space → end-of-stem
             break
-        if out + 1 >= max:
-            return out
-        if c >= 65 and c <= 90:
-            c = c + lo_name
-        buf[out] = c
-        out = out + 1
+        if i == 0 and c == 0x05:
+            c = 0xE5                            # (stored as 0x05: 0xE5 first marks a deleted entry)
+        if _sfn_put(buf, &o[0], m, c, lo_name) == 0:
+            return cast[uint64](o[0])
         i = i + 1
     # Extension half (3 bytes). Only emit '.' if there's a non-space
     # ext char.
     if entry[8] != 0x20:
-        if out + 1 < max:
-            buf[out] = 46                       # '.'
-            out = out + 1
+        if _sfn_put(buf, &o[0], m, 46, 0) == 0:
+            return cast[uint64](o[0])
         j: uint64 = 8
         while j < 11:
-            c: uint8 = entry[j]
-            if c == 0x20:
+            c2: uint32 = cast[uint32](entry[j])
+            if c2 == 0x20:
                 break
-            if out + 1 >= max:
-                return out
-            if c >= 65 and c <= 90:
-                c = c + lo_ext
-            buf[out] = c
-            out = out + 1
+            if _sfn_put(buf, &o[0], m, c2, lo_ext) == 0:
+                return cast[uint64](o[0])
             j = j + 1
+    out: uint64 = cast[uint64](o[0])
     if out + 1 < max:
         buf[out] = 10                           # '\n'
         out = out + 1
@@ -817,7 +876,7 @@ def fat_listdir(path: Ptr[char], s: Ptr[DirSink]) -> int64:
         return -1
     collected: uint64 = 0
     seen_cksum: uint8 = 0
-    short: Array[16, uint8]
+    short: Array[40, uint8]
     hops: uint64 = _fat_chain_cap()
     per: uint64 = fat_sectors_per_clu * _dir_entries_per_sector()
     at: uint64 = 0                      # index of the first entry of `cluster`
@@ -871,7 +930,7 @@ def fat_listdir(path: Ptr[char], s: Ptr[DirSink]) -> int64:
                                 return 0
                             done = 1
                     if done == 0:
-                        sl: uint64 = _emit_name(&short[0], 0, 16, entry)
+                        sl: uint64 = _emit_name(&short[0], 0, 40, entry)
                         if sl > 0 and short[sl - 1] == 10:
                             sl = sl - 1
                         if ds_put(s, &short[0], sl, at + ei + 1) == 0:
@@ -1498,6 +1557,11 @@ def _lk_scan(dir_cluster: uint64, cluster: uint64, sec0: uint64, ei0: uint64,
 # the short entry's case flags cannot say.
 def _fat_leaf_needs_lfn(leaf: Ptr[uint8]) -> int32:
     t83: Array[11, uint8]
+    h: uint64 = 0
+    while leaf[h] != 0:
+        if leaf[h] >= 0x80:
+            return 1                    # outside ASCII: a long name always (2026-12-17)
+        h = h + 1
     if fat_name_to_83(cast[Ptr[char]](leaf), &t83[0]) == 0:
         return 1
     lo: uint32 = 0
@@ -1575,9 +1639,11 @@ def _fat_create_op(path: Ptr[char]) -> int32:
     # Create an empty regular file at `path` (caller stripped /mnt/).
     # Allocates a first data cluster, zero-fills it, and writes a
     # directory entry (with long-name slots when the name needs them).
-    # Returns 0 on success, -1 on failure. If the file already exists
-    # (by its long or its short name, ignoring case, as VFAT matches
-    # names) this truncates it to empty (O_CREAT|O_TRUNC).
+    # Returns 0 on success, -1 on failure, -3 for a name no file on the
+    # card can have (reserved characters, bytes that are not UTF-8). If
+    # the file already exists (by its long or its short name, ignoring
+    # case, as VFAT matches names) this truncates it to empty
+    # (O_CREAT|O_TRUNC).
     if fat_blockdev_slot < 0:
         return -1
     leaf: Array[256, uint8]
@@ -1608,6 +1674,8 @@ def _fat_create_op(path: Ptr[char]) -> int32:
             return -1
         return 0
     if _fat_leaf_needs_lfn(&leaf[0]) != 0:
+        if _fat_long_name_ok(&leaf[0]) == 0:
+            return -3                   # (reserved characters, not UTF-8)
         return _fat_create_long(path)
     target83: Array[11, uint8]
     if fat_name_to_83(cast[Ptr[char]](&leaf[0]), &target83[0]) == 0:
@@ -2085,6 +2153,8 @@ def _name_needs_lfn(name: Ptr[char]) -> int32:
     seen_dot: int32 = 0
     while name[i] != 0:
         c: int32 = name[i]
+        if (c & 0x80) != 0:
+            return 1                             # outside ASCII
         if c == 46:                              # '.'
             if seen_dot != 0:
                 return 1                         # second dot
@@ -2156,9 +2226,11 @@ def _fat_make_short_alias(name: Ptr[char], tail: uint64,
     # Copy legal base chars into the stem.
     si: uint64 = 0
     bi: uint64 = 0
+    # A character outside ASCII is one '_' (its first byte; the bytes that
+    # continue it are passed over).
     while bi < base_end and si < stem_room:
         c: int32 = name[bi]
-        if c != 46 and c != 32:
+        if c != 46 and c != 32 and (c & 0xC0) != 0x80:
             out[si] = _short_base_char(c)
             si = si + 1
         bi = bi + 1
@@ -2181,8 +2253,9 @@ def _fat_make_short_alias(name: Ptr[char], tail: uint64,
         ei: uint64 = 0
         src: uint64 = cast[uint64](dot) + 1
         while src < n and ei < 3:
-            out[8 + ei] = _short_base_char(name[src])
-            ei = ei + 1
+            if (name[src] & 0xC0) != 0x80:
+                out[8 + ei] = _short_base_char(name[src])
+                ei = ei + 1
             src = src + 1
 
 
@@ -2252,20 +2325,36 @@ def _fat_write_lfn_slot(lba: uint64, off: uint64, seq: uint8,
 def _fat_chunk_for_slot(name: Ptr[char], namelen: uint64,
                         slot_ordinal: uint64, out: Ptr[uint16]):
     # Fill out[0..12] with the 13 UTF-16LE code units belonging to LFN
-    # slot `slot_ordinal` (1-based) of the name. Past the NUL we write
-    # a single 0x0000 terminator then 0xFFFF padding, exactly as
-    # Windows does.
-    base: uint64 = (slot_ordinal - 1) * 13
-    k: uint64 = 0
+    # slot `slot_ordinal` (1-based) of the name: UTF-8 (2026-12-17; each
+    # byte was a unit until then), namelen its bytes.  Past the name's
+    # last unit we write a single 0x0000 terminator then 0xFFFF padding,
+    # exactly as Windows does.
+    nm: Ptr[uint8] = cast[Ptr[uint8]](name)
+    nb: uint32 = cast[uint32](namelen)
+    base: uint32 = (cast[uint32](slot_ordinal) - 1) * 13
+    k: uint32 = 0
     while k < 13:
-        idx: uint64 = base + k
-        if idx < namelen:
-            out[k] = cast[uint16](name[idx] & 0xFF)
-        elif idx == namelen:
-            out[k] = 0                            # NUL terminator
-        else:
-            out[k] = 0xFFFF                       # padding
+        out[k] = 0xFFFF
         k = k + 1
+    i: Array[1, uint32]
+    i[0] = 0
+    u: uint32 = 0                        # the unit the next character begins at
+    while i[0] < nb and u < base + 13:
+        cp: uint32 = utf8_get(nm, nb, &i[0])
+        if cp == U8_BAD:
+            cp = 0xFFFD                  # (_fat_long_name_ok refuses such a name first)
+        if cp >= 0x10000:
+            if u >= base:
+                out[u - base] = cast[uint16](0xD800 | ((cp - 0x10000) >> 10))
+            if u + 1 >= base and u + 1 < base + 13:
+                out[u + 1 - base] = cast[uint16](0xDC00 | ((cp - 0x10000) & 0x3FF))
+            u = u + 2
+        else:
+            if u >= base:
+                out[u - base] = cast[uint16](cp)
+            u = u + 1
+    if i[0] >= nb and u >= base and u < base + 13:
+        out[u - base] = 0                # the terminator
 
 
 # May `leaf` be a VFAT long name?  Not empty, not "." or "..", no control
@@ -2280,6 +2369,8 @@ def _fat_long_name_ok(leaf: Ptr[uint8]) -> int32:
         n = n + 1
     if n == 0 or leaf[n - 1] == 32 or leaf[n - 1] == 46:
         return 0
+    if utf8_ok(leaf, cast[uint32](n)) == 0:
+        return 0                        # not UTF-8: no UTF-16 to write (2026-12-17)
     return 1
 
 
@@ -2315,10 +2406,13 @@ def _fat_put_long_entry(parent_cluster: uint64, leaf: Ptr[uint8], attr: uint8, f
     # real 8.3 entry, naming first_cluster, into a contiguous run of
     # directory slots.  0 on success, -1 on failure (the caller frees
     # the cluster).
-    namelen: uint64 = 0
-    while leaf[namelen] != 0:
-        namelen = namelen + 1
-    if namelen == 0:
+    nbytes: uint64 = 0
+    while leaf[nbytes] != 0:
+        nbytes = nbytes + 1
+    if nbytes == 0:
+        return -1
+    namelen: uint64 = cast[uint64](u16_len(leaf, cast[uint32](nbytes)))   # UTF-16 units
+    if namelen > 255:
         return -1
     # Generate a unique short alias for this directory.
     if _fat_unique_short_alias(parent_cluster,
@@ -2327,7 +2421,7 @@ def _fat_put_long_entry(parent_cluster: uint64, leaf: Ptr[uint8], attr: uint8, f
         printk0("fat: lfn: no unique short alias\n")
         return -1
     checksum: uint8 = _fat_lfn_checksum(&_lfn_name83[0])
-    # Number of LFN slots = ceil(namelen / 13).
+    # Number of LFN slots = ceil(namelen / 13) (units, not bytes).
     nslots: uint64 = (namelen + 12) / 13
     total_slots: uint64 = nslots + 1             # + the real 8.3 entry
     # Find a contiguous run of `total_slots` free 32-byte slots in
@@ -2346,7 +2440,7 @@ def _fat_put_long_entry(parent_cluster: uint64, leaf: Ptr[uint8], attr: uint8, f
     s: uint64 = 0
     while s < nslots:
         ordinal: uint64 = nslots - s             # nslots..1
-        _fat_chunk_for_slot(cast[Ptr[char]](leaf), namelen,
+        _fat_chunk_for_slot(cast[Ptr[char]](leaf), nbytes,
                             ordinal, &_lfn_chunk[0])
         seq: uint8 = cast[uint8](ordinal & 0xFF)
         if s == 0:
@@ -2437,30 +2531,43 @@ def _fat_decode_lfn_run(slots: Ptr[uint8], nslots: uint64,
                         out: Ptr[uint8], out_max: uint64) -> uint64:
     # Decode `nslots` collected LFN slots (in PHYSICAL order, i.e. the
     # first physical slot — highest ordinal, 0x40 marker — at index 0)
-    # into a NUL-terminated ASCII byte name in out[0..]. Returns the
-    # decoded length. UTF-16 code units are truncated to their low byte
-    # (ASCII subset); 0x0000 / 0xFFFF stop the copy.
+    # into a NUL-terminated UTF-8 name in out[0..] (2026-12-17: each
+    # unit's low byte until then): a surrogate pair is one character of
+    # four bytes, half of one alone U+FFFD.  Returns the length; 0, and
+    # out "", when the name is more than 255 bytes of UTF-8 (the system's
+    # most) or out_max: then the entry goes by its 8.3 name.  0x0000 /
+    # 0xFFFF stop the copy.
     # Logical order is reverse of physical: ordinal 1 holds the first
     # 13 chars, so we walk physical slots from the LAST to the FIRST.
-    pos: uint64 = 0
+    cap: uint32 = 256
+    if out_max < 256:
+        cap = cast[uint32](out_max)
+    o: Array[1, uint32]
+    hs: Array[1, uint32]
+    o[0] = 0
+    hs[0] = 0
     si: int64 = cast[int64](nslots) - 1
-    while si >= 0:
+    done: uint32 = 0
+    while si >= 0 and done == 0:
         slot: Ptr[uint8] = cast[Ptr[uint8]](
             cast[uint64](slots) + cast[uint64](si) * 32)
         _lfn_slot_get_chars(slot, &_lfn_chunk[0])
         k: uint64 = 0
         while k < 13:
-            cu: uint16 = _lfn_chunk[k]
+            cu: uint32 = cast[uint32](_lfn_chunk[k])
             if cu == 0 or cu == 0xFFFF:
-                out[pos] = 0
-                return pos
-            if pos + 1 < out_max:
-                out[pos] = cast[uint8](cu & 0xFF)
-                pos = pos + 1
+                done = 1
+                break
+            if u16_feed(cu, &hs[0], out, &o[0], cap) == 0:
+                out[0] = 0
+                return 0
             k = k + 1
         si = si - 1
-    out[pos] = 0
-    return pos
+    if u16_end(&hs[0], out, &o[0], cap) == 0:
+        out[0] = 0
+        return 0
+    out[o[0]] = 0
+    return cast[uint64](o[0])
 
 
 # Buffer that holds up to 20 collected LFN slots (260 chars) for one
