@@ -284,13 +284,14 @@ def op_textn(x: int32, y: int32, s: Ptr[uint8], n: uint32, rgb: uint32):
                 e = e - 1
             if e <= a or _Y(y) >= sb_cy1 or _Y(y + 13) < sb_cy0:
                 return
-            if _X(x + cast[int32](a * 6)) >= sb_cx1 or _X(x + cast[int32](e * 6)) < sb_cx0:
+            w: uint32 = sb_nchars(&s[a], e - a)  # (cells are characters, not bytes)
+            if _X(x + cast[int32](a * 6)) >= sb_cx1 or _X(x + cast[int32]((a + w) * 6)) < sb_cx0:
                 return
             if sb_sc >= SB_SMALL_MIN:
                 _small(x + cast[int32](a * 6), y, &s[a], e - a, rgb)
             else:
                 # a block where the letters' bodies are (rows 3..10 of the cell)
-                op_filla(x + cast[int32](a * 6), y + 3, cast[int32]((e - a) * 6), 7, rgb, 150)
+                op_filla(x + cast[int32](a * 6), y + 3, cast[int32](w * 6), 7, rgb, 150)
             return
         x = _X(x)
         y = _Y(y)
@@ -318,8 +319,15 @@ def _small(x: int32, y: int32, s: Ptr[uint8], n: uint32, rgb: uint32):
     f: int32 = x256 % 256
     if xs < sb_cx1:
         fit: uint32 = cast[uint32](((sb_cx1 - xs) * 256 - f + p - 1) / p)
-        if fit < n:
-            n = fit
+        if fit < sb_nchars(s, n):
+            # fit characters: the bytes before character fit (never half one)
+            b: uint32 = 0
+            c: uint32 = 0
+            while b < n and (c < fit or (s[b] & 0xC0) == 0x80):
+                if (s[b] & 0xC0) != 0x80:
+                    c = c + 1
+                b = b + 1
+            n = b
     _begin("small")
     _sp(xs)
     _sp(sb_ty + (y + 11) * sb_sc / 1024 - 5)
@@ -405,6 +413,63 @@ def sb_ell(s: Ptr[uint8], m: uint32):
     s[b + 1] = 46
     s[b + 2] = 46
     s[b + 3] = 0
+
+
+# Where the first n bytes of s end at a whole UTF-8 character: n, or the
+# start of a character they hold only the beginning of (an entry keeps a
+# name's first 63 or 64 bytes, a buffer a text's first bytes).  Only
+# s[0..n) is read.
+def sb_whole(s: Ptr[uint8], n: uint32) -> uint32:
+    j: uint32 = n
+    k: uint32 = 0
+    while j > 0 and k < 3 and (s[j - 1] & 0xC0) == 0x80:
+        j = j - 1
+        k = k + 1
+    if j == 0:
+        return n
+    c: uint8 = s[j - 1]
+    need: uint32 = 1
+    if c >= 0xF0:
+        need = 4
+    elif c >= 0xE0:
+        need = 3
+    elif c >= 0xC0:
+        need = 2
+    if c < 0xC0 or k + 1 >= need:
+        return n
+    return j - 1
+
+
+# n bytes of s as a name to show, into out (cap bytes with the NUL): whole
+# when they fit and more is 0; else cut at a character, "..." after it (an
+# entry that keeps only a name's beginning says so with more).
+def sb_name(out: Ptr[uint8], s: Ptr[uint8], n: uint32, cap: uint32, more: uint32):
+    m: uint32 = n
+    if more != 0 or n + 1 > cap:
+        if m + 4 > cap:
+            m = cap - 4
+        m = sb_whole(s, m)
+    i: uint32 = 0
+    while i < m:
+        out[i] = s[i]
+        i = i + 1
+    if m < n or more != 0:
+        out[m] = 46
+        out[m + 1] = 46
+        out[m + 2] = 46
+        m = m + 3
+    out[m] = 0
+
+
+# The characters of n bytes of s.
+def sb_nchars(s: Ptr[uint8], n: uint32) -> uint32:
+    c: uint32 = 0
+    i: uint32 = 0
+    while i < n:
+        if (s[i] & 0xC0) != 0x80:
+            c = c + 1
+        i = i + 1
+    return c
 
 
 # s in at most m characters (60 at the most), cut as sb_ell cuts: one op

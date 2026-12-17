@@ -29,7 +29,7 @@
 # mu_playing / mu_title for the status bar and the notifications' card,
 # mu_note (mu_note_new notifications to post, 48 bytes each).
 
-from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_text, op_textn, op_textc, op_big, op_icon, op_clip, put_u, put_s, slen, sb_ell, sb_sc, sb_pressed, sb_btn
+from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_text, op_textn, op_textc, op_big, op_icon, op_clip, put_u, put_s, slen, sb_ell, sb_sc, sb_pressed, sb_btn, sb_name
 from lib.flick.scroll import Scroll, sl_range, sl_show, sl_bar
 from lib.flick.media import md_claim, md_probe, md_play, md_readctl, md_drained, md_dev, md_vol, md_sfound, md_srate, md_splayed, MD_MUSIC
 
@@ -131,18 +131,17 @@ def _ecmp(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
     return (cast[int32](a[65]) | (cast[int32](a[66]) << 8)) - (cast[int32](b[65]) | (cast[int32](b[66]) << 8))
 
 
-# The name to show: no ".wav" (of a name the entry has whole).
+# The name to show: no ".wav" (of a name the entry has whole); one the
+# entry keeps only the beginning of, or longer than out, ends in "..." after
+# a whole character (2026-12-17: cut at a byte, half a character of a
+# name in Japanese showed as a box, and nothing said it was cut).
 def _ename(e: Ptr[uint8], out: Ptr[uint8], cap: uint32):
     l: uint32 = 0
     while l < MU_KEY and e[l] != 0:
         l = l + 1
     if l < MU_KEY and l > 4 and e[l - 4] == 46:
         l = l - 4                       # no ".wav", ".mp3"
-    n: uint32 = 0
-    while n < l and n + 1 < cap:
-        out[n] = e[n]
-        n = n + 1
-    out[n] = 0
+    sb_name(out, e, l, cap, cast[uint32](l == MU_KEY))
 
 
 def _folder(d: uint32) -> Ptr[uint8]:

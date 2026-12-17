@@ -1102,6 +1102,23 @@ its frames looked at; what was wrong or awkward and cheap to put right was
   names, the Audiobooks' titles, Files' names, the editor's title. The cut
   is at a character, not inside one (text is UTF-8 since the same day:
   section 6e).
+- **Names outside ASCII** (2026-12-17, emulator only;
+  `tests/imxrt/kitutf8.sh`, pictures in `build/imxrt/kitutf8/frames`): a
+  name an entry keeps only the beginning of (Files 63 bytes, Music 64,
+  Audiobooks 63) was shown as its bytes, so half a character at the end
+  was a box and, for a name of CJK characters, nothing said it was cut
+  (63 bytes are 21 characters, fewer than a row holds): it is cut at a
+  whole character now, "..." after it (`sb_name`, `sb_whole` in
+  `lib/flick/sb.ad`). The smaller text of the open apps' cards counts
+  characters, not bytes. The **terminal** shows Latin-1's letters (it
+  showed every character outside ASCII as '?'), dashes, quotes and the
+  ellipsis as the ASCII nearest them as before, and a hollow box for the
+  rest, one cell a character (a cell is a byte: 0xA1..0xFF Latin-1, 0x80
+  the box, `utf8_cell` in `lib/flick/term.ad`). ID3 tags are read into
+  UTF-8 from all four of ID3's encodings (they were ASCII, '?' for the
+  rest). The **editor** counts a character one column (it counted bytes:
+  a row of CJK held 20 characters and broke the 21st in two), and Left,
+  Right and Backspace take a whole character (section 6d).
 - **The Clock** names the zone its time is in ("CST"; it said "UTC" under
   the zone's time). **Files' dates** are the zone's too.
 - **The Calculator**: a number of more than 15 characters is drawn at twice

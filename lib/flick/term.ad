@@ -16,8 +16,9 @@
 #
 # The VT subset is what hamsh and its line editor send, and what vi needs on
 # a small screen: printable characters (wrapping at the right edge; a UTF-8
-# character shows as the ASCII
-# nearest it, utf8_ascii, or '?'), CR, LF (a new line, as the console's output
+# character takes a cell: the panel font's Latin-1 letters as they are,
+# dashes, quotes, the ellipsis and the like as the ASCII nearest them, a
+# hollow box for the rest: utf8_cell), CR, LF (a new line, as the console's output
 # does), BS, TAB, BEL (ignored), ESC [ n A B C D (cursor), ESC [ r ; c H /
 # f, ESC [ n G / d (column, row), ESC [ n J / K (erase), ESC [ n P / @
 # (delete / insert characters), ESC [ ... m (colours: 0 1 7 22 27 30-37 39
@@ -492,14 +493,20 @@ def _csi(f: uint32):
         tm_y = tm_sy
 
 
-# UTF-8: a character is gathered from its bytes and shown as the ASCII the
-# font has for it (dashes '-', quotes, the ellipsis '.', no-break space ' '),
-# or '?'.
+# UTF-8: a character is gathered from its bytes into a cell (a cell is a
+# byte): ASCII as it is; the font's ASCII for dashes, quotes, the ellipsis,
+# no-break spaces, the multiplication sign; Latin-1's other characters
+# (U+00A0..U+00FF: the accented letters) as their code, which the panel's
+# font draws (2026-12-17: they were '?'); anything else, and a sequence
+# cut short or a stray byte, TM_BOX, a hollow box (as /dev/draw draws what
+# its font has not; it was '?').  The line editor counts every character
+# one column, so every character is one cell.
+TM_BOX: uint32 = 0x80
 tm_un: uint32 = 0                   # continuation bytes still to come
 tm_cp: uint32 = 0                   # the character so far
 
 
-def utf8_ascii(cp: uint32) -> uint32:
+def utf8_cell(cp: uint32) -> uint32:
     if cp == 0x2010 or cp == 0x2011 or cp == 0x2012 or cp == 0x2013 or cp == 0x2014 or cp == 0x2015 or cp == 0x2212:
         return 45
     if cp == 0x2018 or cp == 0x2019 or cp == 0x201A or cp == 0x2032:
@@ -512,13 +519,15 @@ def utf8_ascii(cp: uint32) -> uint32:
         return 32
     if cp == 0x00D7:
         return 120
-    return 63
+    if cp > 0xA0 and cp <= 0xFF:
+        return cp
+    return TM_BOX
 
 
 def _utf8(c: uint32):
     if c >= 0xC0:
         if tm_un != 0:
-            _put(63)                    # a character cut short
+            _put(TM_BOX)                # a character cut short
         if c >= 0xF0:
             tm_un = 3
             tm_cp = c & 7
@@ -530,12 +539,35 @@ def _utf8(c: uint32):
             tm_cp = c & 31
         return
     if tm_un == 0:
-        _put(63)                        # a stray continuation byte
+        _put(TM_BOX)                    # a stray continuation byte
         return
     tm_cp = (tm_cp << 6) | (c & 63)
     tm_un = tm_un - 1
     if tm_un == 0:
-        _put(utf8_ascii(tm_cp))
+        _put(utf8_cell(tm_cp))
+
+
+# Cells [a, a + n) as UTF-8 into out (3 bytes a cell at the most): what
+# /dev/draw is given.  The number of bytes.
+def _cells_utf8(a: uint32, n: uint32, out: Ptr[uint8]) -> uint32:
+    o: uint32 = 0
+    i: uint32 = 0
+    while i < n:
+        c: uint32 = cast[uint32](tm_ch[a + i])
+        if c < 0x80:
+            out[o] = cast[uint8](c)
+            o = o + 1
+        elif c == TM_BOX:
+            out[o] = 0xEF                   # U+FFFD
+            out[o + 1] = 0xBF
+            out[o + 2] = 0xBD
+            o = o + 3
+        else:
+            out[o] = cast[uint8](0xC0 | (c >> 6))
+            out[o + 1] = cast[uint8](0x80 | (c & 63))
+            o = o + 2
+        i = i + 1
+    return o
 
 
 # One byte of the shell's output.
@@ -713,6 +745,7 @@ tm_budget: uint32 = 190
 # until the grid fits.  Everything stays readable; the busiest rows lose
 # their colours.
 def term_draw(x0: int32, y0: int32, focus: uint32):
+    tx: Array[160, uint8]               # a run's cells in UTF-8 (TERM_COLS x 3)
     lim: uint32 = 255
     tot: uint32 = 0
     r: uint32 = 0
@@ -744,7 +777,7 @@ def term_draw(x0: int32, y0: int32, focus: uint32):
             while pe > c and tm_ch[base + pe - 1] == 32:
                 pe = pe - 1
             if pe > c:
-                op_textn(x0 + cast[int32](c * 6), yy, &tm_ch[base + c], pe - c, tm_pal[TM_DEF])
+                op_textn(x0 + cast[int32](c * 6), yy, &tx[0], _cells_utf8(base + c, pe - c, &tx[0]), tm_pal[TM_DEF])
             r = r + 1
             continue
         while c < TERM_COLS:
@@ -771,7 +804,7 @@ def term_draw(x0: int32, y0: int32, focus: uint32):
                         break
                     last = e2 + 1
                 e2 = e2 + 1
-            op_textn(x0 + cast[int32](c * 6), yy, &tm_ch[base + c], last - c, tm_pal[fg])
+            op_textn(x0 + cast[int32](c * 6), yy, &tx[0], _cells_utf8(base + c, last - c, &tx[0]), tm_pal[fg])
             c = last
         r = r + 1
     if tm_curs != 0 and focus != 0:
@@ -790,13 +823,20 @@ def term_lastline(out: Ptr[uint8], cap: uint32):
         while e > 0 and tm_ch[base + e - 1] == 32:
             e = e - 1
         if e > 0:
-            if e > cap - 1:
-                e = cap - 1
+            o: uint32 = 0
             i: uint32 = 0
+            t3: Array[4, uint8]
             while i < e:
-                out[i] = tm_ch[base + i]
+                k: uint32 = _cells_utf8(base + i, 1, &t3[0])
+                if o + k > cap - 1:
+                    break                   # (whole characters only)
+                j: uint32 = 0
+                while j < k:
+                    out[o + j] = t3[j]
+                    j = j + 1
+                o = o + k
                 i = i + 1
-            out[e] = 0
+            out[o] = 0
             return
         r = r - 1
     out[0] = 0

@@ -298,8 +298,8 @@ def _cols() -> uint32:
 def _w(c: uint32, col: uint32) -> uint32:
     if c == 9:
         return 4 - col % 4
-    if c == 13:
-        return 0
+    if c == 13 or (c & 0xC0) == 0x80:
+        return 0                        # (a UTF-8 character is one column, its first byte's: 2026-12-17)
     return 1
 
 
@@ -426,6 +426,15 @@ def _follow():
         t = ed_top
     _set_top(t)
     _layout()
+
+
+# Where the UTF-8 character before position p starts (Left and Backspace
+# take a whole character: 2026-12-17).
+def _char_left(p: uint32) -> uint32:
+    p = p - 1
+    while p > 0 and (_at(p) & 0xC0) == 0x80:
+        p = p - 1
+    return p
 
 
 def _col_of(rs: uint32, p: uint32) -> uint32:
@@ -1108,7 +1117,7 @@ def ed_draw(x0: int32, y0: int32, focus: uint32, h: int32):
         op_fill(xt + cx * 6, y0 + ed_ty + cr * ED_LH, 2, ED_LH, EC_PRI)
     else:
         op_fill(0, 0, 0, 0, EC_BG)
-    rb: Array[64, uint8]
+    rb: Array[216, uint8]               # a row: 52 columns, a character up to 4 bytes
     r: uint32 = 0
     while r < ed_nrows:
         y: int32 = y0 + ed_ty + cast[int32](r) * ED_LH
@@ -1151,11 +1160,11 @@ def ed_draw(x0: int32, y0: int32, focus: uint32, h: int32):
         n: uint32 = 0
         col: uint32 = 0
         p: uint32 = rs
-        while p < re and n < 60:
+        while p < re and n < 208:
             ch: uint32 = _at(p)
             w: uint32 = _w(ch, col)
             if ch == 9:
-                while w > 0 and n < 60:
+                while w > 0 and n < 208:
                     rb[n] = 32
                     n = n + 1
                     w = w - 1
@@ -1163,7 +1172,7 @@ def ed_draw(x0: int32, y0: int32, focus: uint32, h: int32):
             elif ch != 13:
                 rb[n] = cast[uint8](ch)
                 n = n + 1
-                col = col + 1
+                col = col + w
             p = p + 1
         e: uint32 = n
         while e > 0 and rb[e - 1] == 32:
@@ -1551,12 +1560,14 @@ def ed_key(c: uint32) -> uint32:
     ed_goal = -1
     if c == 256 + 68:
         if ed_cur > 0:
-            ed_cur = ed_cur - 1
+            ed_cur = _char_left(ed_cur)
         ed_follow = 1
         return 1
     if c == 256 + 67:
         if ed_cur < ed_len():
             ed_cur = ed_cur + 1
+            while ed_cur < ed_len() and (_at(ed_cur) & 0xC0) == 0x80:
+                ed_cur = ed_cur + 1
         ed_follow = 1
         return 1
     if c == 256 + 72:                   # Home: the line's start
@@ -1603,7 +1614,7 @@ def ed_key(c: uint32) -> uint32:
         if _ro() != 0:
             return 1
         if _del_sel() == 0 and ed_cur > 0:
-            _delete(ed_cur - 1, ed_cur)
+            _delete(_char_left(ed_cur), ed_cur)
         return 1
     if c == 13 or c == 10:
         _insert1(10)

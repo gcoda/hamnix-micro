@@ -38,7 +38,7 @@
 
 from lib.tz import tz_offset
 from lib.flick.apps import rt_zone, rt_zone_read
-from lib.flick.sb import op_fill, op_filla, op_rfill, op_rfilla, op_text, op_textn, op_textc, op_textm, op_icon, op_clip, put_u, put_s, slen, sb_sc
+from lib.flick.sb import op_fill, op_filla, op_rfill, op_rfilla, op_text, op_textn, op_textc, op_textm, op_icon, op_clip, put_u, put_s, slen, sb_sc, sb_name
 from lib.plumb import pl_route, pl_send, PL_FILE, PL_EXEC
 from lib.flick.fheap import fh_files_want, fh_ptr, FH_CLIP, clip_set, clip_text, clip_n, clip_kind, clip_clear, CLIP_COPY, CLIP_CUT
 
@@ -1248,7 +1248,11 @@ def fx_draw(x0: int32, y0: int32, focus: uint32):
                 op_rfill(x0 + 4, y + 2, 312, FX_ROW - 4, 8, FC_SURF)
             op_rfill(x0 + 10, y + 6, 28, 28, 7, _tile_of(ty))
             op_icon(x0 + 16, y + 12, _icon_of(ty), _ink_of(ty))
-            op_textm(x0 + 48, y + 6, e, 44, FC_TXT)
+            if _elen(e) >= 63:
+                sb_name(&t[0], e, 63, 64, 1)    # (the entry has the name's first 63 bytes: cut at a character, "...")
+                op_textm(x0 + 48, y + 6, &t[0], 44, FC_TXT)
+            else:
+                op_textm(x0 + 48, y + 6, e, 44, FC_TXT)
             _meta(e, &t[0])
             op_text(x0 + 48, y + 22, &t[0], FC_DIM)
         k = k + 1

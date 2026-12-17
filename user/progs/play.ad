@@ -44,6 +44,7 @@
 # Exit status: 0, or 1 if a file could not be played.
 
 from lib.clihelp import help_if
+from lib.utf8 import utf8_cut
 extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -681,8 +682,10 @@ def title(path: Ptr[uint8], out: Ptr[uint8]):
         if path[k] == 46:
             e = k
         k = k + 1
+    if e - s > 47:
+        e = s + utf8_cut(&path[s], 47)    # (never half a UTF-8 character)
     n: uint32 = 0
-    while s < e and n < 47:
+    while s < e:
         out[n] = path[s]
         n = n + 1
         s = s + 1
@@ -905,15 +908,25 @@ def play_mp3(path: Ptr[uint8]) -> int32:
     if pr.title[0] != 0:
         k: uint32 = 0
         if pr.artist[0] != 0:
-            while pr.artist[k] != 0 and k < 20:
+            la: uint32 = 0
+            while pr.artist[la] != 0:
+                la = la + 1
+            if la > 20:
+                la = utf8_cut(&pr.artist[0], 20)    # (cut at a character: the tags are UTF-8)
+            while k < la:
                 nm[k] = pr.artist[k]
                 k = k + 1
             nm[k] = 32
             nm[k + 1] = 45
             nm[k + 2] = 32
             k = k + 3
+        lt: uint32 = 0
+        while pr.title[lt] != 0:
+            lt = lt + 1
+        if k + lt > 47:
+            lt = utf8_cut(&pr.title[0], 47 - k)
         j: uint32 = 0
-        while pr.title[j] != 0 and k < 47:
+        while j < lt:
             nm[k] = pr.title[j]
             k = k + 1
             j = j + 1

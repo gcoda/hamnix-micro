@@ -40,7 +40,7 @@
 # At a speed other than 1.0 the place moves by the frames played times the
 # speed (WSOLA takes its input at that pace, give or take 8 ms).
 
-from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textn, op_textc, op_big, op_icon, op_clip, put_u, put_s, slen, sb_ell, sb_sc, sb_pressed, sb_btn
+from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textn, op_textc, op_big, op_icon, op_clip, put_u, put_s, slen, sb_ell, sb_sc, sb_pressed, sb_btn, sb_name
 from lib.flick.scroll import Scroll, sl_range, sl_show, sl_bar
 from lib.flick.media import md_claim, md_ctl, md_readctl, md_drained, md_reap, md_kill, md_play, md_probe, md_time, md_dev, md_vol, md_sfound, md_srate, md_splayed, md_src, MD_BOOKS
 from lib.mp3.probe import Mp3Chaps, mp3_chaps_open, mp3_chaps_next, mp3_chap_title
@@ -972,7 +972,7 @@ def _ctitle_of(e: Ptr[uint8], out: Ptr[uint8], cap: uint32):
     l: uint32 = slen(e)
     if bk_cdir != 0 and _elen(e) < 63 and l > 4 and e[l - 4] == 46:
         l = l - 4
-    _copy(out, e, l, cap)
+    sb_name(out, e, l, cap, cast[uint32](_elen(e) > slen(e)))   # (a name the entry has the beginning of: "...")
 
 
 def _ctitle(i: uint32, out: Ptr[uint8], cap: uint32):
@@ -1190,7 +1190,7 @@ def bk_show(p: Ptr[uint8], isdir: uint8, out: Ptr[uint8], cap: uint32):
     n: uint32 = slen(p)
     if isdir == 0 and n > 4 and n < 63 and p[n - 4] == 46:
         n = n - 4
-    _copy(out, p, n, cap)
+    sb_name(out, p, n, cap, cast[uint32](n >= 63))   # (cut at a whole character, "..." after: 2026-12-17)
 
 
 # Open book i of the library: its chapters, its saved place.

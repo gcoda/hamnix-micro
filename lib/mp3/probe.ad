@@ -14,10 +14,15 @@
 # number of frames is known (a Xing/VBRI header, or an index file:
 # lib/mp3/seek.ad), else from the bitrate of the first frame (exact for
 # CBR).  ID3v2.3 and 2.4 text frames TIT2, TPE1, TALB and the chapter
-# frames CHAP (with their TIT2: mp3_chaps_*) are read, as ASCII: ISO-8859-1 and UTF-8
-# bytes above 127 and UTF-16 characters above 255 become '?'.  An ID3v1 tag
-# at the end is not read (play stops at it).
+# frames CHAP (with their TIT2: mp3_chaps_*) are read, into UTF-8, the
+# system's text (2026-12-17; as ASCII until then, every other character
+# '?'): ISO-8859-1, UTF-16 with or without its byte-order mark (a
+# surrogate pair one character, half of one U+FFFD), UTF-16BE, UTF-8 (a
+# byte that is not UTF-8 U+FFFD); a control character is '?'; a text too
+# long for its room is cut at a character.  An ID3v1 tag at the end is
+# not read (play stops at it).
 
+from lib.utf8 import utf8_get, utf8_put, u16_feed, u16_end, U8_BAD
 from lib.mp3.minimp3 import hdr_valid, hdr_compare, hdr_frame_bytes, hdr_padding, hdr_frame_samples, hdr_sample_rate_hz, hdr_bitrate_kbps, hdr_is_mono, hdr_is_crc, hdr_test_mpeg1
 
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -67,50 +72,64 @@ def _pread(fd: int32, off: uint32, dst: Ptr[uint8], n: uint32) -> uint32:
     return got
 
 
-# An ID3 text frame's bytes (an encoding byte, then the text) as ASCII into
-# out[0..cap).
+# An ID3 text frame's bytes (an encoding byte, then the text) as UTF-8 into
+# out[0..cap), NUL-terminated.
 def _text(src: Ptr[uint8], n: uint32, out: Ptr[uint8], cap: uint32):
-    o: uint32 = 0
+    o: Array[1, uint32]
+    hs: Array[1, uint32]
+    o[0] = 0
+    hs[0] = 0
     if n == 0:
         out[0] = 0
         return
     enc: uint8 = src[0]
-    i: uint32 = 1
+    i: Array[1, uint32]
+    i[0] = 1
     wide: uint32 = 0
     be: uint32 = 0
     if enc == 1 or enc == 2:
         wide = 1
         if enc == 2:
             be = 1
-        if enc == 1 and i + 1 < n and src[i] == 0xFE and src[i + 1] == 0xFF:
+        if enc == 1 and 2 < n and src[1] == 0xFE and src[2] == 0xFF:
             be = 1
-            i = i + 2
-        elif enc == 1 and i + 1 < n and src[i] == 0xFF and src[i + 1] == 0xFE:
-            i = i + 2
-    while i < n and o + 1 < cap:
+            i[0] = 3
+        elif enc == 1 and 2 < n and src[1] == 0xFF and src[2] == 0xFE:
+            i[0] = 3
+    fit: uint32 = 1
+    while i[0] < n and fit != 0:
         c: uint32 = 0
         if wide != 0:
-            if i + 1 >= n:
+            if i[0] + 1 >= n:
                 break
-            lo: uint32 = cast[uint32](src[i])
-            hi: uint32 = cast[uint32](src[i + 1])
+            lo: uint32 = cast[uint32](src[i[0]])
+            hi: uint32 = cast[uint32](src[i[0] + 1])
             if be != 0:
-                lo = cast[uint32](src[i + 1])
-                hi = cast[uint32](src[i])
-            i = i + 2
-            c = lo
-            if hi != 0:
+                lo = cast[uint32](src[i[0] + 1])
+                hi = cast[uint32](src[i[0]])
+            i[0] = i[0] + 2
+            c = lo | (hi << 8)
+            if c == 0:
+                break
+            if c < 32 or c == 127:
                 c = 63
+            fit = u16_feed(c, &hs[0], out, &o[0], cap)
+            continue
+        if enc == 3:
+            c = utf8_get(src, n, &i[0])
+            if c == U8_BAD:
+                c = 0xFFFD
         else:
-            c = cast[uint32](src[i])
-            i = i + 1
+            c = cast[uint32](src[i[0]])           # ISO-8859-1: the byte is the code point
+            i[0] = i[0] + 1
         if c == 0:
             break
-        if c < 32 or c > 126:
+        if c < 32 or c == 127:
             c = 63
-        out[o] = cast[uint8](c)
-        o = o + 1
-    out[o] = 0
+        fit = utf8_put(out, &o[0], cap, c)
+    if fit != 0:
+        u16_end(&hs[0], out, &o[0], cap)
+    out[o[0]] = 0
 
 
 def _id(p: Ptr[uint8], s: Ptr[uint8]) -> uint32:

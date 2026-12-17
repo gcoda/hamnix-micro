@@ -45,6 +45,9 @@
 #  9h. flick's lists with more in them than their tables held: Music with
 #      20 and 40 files, Audiobooks with 300 books, 500 files, 100 chapter
 #      marks and long names, Files with 504 entries          (kitlists.sh)
+#  9i. names outside ASCII: Music, Audiobooks, Files, the editor and the
+#      terminal show a card's UTF-8 names, glyphs where the panel font has
+#      them, a box where not, cut at a character                (kitutf8.sh)
 #  9c. the on-chip clock keeps the time across a restart: the kit's image
 #      with the SNVS model, whose battery the test carries from one
 #      emulator to the next                                    (rtc_test.py)
@@ -156,6 +159,7 @@ step kitboot5 bash tests/imxrt/kitboot5.sh
 step kitphone bash tests/imxrt/kitphone.sh
 step kitpolish bash tests/imxrt/kitpolish.sh
 step kitlists bash tests/imxrt/kitlists.sh
+step kitutf8 bash tests/imxrt/kitutf8.sh
 step rtc python3 -I tests/imxrt/rtc_test.py build/imxrt/kitsys $B
 etcsys() {
     KITSYS_TAG=etcsys KITSYS_FLASH=1 KITSYS_SESSION=tests/imxrt/etcsys_session.sh bash tests/imxrt/kitsys.sh > $LOG/etcsys-build.log 2>&1 || { echo "FAIL: the image with the flash region driver was not built or did not boot ($LOG/etcsys-build.log)"; return 1; }

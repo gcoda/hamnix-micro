@@ -3195,6 +3195,35 @@ These follow from the design above; the README has the full list.
   files, 32 marks and 64 entries, and how many more there were was said;
   emulator only). `play -i` lists every chapter mark of a file (the
   tag's first 32 until 2026-12-17, without a word about the rest).
+* **Names outside ASCII** (2026-12-17, emulator only). A name is bytes,
+  UTF-8 by convention, and its limits are bytes: 255 (an accented letter
+  is 2, a CJK character 3, an emoji 4: 85 CJK characters, 63 emoji). The
+  RAM file system, hmfs, norfs, 9P and `exportfs` pass the bytes through
+  as they are; what speaks another encoding converts at its edge, with
+  `lib/utf8.ad`: the card's FAT (UTF-16 long names, code page 850 short
+  ones, above), `mtpd` (MTP's UTF-16 strings, [`usb.md`](usb.md)), ID3 tags
+  (`lib/mp3/probe.ad`: ISO-8859-1, UTF-16, UTF-8 into UTF-8). On the PC,
+  `tools/hm9p.py` and the FUSE mount keep a device's name that is not
+  UTF-8 as its bytes (Python's surrogateescape), so it round-trips. The
+  shell's glob takes `?` for one character and names of 255 bytes (127
+  until then: a folder with one name of 43 CJK characters refused every
+  glob in it); Tab completes them, never to half a character; the line
+  editor counts a character one column (East Asian wide characters are
+  not known: on a PC's terminal they take two). On the panel: the font
+  (misc-fixed 6x13) has ASCII, Latin-1 and a few signs; any other
+  character is a hollow box, one cell, in flick's lists, the editor and
+  the terminal (which showed '?' for anything outside ASCII); a name cut
+  with "..." is cut at a character (flick-micro.md, 1a).
+  **Order**: names compare by their bytes, unsigned, so UTF-8's order is
+  the characters' order (Z before a before É before 日 before an emoji):
+  `ls`, `sort`, mtpd's listings (the folder's order). flick's Files and
+  Music ignore the case of ASCII letters first, then bytes; Audiobooks
+  that too, with runs of digits as numbers. A glob's matches come in the
+  folder's order, not sorted. Checked by `tests/utf8` (the conversions
+  against Python's codecs), `tests/sd/utf8_card.py`,
+  `tests/shell/names_test.py` (every file system), `tests/9p/pcmount_test.py`
+  (FUSE), `tests/usb/usb_fn_test.py` (MTP), `tests/imxrt/kitutf8.sh` (the
+  kit's screens).
 * **A stat buffer too short for the record** gets the record's beginning,
   as much as it holds, and the call returns that many bytes; the first two
   bytes say the size of the whole record less themselves, as always. So
