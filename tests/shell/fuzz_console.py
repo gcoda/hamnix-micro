@@ -62,7 +62,7 @@ while args:
 
 class Emu:
     def __init__(self):
-        self.p = subprocess.Popen([os.environ.get("QEMU", "qemu-system-arm"), "-M", machine, "-nographic",
+        self.p = subprocess.Popen(["setpriv", "--pdeathsig", "TERM", os.environ.get("QEMU", "qemu-system-arm"), "-M", machine, "-nographic",
                                    "-monitor", "none", "-serial", "stdio", "-no-reboot", "-kernel", elf],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
         self.buf = bytearray()

@@ -720,7 +720,7 @@ class Fake:
         cport = self.listen["qcons"].getsockname()[1]
         lport = self.listen["qlink"].getsockname()[1]
         self.qmon = os.path.join(os.path.dirname(os.path.abspath(self.elf)), "qemu-monitor.%d.sock" % os.getpid())
-        self.proc = subprocess.Popen([self.qemu, "-M", "mps2-an500", "-nographic", "-monitor", "unix:%s,server=on,wait=off" % self.qmon, "-no-reboot",
+        self.proc = subprocess.Popen(["setpriv", "--pdeathsig", "TERM", self.qemu, "-M", "mps2-an500", "-nographic", "-monitor", "unix:%s,server=on,wait=off" % self.qmon, "-no-reboot",
                                       "-serial", "tcp:127.0.0.1:%d" % cport, "-serial", "tcp:127.0.0.1:%d" % lport,
                                       "-kernel", self.elf], stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stdout)
 

@@ -7,12 +7,12 @@ import os, re, select, subprocess, time
 
 class Emu:
     def __init__(self, elf, machine, img, sdaddr="0x20200000", icount=False):
-        cmd = [os.environ.get("QEMU", "qemu-system-arm"), "-M", machine,
+        cmd = ["setpriv", "--pdeathsig", "TERM", os.environ.get("QEMU", "qemu-system-arm"), "-M", machine,
                "-nographic", "-monitor", "none", "-serial", "stdio", "-no-reboot",
                "-device", "loader,file=%s,addr=%s" % (img, sdaddr), "-kernel", elf]
         if icount:
             # the guest's clock counts instructions: 1 ms = 1,000,000
-            cmd[1:1] = ["-icount", "shift=0,sleep=off"]
+            cmd[4:4] = ["-icount", "shift=0,sleep=off"]   # after setpriv --pdeathsig TERM QEMU
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, bufsize=0)
         self.buf = bytearray()

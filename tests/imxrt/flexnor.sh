@@ -21,7 +21,7 @@ clang $CPU -O2 -ffreestanding -fno-pic -ffunction-sections -fdata-sections -Wno-
 clang $CPU -O2 -std=c11 -ffreestanding -nostdlibinc -fno-pic -ffunction-sections -fdata-sections -Wall -Wextra -Werror -isystem lib/cshim/include -fno-builtin -fno-jump-tables -DFLEXNOR_POLLS=3000u -c soc/imxrt1062/flexnor.c -o $B/flexnor_c.o || exit 1
 bash tests/check_c_link.sh $B/flexnor.ll $B/flexnor_main.o build/startup.o build/aeabi.o build/cpu.o -- $B/flexnor_c.o && echo "ok: C and Adder meet only through extern \"C\" (tests/check_c_link.sh)" || { echo "FAIL: the C-and-Adder link rule"; exit 1; }
 ld.lld -T boards/mps2_an500/link.ld --gc-sections -nostdlib -static -o $B/flexnor.elf build/startup.o build/aeabi.o build/cpu.o build/romfs.o $B/flexnor_main.o $B/flexnor_c.o || exit 1
-timeout 120 qemu-system-arm -M mps2-an500 -nographic -monitor none -serial stdio -no-reboot -kernel $B/flexnor.elf </dev/null > $B/flexnor.out 2>&1
+setpriv --pdeathsig TERM timeout 120 qemu-system-arm -M mps2-an500 -nographic -monitor none -serial stdio -no-reboot -kernel $B/flexnor.elf </dev/null > $B/flexnor.out 2>&1
 tr -d '\r' < $B/flexnor.out > $B/flexnor.txt
 cat $B/flexnor.txt
 want="$(grep -cE '^ +check\(' tests/imxrt/flexnor_main.ad)"

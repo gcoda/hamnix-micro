@@ -87,7 +87,7 @@ elif dev:
         for i in range(0, len(b), 16):
             os.write(fd, b[i:i + 16]); time.sleep(0.002)
 else:
-    q = [os.environ.get("QEMU", "qemu-system-arm"), "-M", machine, "-nographic",
+    q = ["setpriv", "--pdeathsig", "TERM", os.environ.get("QEMU", "qemu-system-arm"), "-M", machine, "-nographic",
          "-monitor", "none", "-serial", "stdio", "-no-reboot", "-kernel", elf]
     if icount:
         q[1:1] = ["-icount", "shift=5,sleep=off"]

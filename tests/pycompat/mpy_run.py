@@ -32,10 +32,10 @@ for a in args:
         bench = True
     else:
         files.append(a)
-cmd = [os.environ.get("QEMU", "qemu-system-arm"), "-M", "mps2-an500", "-nographic", "-monitor", "none",
+cmd = ["setpriv", "--pdeathsig", "TERM", os.environ.get("QEMU", "qemu-system-arm"), "-M", "mps2-an500", "-nographic", "-monitor", "none",
        "-serial", "stdio", "-no-reboot", "-semihosting", "-kernel", fw]
 if icount:
-    cmd[1:1] = ["-icount", "shift=0,sleep=off"]
+    cmd[4:4] = ["-icount", "shift=0,sleep=off"]   # after setpriv --pdeathsig TERM QEMU
 p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
 buf = bytearray()
 

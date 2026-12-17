@@ -63,7 +63,7 @@ class Run:
         if os.path.exists(self.sock):
             os.unlink(self.sock)
         # guest time, as tests/imxrt/kitsys.sh: a second of the clock model is a second of instructions or of sleep
-        argv = [QEMU, "-M", "mps2-an500", "-nographic", "-monitor", "none", "-serial", "stdio", "-serial", "null", "-serial", "null",
+        argv = ["setpriv", "--pdeathsig", "TERM", QEMU, "-M", "mps2-an500", "-nographic", "-monitor", "none", "-serial", "stdio", "-serial", "null", "-serial", "null",
                 "-no-reboot", "-no-shutdown", "-icount", "shift=0,sleep=on", "-qmp", "unix:%s,server=on,wait=off" % self.sock,
                 "-device", "loader,file=%s,addr=0x20200000" % card, "-kernel", os.path.join(K, "hmicro.elf")]
         if bat:

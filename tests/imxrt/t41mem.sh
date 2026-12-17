@@ -60,7 +60,7 @@ cp build/sd.img $B/card.img && mmd -i $B/card.img ::bin && mcopy -i $B/card.img 
 # measure the kernel, not how late a busy PC ran the emulator's timers.
 QFLAGS="-M mps2-an500 -nographic -monitor none -serial stdio -no-reboot -icount shift=0,sleep=on"
 rm -f $B/uart.in; mkfifo $B/uart.in; : > $B/shell.out
-timeout 400 "$QEMU" $QFLAGS -device loader,file=$B/card.img,addr=0x20200000 -kernel $B/hmicro.elf <$B/uart.in >$B/shell.out 2>$B/shell.err &
+setpriv --pdeathsig TERM timeout 400 "$QEMU" $QFLAGS -device loader,file=$B/card.img,addr=0x20200000 -kernel $B/hmicro.elf <$B/uart.in >$B/shell.out 2>$B/shell.err &
 QPID=$!; exec 9>$B/uart.in
 wait_for() { local n="${2:-1}" i=0; while [ "$(grep -cF -- "$1" $B/shell.out 2>/dev/null)" -lt "$n" ]; do i=$((i+1)); [ $i -gt 600 ] && return 1; kill -0 $QPID 2>/dev/null || return 1; sleep 0.1; done; }
 say() { printf "$1" >&9; }

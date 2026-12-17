@@ -149,7 +149,7 @@ if [ -n "$QPHONE" ]; then
     for i in $(seq 100); do [ -S $B/modem.sock ] && [ -p $B/modem.ctl ] && break; sleep 0.1; done
     [ -S $B/modem.sock ] || { echo "FAIL: the emulated modem did not start ($B/modem.err)"; exit 1; }
 fi
-timeout 1800 "$QEMU" $QFLAGS -serial file:$B/frames.bin -serial file:$B/audio.bin $QPHONE -device loader,file=$B/card.img,addr=0x20200000 -kernel $B/hmicro.elf <$B/uart.in >$B/shell.out 2>$B/shell.err &
+setpriv --pdeathsig TERM timeout 1800 "$QEMU" $QFLAGS -serial file:$B/frames.bin -serial file:$B/audio.bin $QPHONE -device loader,file=$B/card.img,addr=0x20200000 -kernel $B/hmicro.elf <$B/uart.in >$B/shell.out 2>$B/shell.err &
 QPID=$!; exec 9>$B/uart.in
 wait_for() { local n="${2:-1}" i=0; while [ "$(grep -cF -- "$1" $B/shell.out 2>/dev/null)" -lt "$n" ]; do i=$((i+1)); [ $i -gt 900 ] && return 1; kill -0 $QPID 2>/dev/null || return 1; sleep 0.1; done; }
 say() { printf '%s' "$1" >&9; }

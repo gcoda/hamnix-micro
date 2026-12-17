@@ -54,7 +54,7 @@ class Run:
         self.sock = os.path.join(W, "qmp.sock")
         if os.path.exists(self.sock):
             os.unlink(self.sock)
-        argv = [QEMU, "-M", MACHINE, "-nographic", "-monitor", "none", "-serial", "stdio", "-no-reboot", "-no-shutdown",
+        argv = ["setpriv", "--pdeathsig", "TERM", QEMU, "-M", MACHINE, "-nographic", "-monitor", "none", "-serial", "stdio", "-no-reboot", "-no-shutdown",
                 "-qmp", "unix:%s,server=on,wait=off" % self.sock, "-kernel", os.path.join(B, "hmicro.elf")]
         if card:
             argv += ["-device", "loader,file=%s,addr=0x%x" % (card, BASE)]

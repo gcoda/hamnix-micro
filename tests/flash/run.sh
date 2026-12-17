@@ -8,7 +8,7 @@
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 B="${1:-build}"; M="${2:-mps2-an500}"
-timeout 900 "${QEMU:-qemu-system-arm}" -M "$M" -nographic -monitor none -serial stdio -no-reboot -kernel $B/fstest.elf </dev/null > $B/fstest.out 2>&1
+setpriv --pdeathsig TERM timeout 900 "${QEMU:-qemu-system-arm}" -M "$M" -nographic -monitor none -serial stdio -no-reboot -kernel $B/fstest.elf </dev/null > $B/fstest.out 2>&1
 tr -d '\r' < $B/fstest.out > $B/fstest.txt
 grep -v '^PASS ' $B/fstest.txt
 want="$(grep -c '^ *check(' tests/flash/fstest_main.ad)"

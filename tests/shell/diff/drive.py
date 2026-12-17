@@ -73,7 +73,7 @@ if tcp:
     proc = None
 else:
     cardopt = ["-device", "loader,file=%s,addr=0x20200000" % card] if card else []
-    proc = subprocess.Popen([os.environ.get("QEMU", "qemu-system-arm"), "-M", machine, "-nographic",
+    proc = subprocess.Popen(["setpriv", "--pdeathsig", "TERM", os.environ.get("QEMU", "qemu-system-arm"), "-M", machine, "-nographic",
                              "-monitor", "none", "-serial", "stdio", "-no-reboot"] + cardopt + ["-kernel", elf],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
     rfd = proc.stdout.fileno()

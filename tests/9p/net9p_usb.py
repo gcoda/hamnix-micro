@@ -212,7 +212,7 @@ def main(build, out, mod=None):
     open(rescf, "w").write(resc)
     logf = os.path.join(out, "renode.log")
     log = open(logf, "wb")
-    proc = subprocess.Popen([RENODE, "--disable-gui", "--port", str(mport), "-e", "include @" + rescf],
+    proc = subprocess.Popen(["setpriv", "--pdeathsig", "TERM", RENODE, "--disable-gui", "--port", str(mport), "-e", "include @" + rescf],
                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
     pdir = tempfile.mkdtemp(prefix="hm-net9p-", dir="/tmp")    # passt's socket: AppArmor lets it under /tmp only
     psock = os.path.join(pdir, "passt.sock")

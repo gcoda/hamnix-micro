@@ -63,7 +63,7 @@ PY
 }
 run() {  # run <name> [drive args]
     local log=$B/$1.log
-    timeout 60 qemu-system-arm -M mcimx6ul-evk -m 128M -nographic -monitor none -serial stdio ${2:-} -kernel $B/usdhc_test.elf </dev/null >$log 2>$log.err &
+    setpriv --pdeathsig TERM timeout 60 qemu-system-arm -M mcimx6ul-evk -m 128M -nographic -monitor none -serial stdio ${2:-} -kernel $B/usdhc_test.elf </dev/null >$log 2>$log.err &
     local pid=$! i=0
     while ! grep -q '\[usdhc-test\] done' $log 2>/dev/null; do
         i=$((i+1)); [ $i -gt 400 ] && break
@@ -99,7 +99,7 @@ timeout 90 python3 -I - "$B" > $B/swap.log.txt 2> $B/swap.log.err <<'PY'
 import json, os, socket, subprocess, sys, time
 B = sys.argv[1]
 sock = os.path.join(B, "qmp.sock")
-q = subprocess.Popen([os.environ.get("QEMU_A7", "qemu-system-arm"), "-M", "mcimx6ul-evk", "-m", "128M", "-nographic", "-monitor", "none", "-serial", "stdio",
+q = subprocess.Popen(["setpriv", "--pdeathsig", "TERM", os.environ.get("QEMU_A7", "qemu-system-arm"), "-M", "mcimx6ul-evk", "-m", "128M", "-nographic", "-monitor", "none", "-serial", "stdio",
                       "-qmp", "unix:%s,server=on,wait=off" % sock, "-drive", "if=sd,index=0,id=card,format=raw,file=%s/swap8.img" % B,
                       "-kernel", "%s/usdhc_test.elf" % B], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
 try:

@@ -77,7 +77,7 @@ class Run:
         st = os.path.join(W, "state-%d.bin" % left)
         with open(st, "wb") as f:
             f.write(left.to_bytes(4, "little"))
-        argv = [QEMU, "-M", "mps2-an500", "-nographic", "-monitor", "none", "-serial", "stdio", "-serial", "null", "-serial", "null",
+        argv = ["setpriv", "--pdeathsig", "TERM", QEMU, "-M", "mps2-an500", "-nographic", "-monitor", "none", "-serial", "stdio", "-serial", "null", "-serial", "null",
                 "-no-reboot", "-icount", "shift=0,sleep=on",
                 "-device", "loader,file=%s,addr=0x%x" % (card, DISK), "-device", "loader,file=%s,addr=0x%x,force-raw=on" % (st, STATE),
                 "-kernel", os.path.join(K, "hmicro.elf")]

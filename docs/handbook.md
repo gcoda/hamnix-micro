@@ -2981,6 +2981,18 @@ number of checks in the source).
     two-stage and a four-stage pipeline. A pipeline that does not finish
     fails the check, with the kernel's state (section 6.8) in the log.
 
+**Emulators die with their test** (2026-12-16). Every place in `tests/`
+that starts QEMU (or the USB host's stand-in, which starts one) starts it
+through `setpriv --pdeathsig TERM`, before its `timeout` in a shell script
+(the `timeout` passes the SIGTERM on): the kernel ends the emulator when
+the process that started it ends, however it ends. Before, an emulator on
+a pipe or a FIFO outlived a killed test and waited for input for ever (39
+were found, some two days old, after test loops had been stopped).
+`tests/leash_test.py`, part 2 of `make test`, checks that no place lacks
+it, kills a Python driver (`drive.py`) and a bash one (`tests/flash/run.sh`)
+with SIGKILL while their QEMU runs and wants the QEMU gone within 5 s, and
+shows that without the leash it stays.
+
 **`make test-m4`** (`tests/m4/run_all.sh`) checks that the build really
 is Cortex-M4F code and then runs parts 5, 8, 9 and 10 again.
 

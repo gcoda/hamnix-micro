@@ -41,7 +41,7 @@ clang $CPU -ffreestanding -Iboards/mps2_an500 -c tests/measure/cpu_irqstat.S -o 
 ld.lld -T boards/mps2_an500/link.ld --gc-sections -nostdlib -static -o $B/hmicro.elf build/startup.o build/aeabi.o $B/cpu_irqstat.o build/switch.o build/c/font8x8.o build/c/sht4x_i2c.o build/c/sensirion_i2c.o build/c/sensirion_common.o build/c/libc.o build/romfs.o $B/hmicro.o || exit 1
 
 rm -f $B/uart.in; mkfifo $B/uart.in; : > $B/out.raw
-timeout 300 "$QEMU" -M mps2-an500 -nographic -monitor none -serial stdio -no-reboot -icount shift=5,sleep=off \
+setpriv --pdeathsig TERM timeout 300 "$QEMU" -M mps2-an500 -nographic -monitor none -serial stdio -no-reboot -icount shift=5,sleep=off \
     -device loader,file=build/sd.img,addr=0x20200000 -kernel $B/hmicro.elf <$B/uart.in >$B/out.raw 2>$B/qemu.err &
 QPID=$!; exec 9>$B/uart.in
 wait_for() { local n="${2:-1}" i=0; while [ "$(grep -acF -- "$1" $B/out.raw 2>/dev/null)" -lt "$n" ]; do i=$((i+1)); [ $i -gt 600 ] && return 1; kill -0 $QPID 2>/dev/null || return 1; sleep 0.1; done; }

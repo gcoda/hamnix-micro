@@ -17,7 +17,7 @@ bash scripts/mkroot.sh $B/root mps2_an500 soc/imxrt/reg.ad=tests/imxrt/models/re
 (cd $B/root && "$AC" --backend=llvm --target=thumbv7em-none-eabihf tests/imxrt/usbdctest_main.ad "$(pwd)/../usbdctest.ll") > $B/compile.log 2>&1 || { cat $B/compile.log; exit 1; }
 clang $CPU -O2 -ffreestanding -fno-pic -ffunction-sections -fdata-sections -Wno-override-module -c $B/usbdctest.ll -o $B/usbdctest.o || exit 1
 ld.lld -T boards/mps2_an500/link.ld --gc-sections -nostdlib -static -o $B/usbdctest.elf build/startup.o build/aeabi.o build/cpu.o build/romfs.o $B/usbdctest.o || exit 1
-timeout 120 qemu-system-arm -M mps2-an500 -nographic -monitor none -serial stdio -no-reboot -kernel $B/usbdctest.elf </dev/null > $B/usbdctest.out 2>&1
+setpriv --pdeathsig TERM timeout 120 qemu-system-arm -M mps2-an500 -nographic -monitor none -serial stdio -no-reboot -kernel $B/usbdctest.elf </dev/null > $B/usbdctest.out 2>&1
 tr -d '\r' < $B/usbdctest.out > $B/usbdctest.txt
 cat $B/usbdctest.txt
 want="$(grep -cE '^ +check\(' tests/imxrt/usbdctest_main.ad)"

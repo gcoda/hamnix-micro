@@ -140,7 +140,7 @@ if not os.access(RENODE, os.X_OK):
     sys.exit(77)
 logf = os.path.join(OUT, "renode.log")
 log = open(logf, "wb")
-proc = subprocess.Popen([RENODE, "--disable-gui", "--port", str(mport), "-e", "include @" + rescf],
+proc = subprocess.Popen(["setpriv", "--pdeathsig", "TERM", RENODE, "--disable-gui", "--port", str(mport), "-e", "include @" + rescf],
                         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
 mon = None
 for _ in range(240):

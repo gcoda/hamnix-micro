@@ -8,7 +8,7 @@
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 B="${1:-build}"; M="${2:-mps2-an500}"
-timeout 1500 "${QEMU:-qemu-system-arm}" -M "$M" -nographic -monitor none -serial stdio -no-reboot -kernel $B/hmtest.elf </dev/null > $B/hmtest.out 2>&1
+setpriv --pdeathsig TERM timeout 1500 "${QEMU:-qemu-system-arm}" -M "$M" -nographic -monitor none -serial stdio -no-reboot -kernel $B/hmtest.elf </dev/null > $B/hmtest.out 2>&1
 tr -d '\r' < $B/hmtest.out > $B/hmtest.txt
 grep -v '^PASS ' $B/hmtest.txt
 # test_basic and test_powercut run twice (the flash model, the card model)

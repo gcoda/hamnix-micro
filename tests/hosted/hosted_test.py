@@ -97,7 +97,7 @@ class Piped:
     """tools/hamnix with a pipe as its input: lines typed, the output read."""
 
     def __init__(self, args):
-        self.p = subprocess.Popen([sys.executable, HAMNIX] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.p = subprocess.Popen(["setpriv", "--pdeathsig", "TERM", sys.executable, HAMNIX] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, env=env(), cwd=PC, bufsize=0)
         procs.append(self.p)
         self.buf = b""

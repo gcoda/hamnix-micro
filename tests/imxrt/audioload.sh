@@ -31,7 +31,7 @@ ok()  { echo "[audioload] ok: $1"; }
 bad() { echo "[audioload] FAIL: $1"; fails=$((fails+1)); }
 for f in $B/hmicro.elf $B/card.img; do [ -f $f ] || { echo "FAIL: $f missing (tests/imxrt/kitsys.sh first)"; exit 1; }; done
 rm -f $O/in; mkfifo $O/in; : > $O/out
-timeout 600 "$QEMU" -M mps2-an500 -nographic -monitor none -serial stdio -no-reboot -icount shift=0,sleep=off \
+setpriv --pdeathsig TERM timeout 600 "$QEMU" -M mps2-an500 -nographic -monitor none -serial stdio -no-reboot -icount shift=0,sleep=off \
     -serial file:$O/frames.bin -serial file:$O/audio.bin -device loader,file=$B/card.img,addr=0x20200000 \
     -kernel $B/hmicro.elf <$O/in >$O/out 2>$O/err &
 QPID=$!; exec 9>$O/in

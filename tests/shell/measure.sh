@@ -16,7 +16,7 @@ PORT=$(( 20000 + RANDOM % 20000 ))
 case "$BOARD" in
 qemu-mps2|qemu-m4)
     M=mps2-an500; [ $BOARD = qemu-m4 ] && M=mps2-an386
-    timeout 600 "${QEMU:-qemu-system-arm}" -M $M -nographic -monitor none -no-reboot \
+    setpriv --pdeathsig TERM timeout 600 "${QEMU:-qemu-system-arm}" -M $M -nographic -monitor none -no-reboot \
         -serial tcp:127.0.0.1:$PORT,server=on,wait=on -kernel $B/hmicro.elf </dev/null >$B/emu.log 2>&1 &
     EPID=$!;;
 *)  echo "measure.sh: BOARD=$BOARD?"; exit 1;;

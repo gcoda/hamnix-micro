@@ -73,7 +73,7 @@ run_status() {  # run_status <logfile> <exit status of timeout/qemu>
     return "$n"
 }
 run_qemu() {  # run_qemu <elf> <logfile>  -> status of the run (see run_status)
-    timeout 60 "$QEMU" $QFLAGS -kernel "$1" </dev/null >"$2" 2>"$2.err"
+    setpriv --pdeathsig TERM timeout 60 "$QEMU" $QFLAGS -kernel "$1" </dev/null >"$2" 2>"$2.err"
     run_status "$2" $?
 }
 
@@ -83,7 +83,7 @@ run_qemu() {  # run_qemu <elf> <logfile>  -> status of the run (see run_status)
 qemu_start() {
     rm -f $B/uart.in; mkfifo $B/uart.in
     : > "$2"
-    timeout 300 "$QEMU" $QFLAGS ${3:-} -kernel "$1" <$B/uart.in >"$2" 2>"$2.err" &
+    setpriv --pdeathsig TERM timeout 300 "$QEMU" $QFLAGS ${3:-} -kernel "$1" <$B/uart.in >"$2" 2>"$2.err" &
     QPID=$!
     exec 9>$B/uart.in
     QLOG="$2"
@@ -119,6 +119,12 @@ while IFS='|' read -r _ path _; do
     head -1 "$path" | grep -q '^# Hamnix Micro: copied from Hamnix .* at commit [0-9a-f]\{40\}' || bad "$path does not name its origin in its first line"
 done < docs/PROVENANCE.md
 [ "$nfrom" -ge 30 ] && ok "$nfrom files from Hamnix listed, each present and naming its origin" || bad "$nfrom files listed in docs/PROVENANCE.md, expected at least 30"
+# Every emulator a test starts dies with the test (tests/leash_test.py):
+# `setpriv --pdeathsig TERM` at every place that starts one, and a killed
+# driver, Python and bash, takes its QEMU with it
+python3 -I tests/leash_test.py $B > $B/leash_test.log 2>&1 \
+    && ok "tests: every emulator is leashed to its driver: $(grep -c '^\[leash\] ok: ' $B/leash_test.log) checks (tests/leash_test.py)" \
+    || { bad "tests: emulators not leashed to their drivers ($B/leash_test.log)"; grep FAIL $B/leash_test.log; }
 # The shell's line buffers are taken on demand: every use must come after
 # a request for the buffer, on every path (tests/shell/check_linebuf.py).
 # The modules written in Python (lib/py/frozen/*.py) are in the image as
@@ -1493,12 +1499,12 @@ echo "[test] === 9. 9P from the host: the device's own tree exported over its co
 # only.  It types \`exportfs /dev/console\` at the shell, speaks 9P on the
 # emulated UART (QEMU's stdio here), and ends the session with four zero
 # bytes; every check is a line of its output.
-python3 -I tests/9p/host_test.py --cmd "$QEMU $QFLAGS $SDCARD -kernel $B/hmicro.elf" $B/user/hello --halt > $B/9p-host.txt 2>&1; hrc=$?
+python3 -I tests/9p/host_test.py --cmd "setpriv --pdeathsig TERM $QEMU $QFLAGS $SDCARD -kernel $B/hmicro.elf" $B/user/hello --halt > $B/9p-host.txt 2>&1; hrc=$?
 cat $B/9p-host.txt
 nh="$(grep -c '^\[9p-host\] ok: ' $B/9p-host.txt)"
 [ $hrc -eq 0 ] && [ "$nh" = 30 ] && ok "9p: host client against exportfs on the console: $nh checks (authentication with an ed25519 key among them)" || bad "9p: host client: status $hrc, $nh of 30 checks ok"
 echo "[test] --- 9a. the device's files on the PC in one line: hm9p.py finds the port; hm9p.py mount DIR (FUSE, no root); whose namespace (tests/9p/pcmount_test.py)"
-python3 -I tests/9p/pcmount_test.py "$QEMU $QFLAGS $SDCARD -kernel $B/hmicro.elf" $B/user/hello $B/pcmount > $B/pcmount.txt 2>&1; prc=$?
+python3 -I tests/9p/pcmount_test.py "setpriv --pdeathsig TERM $QEMU $QFLAGS $SDCARD -kernel $B/hmicro.elf" $B/user/hello $B/pcmount > $B/pcmount.txt 2>&1; prc=$?
 cat $B/pcmount.txt
 np="$(grep -c '^\[pcmount\] ok: ' $B/pcmount.txt)"
 if grep -q '^\[pcmount\] skipped: ' $B/pcmount.txt; then
@@ -1511,7 +1517,7 @@ echo "[test] === 9b. the console line shared: a terminal, 9P served by the devic
 # The console UART on a Unix socket this time, so that one host program
 # can leave (or be killed) and the next can connect.  Milestone 8.
 MW=$B/muxtest; mkdir -p $MW; rm -f $MW/con.sock
-timeout 900 "$QEMU" -M $MACHINE -nographic -monitor none -serial unix:$MW/con.sock,server=on,wait=off -no-reboot $SDCARD -kernel $B/hmicro.elf </dev/null >$MW/qemu.log 2>&1 &
+setpriv --pdeathsig TERM timeout 900 "$QEMU" -M $MACHINE -nographic -monitor none -serial unix:$MW/con.sock,server=on,wait=off -no-reboot $SDCARD -kernel $B/hmicro.elf </dev/null >$MW/qemu.log 2>&1 &
 MQ=$!
 python3 -I tests/9p/mux_test.py --unix $MW/con.sock $B/user $MW --halt > $B/mux.txt 2>&1; mrc=$?
 kill $MQ 2>/dev/null; wait $MQ 2>/dev/null
@@ -1537,7 +1543,7 @@ fi
 # the server's key kept, changed and given; no way down, both ways; records
 # netd must refuse; authentication v2; and the machine's frames, captured by
 # QEMU, searched for what was sent encrypted.
-python3 -I tests/9p/net9p_test.py --qemu "$QEMU $QFLAGS -kernel $B/hmicro.elf" $B $B/net9p > $B/net9p.txt 2>&1; nrc=$?
+python3 -I tests/9p/net9p_test.py --qemu "setpriv --pdeathsig TERM $QEMU $QFLAGS -kernel $B/hmicro.elf" $B $B/net9p > $B/net9p.txt 2>&1; nrc=$?
 cat $B/net9p.txt
 nn="$(grep -c '^\[net9p\] ok: ' $B/net9p.txt)"
 # (an image with /bin/ssh, the Cortex-M7 board's: an ssh session, 6 checks,
