@@ -66,19 +66,53 @@ def free_port():
     return p
 
 
+def listening(pid, port):
+    """Whether process pid itself listens on 127.0.0.1:port (its socket, in /proc/net/tcp, LISTEN)."""
+    try:
+        mine = set()
+        for f in os.listdir("/proc/%d/fd" % pid):
+            t = os.readlink("/proc/%d/fd/%s" % (pid, f))
+            if t.startswith("socket:["):
+                mine.add(t[8:-1])
+        for l in open("/proc/net/tcp").readlines()[1:]:
+            f = l.split()
+            if f[1] == "0100007F:%04X" % port and f[3] == "0A" and f[9] in mine:
+                return True
+    except OSError:
+        pass
+    return False
+
+
 def server(name, *more):
-    """openssl s_server with NAME's key and chain on a port of its own."""
-    p = free_port()
-    argv = ["openssl", "s_server", "-quiet", "-accept", "127.0.0.1:%d" % p, "-cert", name + ".pem", "-key", name + ".key"]
-    if os.path.getsize(os.path.join(PKI, name + ".chain")):
-        argv += ["-cert_chain", name + ".chain"]
-    argv += list(more)
-    if "-tls1_2" not in more:
-        argv += ["-tls1_3"]
-    if "-WWW" not in more:
-        argv += ["-www"]
-    procs.append(subprocess.Popen(argv, cwd=PKI, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-    return p
+    """openssl s_server with NAME's key and chain on a port of its own.
+
+    The port is a free one when looked for (free_port), but the server binds
+    it a moment later: until 2026-12-16 two servers of this run, or one of
+    the other lane's run of this test, now and then got the same port, the
+    second's openssl ended, and the check talked to the first (gate of
+    2026-12-16: the wildcard check got the "ec" certificate).  Now the
+    server counts as started when it listens on the port itself; else
+    another port is tried."""
+    for _ in range(20):
+        p = free_port()
+        argv = ["openssl", "s_server", "-quiet", "-accept", "127.0.0.1:%d" % p, "-cert", name + ".pem", "-key", name + ".key"]
+        if os.path.getsize(os.path.join(PKI, name + ".chain")):
+            argv += ["-cert_chain", name + ".chain"]
+        argv += list(more)
+        if "-tls1_2" not in more:
+            argv += ["-tls1_3"]
+        if "-WWW" not in more:
+            argv += ["-www"]
+        sp = subprocess.Popen(argv, cwd=PKI, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        t0 = time.time()
+        while time.time() - t0 < 10 and sp.poll() is None and not listening(sp.pid, p):
+            time.sleep(0.05)
+        if sp.poll() is None and listening(sp.pid, p):
+            procs.append(sp)
+            return p
+        sp.kill()
+        sp.wait()
+    raise SystemExit("[tls] FAIL: openssl s_server did not start on a port of its own in 20 tries")
 
 
 class Plain(http.server.SimpleHTTPRequestHandler):
