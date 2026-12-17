@@ -86,6 +86,9 @@ rm /tmp/ex
 mkdir /tmp/ex ; echo one > /tmp/ex/a
 !mask
 exportfs -s ex /tmp/ex &
+# (the server posts /srv/ex a moment after it starts, in the background: a
+# second of the board's time for it; the next line came first now and then)
+!gsleep 1
 mount /srv/ex /n/ex
 cat /n/ex/a
 echo through 9P > /n/ex/new ; cat /tmp/ex/new

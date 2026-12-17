@@ -43,6 +43,9 @@ cat /nonexistent 2> /tmp/g/err ; cat < /tmp/g/err
 mkdir /tmp/ex ; echo nine > /tmp/ex/a
 !mask
 exportfs -s ex /tmp/ex &
+# (the server posts /srv/ex a moment after it starts, in the background: a
+# second of the board's time for it; the next line came first now and then)
+!gsleep 1
 mount /srv/ex /n/ex
 wc < /n/ex/a
 cat < /n/ex/missing

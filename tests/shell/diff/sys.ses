@@ -95,6 +95,9 @@ mkdir /tmp/ex/sub
 echo inner > /tmp/ex/sub/f
 !mask
 exportfs -s ex /tmp/ex &
+# (the server posts /srv/ex a moment after it starts, in the background: a
+# second of the board's time for it; the next line came first now and then)
+!gsleep 1
 ls /srv
 mount /srv/ex /n/ex
 ls /n/ex
