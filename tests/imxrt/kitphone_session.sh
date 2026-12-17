@@ -25,7 +25,12 @@ modem() { echo "$*" > $B/modem.ctl; }
 # the modem's log has a line that matches $1 (waited for, 30 s)
 mlog() { local i=0; while ! grep -q -- "$1" $B/modem.log 2>/dev/null; do i=$((i+1)); [ $i -gt 300 ] && { bad "the modem never logged /$1/"; return 1; }; sleep 0.1; done; }
 # /phone/call says $1 (asked of the shell until it does, 30 s)
-callis() { local i=0; while :; do sh "echo cs-$1-$i; cat /phone/call"; sed 's/\r//g' $B/shell.out | awk -v m="cs-$1-$i" '$0 == m { on = 1; next } on && /^mark-/ { exit } on' | grep -q "^state $1\$" && return 0; i=$((i+1)); [ $i -gt 60 ] && { bad "/phone/call never said $1"; return 1; }; sleep 0.3; done; }
+# (the marks are numbered across the session, kp_q: until 2026-12-16 they
+# began at 0 in every call, and the answer read back was the first call's,
+# so a later call passed on an old answer: the modem "ready" before it had
+# restarted, seen under load)
+kp_q=0
+callis() { local i=0; while :; do kp_q=$((kp_q+1)); sh "echo cs-$1-$kp_q; cat /phone/call"; sed 's/\r//g' $B/shell.out | awk -v m="cs-$1-$kp_q" '$0 == m { on = 1; next } on && /^mark-/ { exit } on' | grep -q "^state $1\$" && return 0; i=$((i+1)); [ $i -gt 60 ] && { bad "/phone/call never said $1"; return 1; }; sleep 0.3; done; }
 pkey() { local k; case $1 in '*') k=9 ;; 0) k=10 ;; '#') k=11 ;; *) k=$(($1 - 1)) ;; esac; touch_ tap $((64 + (k % 3) * 96)) $((173 + (k / 3) * 58)); }
 # the on-screen keyboard's letters and blanks (its rows at y 341 379 417, the space bar at 455)
 L0='qwertyuiopasdfghjklzxcvbnm'
@@ -44,7 +49,7 @@ ktype() {
 # the n-th line of the modem's log that matches $1 (waited for, 60 s)
 mlogn() { local i=0; while [ "$(grep -c -- "$1" $B/modem.log 2>/dev/null)" -lt "$2" ]; do i=$((i+1)); [ $i -gt 600 ] && { bad "the modem never logged /$1/ $2 times"; return 1; }; sleep 0.1; done; }
 # /phone/status has the line $1 (asked of the shell until it does, 60 s)
-statis() { local i=0; while :; do sh "echo ss-$i; cat /phone/status"; sed 's/\r//g' $B/shell.out | awk -v m="ss-$i" '$0 == m { on = 1; next } on && /^mark-/ { exit } on' | grep -q "^$1\$" && return 0; i=$((i+1)); [ $i -gt 120 ] && { bad "/phone/status never said $1"; return 1; }; sleep 0.3; done; }
+statis() { local i=0; while :; do kp_q=$((kp_q+1)); sh "echo ss-$kp_q; cat /phone/status"; sed 's/\r//g' $B/shell.out | awk -v m="ss-$kp_q" '$0 == m { on = 1; next } on && /^mark-/ { exit } on' | grep -q "^$1\$" && return 0; i=$((i+1)); [ $i -gt 120 ] && { bad "/phone/status never said $1"; return 1; }; sleep 0.3; done; }
 
 # the modem is set up and registered, and stays so for 3 s (a module that
 # restarted is set up twice: once more after its SMS DONE)
