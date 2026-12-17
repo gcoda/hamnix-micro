@@ -27,6 +27,7 @@
 # below).  Anything else is read and dropped.
 
 from lib.flick.sb import op_fill, op_filla, op_textn
+from lib.utf8 import utf8_width
 
 extern def sys_pipechan() -> int32
 extern def sys_fdbind(pid: int32, fdnum: int32, kind: int32, arg: int32) -> int32
@@ -499,8 +500,11 @@ def _csi(f: uint32):
 # (U+00A0..U+00FF: the accented letters) as their code, which the panel's
 # font draws (2026-12-17: they were '?'); anything else, and a sequence
 # cut short or a stray byte, TM_BOX, a hollow box (as /dev/draw draws what
-# its font has not; it was '?').  The line editor counts every character
-# one column, so every character is one cell.
+# its font has not; it was '?').  An East Asian wide character (CJK, kana,
+# Hangul, fullwidth forms, emoji: lib/utf8.ad utf8_width) is two cells, the
+# box and a blank, as a PC terminal gives it two columns and the shell's
+# line editor counts it so; one that does not fit in the row's last cell
+# begins the next row (2026-12-17; it was one cell).
 TM_BOX: uint32 = 0x80
 tm_un: uint32 = 0                   # continuation bytes still to come
 tm_cp: uint32 = 0                   # the character so far
@@ -544,7 +548,13 @@ def _utf8(c: uint32):
     tm_cp = (tm_cp << 6) | (c & 63)
     tm_un = tm_un - 1
     if tm_un == 0:
-        _put(utf8_cell(tm_cp))
+        if utf8_width(tm_cp) == 2:
+            if tm_x + 1 == TERM_COLS:
+                _put(32)                # the last cell left blank
+            _put(TM_BOX)
+            _put(32)
+        else:
+            _put(utf8_cell(tm_cp))
 
 
 # Cells [a, a + n) as UTF-8 into out (3 bytes a cell at the most): what

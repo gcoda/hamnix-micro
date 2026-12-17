@@ -18,11 +18,18 @@ against Python's codecs:
   -  lone and swapped surrogates from a PC: U+FFFD, the rest kept; more than
      255 bytes of UTF-8: refused ("full"), never cut
   -  utf8_cut never ends inside a character
+  -  utf8_width (the line editor's columns) against unicodedata's East Asian
+     Width: two columns for every assigned W or F character from U+2E80 on
+     in the BMP, in Hangul's Jamo and in planes 2 and 3 (Ambiguous ones
+     are narrow, as terminals take them), none for a narrow one there; and
+     over all assigned characters, Tangut and the like left out on purpose,
+     at most 1 % taken otherwise than Python does
 
 Prints "[utf8] ok:" or "[utf8] FAIL:" per check; exit status 1 on a failure."""
 import random
 import subprocess
 import sys
+import unicodedata
 
 fails = 0
 
@@ -52,6 +59,10 @@ class Host:
     def dec(self, units):
         r = self.ask("d " + "".join("%04x" % u for u in units))
         return None if r == "full" else bytes.fromhex(r)
+
+    def width_runs(self):
+        r = self.ask("w")
+        return [tuple(int(x, 16) for x in run.split("-")) for run in r.split(",")] if r else []
 
     def cut(self, b):
         return [int(x) for x in self.ask("c " + b.hex()).split(",")]
@@ -171,6 +182,26 @@ def main():
         if got != want:
             bad.append((s, got, want))
     check(not bad, "utf8_cut at every place of 300 random texts: the character's start at or before it, never inside one (%d wrong)" % len(bad))
+    # the widths
+    runs = h.width_runs()
+
+    def wide(c):
+        return any(a <= c <= b for a, b in runs)
+
+    core = [c for r in ((0x1100, 0x115F), (0x2E80, 0xFFFF), (0x20000, 0x3FFFD)) for c in range(r[0], r[1] + 1)]
+    wrong = [c for c in core if not 0xD800 <= c < 0xE000 and unicodedata.category(chr(c)) != "Cn"
+             and unicodedata.east_asian_width(chr(c)) != "A" and wide(c) != (unicodedata.east_asian_width(chr(c)) in "WF")]
+    check(len(runs) > 10 and not wrong, "utf8_width: CJK, kana, Hangul, fullwidth forms two columns, every assigned narrow character there one (Unicode %s; %d runs; wrong: %s)"
+          % (unicodedata.unidata_version, len(runs), " ".join("%X" % c for c in wrong[:12])))
+    n = off = 0
+    for c in range(0x110000):
+        if 0xD800 <= c < 0xE000 or 0x17000 <= c <= 0x18D08 or unicodedata.category(chr(c)) == "Cn":
+            continue
+        w = unicodedata.east_asian_width(chr(c)) in "WF"
+        if w or wide(c):
+            n += 1
+            off += w != wide(c)
+    check(off * 100 <= n, "utf8_width over all assigned characters (Tangut left out): %d of %d wide ones taken otherwise than Python does (the scattered pictographs)" % (off, n))
     h.p.stdin.close()
     h.p.wait()
     print("[utf8] %d failed" % fails)

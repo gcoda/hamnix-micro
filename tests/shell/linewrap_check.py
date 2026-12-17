@@ -47,11 +47,27 @@ console do), of exactly that width, and the terminal's screen is looked at:
      empty line clears; the screen is the recalled line after each (one
      row and COLUMNS=40)
 
+  11 East Asian wide characters (CJK, kana, Hangul, fullwidth forms: two
+     columns, as a PC terminal draws them; 2026-12-17, they were counted
+     one and the cursor stood a column left for each before it): with
+     COLUMNS=40 a line of 30 CJK characters typed key by key, each painted
+     where a terminal puts it, the one that does not fit in a row's last
+     column beginning the next row; Left across them and a row's start,
+     Home, a letter put in at the start (the rows' breaks move), Backspace,
+     End, Enter: the screen and the cursor right after each, the line run as
+     typed; one row (no COLUMNS): Left and a letter put in among wide
+     characters, the cursor where the terminal shows it
+
+The terminal here decodes UTF-8 and gives a character two cells where
+Python's unicodedata says East Asian Wide or Fullwidth; one that does not
+fit in the last cell goes to the next row, as xterm does.
+
 Exit status 0 if every check passed."""
 import os
 import re
 import sys
 import time
+import unicodedata
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "sd"))
@@ -82,11 +98,16 @@ class Term:
         return self.rows[y]
 
     def put(self, ch):
+        w = cw(ch)
+        if self.x + w > self.cols:
+            self.x, self.y = 0, self.y + 1
         r = self.row(self.y)
-        while len(r) <= self.x:
+        while len(r) < self.x + w:
             r.append(" ")
         r[self.x] = ch
-        self.x += 1
+        if w == 2:
+            r[self.x + 1] = ""          # the right half of a wide character
+        self.x += w
         if self.x >= self.cols:
             self.x, self.y = 0, self.y + 1
             self.row(self.y)
@@ -129,12 +150,43 @@ class Term:
             elif c == 10:
                 self.y += 1
                 self.row(self.y)
+            elif c >= 0xC0:
+                n = 2 if c < 0xE0 else 3 if c < 0xF0 else 4
+                if len(data) - i < n:
+                    self.pending = data[i:]
+                    return
+                self.put(data[i:i + n].decode("utf-8", "replace"))
+                i += n
+                continue
             elif c >= 32:
                 self.put(chr(c))
             i += 1
 
     def text(self):
         return ["".join(r).rstrip() for r in self.rows]
+
+
+def cw(ch):
+    return 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+
+
+def lay(text, cur, cols):
+    """The rows a terminal cols wide shows for text (the prompt and the line)
+    painted in rows of cols - 1 columns, a wide character that does not fit
+    beginning the next row; and the cursor (x, y) on character cur."""
+    w = cols - 1 if cols else 1 << 30
+    rows, x, pos = [[]], 0, None
+    for i, ch in enumerate(text):
+        if x + cw(ch) > w:
+            rows.append([])
+            x = 0
+        if i == cur:
+            pos = (x, len(rows) - 1)
+        rows[-1].append(ch)
+        x += cw(ch)
+    if pos is None:
+        pos = (x, len(rows) - 1) if x < w else (0, len(rows))
+    return ["".join(r).rstrip() for r in rows], pos
 
 
 def main():
@@ -296,6 +348,61 @@ def main():
     print("[wrap] bytes sent, one row: %s" % sent, flush=True)
     check(ok and sent[0][1] <= 1000 + 12 and all(n <= most for _, n, most in sent[1:]), "one row: 1000 characters typed are 1000 bytes (and the first key's CR and prompt); Home, Right, a character put in, End, Left, Backspace, Delete, Ctrl-K in the line: the screen right after each, no key paints the whole line again %s" % why)
 
+    # East Asian wide characters (11)
+    def wide(cols):
+        sync()
+        term = Term(cols if cols else 4000)
+        term.feed(b"hamsh$ ")
+
+        def settle(name, line, cur):
+            want, pos = lay("hamsh$ " + line, 7 + cur, cols)
+            while want and want[-1] == "":
+                want.pop()
+            end = time.monotonic() + 30
+            while True:
+                have = term.text()
+                while have and have[-1] == "":
+                    have.pop()
+                if have == want and (term.x, term.y) == pos:
+                    return ""
+                if time.monotonic() > end:
+                    return "%s: %r at %r, not %r at %r" % (name, have[-2:], (term.x, term.y), want[-2:], pos)
+                r.tr._fill(0.2)
+                d, r.tr.pending = r.tr.pending, b""
+                term.feed(d)
+
+        cjk = "日本語のテキスト漢字かなカナ한국어문장全角ＡＢＣ中文字符"[:30 if cols else 6]
+        line, cur, why = "echo ", 5, ""
+        r.tr.write(line.encode())
+        why = settle("echo", line, cur)
+        for ch in cjk:
+            if why:
+                break
+            line, cur = line + ch, cur + 1
+            r.tr.write(ch.encode())
+            why = settle("typing %s" % ch, line, cur)
+        steps = [("Left x %d" % (12 if cols else 2), b"\x1b[D" * (12 if cols else 2), lambda l, c: (l, c - (12 if cols else 2))),
+                 ("x put in", b"x", lambda l, c: (l[:c] + "x" + l[c:], c + 1)),
+                 ("Home", b"\x01", lambda l, c: (l, 0)),
+                 ("Right x 6", b"\x1b[C" * 6, lambda l, c: (l, c + 6)),
+                 ("a put in", b"a", lambda l, c: (l[:c] + "a" + l[c:], c + 1)),
+                 ("Backspace", b"\x7f", lambda l, c: (l[:c - 1] + l[c:], c - 1)),
+                 ("End", b"\x05", lambda l, c: (l, len(l))),
+                 ("Backspace end", b"\x7f", lambda l, c: (l[:-1], c - 1))]
+        for name, k, f in steps:
+            if why:
+                break
+            line, cur = f(line, cur)
+            r.tr.write(k)
+            why = settle(name, line, cur)
+        r.tr.write(b"\recho end-mark\r")
+        raw = r.tr.read_until(b"end-mark\r\n", 30)
+        term.feed(raw)
+        return why, line, "".join(term.text())
+
+    why, line, scr = wide(None)
+    check(not why and scr.count(line[5:]) >= 2, "one row (no $COLUMNS): wide characters typed, Left 2, a letter put in among them, Home, Right, a letter, Backspace, End: the cursor where the terminal shows it after each %s" % why)
+
     W = 40
     r.sh("export COLUMNS=%d" % W)
     ok, sent, why = keycost(W)
@@ -402,6 +509,10 @@ def main():
     check(scr[:2] == ["hamsh$ echo Note:", "Note:"] and scr[2].startswith("hamsh$") and "blk-ok" in scr2 and any(l.startswith("> ") for l in scr2),
           "`echo Note:` runs at once (no block, no \"> \" prompt) (%r); `if 1:` still opens a block, ended by a blank line (%r)" % (scr[:4], [l for l in scr2 if l][:4]))
 
+    W2 = 40
+    why, line, scr = wide(W2)
+    check(not why and scr.count(line[5:]) >= 2,
+          "COLUMNS=40: 30 wide characters typed key by key, each where a terminal puts it (two columns; the one that does not fit in a row's last column on the next row); Left 12 across a row's start, x put in, Home, Right 6, a put in at the start (the rows' breaks move), Backspace, End, Backspace: the screen and the cursor right after each; Enter runs the line as typed %s" % why)
     r.end()
     return 1 if fails else 0
 

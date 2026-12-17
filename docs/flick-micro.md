@@ -1158,8 +1158,10 @@ its frames looked at; what was wrong or awkward and cheap to put right was
   characters, not bytes. The **terminal** shows Latin-1's letters (it
   showed every character outside ASCII as '?'), dashes, quotes and the
   ellipsis as the ASCII nearest them as before, and a hollow box for the
-  rest, one cell a character (a cell is a byte: 0xA1..0xFF Latin-1, 0x80
-  the box, `utf8_cell` in `lib/flick/term.ad`). ID3 tags are read into
+  rest, one cell a character, two cells (the box and a blank) for an East
+  Asian wide one, as a PC's terminal gives it two columns and the shell's
+  line editor counts it (2026-12-17) (a cell is a byte: 0xA1..0xFF
+  Latin-1, 0x80 the box, `utf8_cell` in `lib/flick/term.ad`). ID3 tags are read into
   UTF-8 from all four of ID3's encodings (they were ASCII, '?' for the
   rest). The **editor** counts a character one column (it counted bytes:
   a row of CJK held 20 characters and broke the 21st in two), and Left,

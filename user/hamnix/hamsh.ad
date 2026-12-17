@@ -54,6 +54,7 @@ from lib.py.shell import (
 from lib.shmemstat import ms_line, ms_begin, ms_n, ms_cmd, ms_end
 
 from lib.clihelp import help_if
+from lib.utf8 import utf8_get, utf8_width
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -13346,17 +13347,81 @@ def _ed_width():
         ed_cols = v
 
 
-def _ed_chars(a: uint64, b: uint64) -> uint64:
-    # the characters (columns) of ed_buf[a..b): the bytes that are not the
-    # second, third or fourth of a UTF-8 character (2026-12-15: the cursor
-    # was placed by bytes, one column too far right for every "é" before
-    # it).  Every character is taken as one column wide.
-    n: uint64 = 0
-    while a < b:
-        if (ed_buf[a] & 0xC0) != 0x80:
-            n = n + 1
-        a = a + 1
-    return n
+def _u8w(s: Ptr[uint8], n: uint64, i: uint64) -> uint64:
+    # the columns of the character that starts at s[i] (of n bytes): 0 for
+    # the second, third or fourth byte of a UTF-8 character, 2 for an East
+    # Asian wide one (CJK, kana, Hangul, fullwidth forms, emoji:
+    # lib/utf8.ad utf8_width, as a PC terminal draws them; 2026-12-17: they
+    # were taken as one, and the cursor stood a column left for each before
+    # it), else 1 (a character not finished yet too)
+    b: uint8 = s[i]
+    if (b & 0xC0) == 0x80:
+        return 0
+    if b < 0xE0:
+        return 1
+    j: Array[1, uint32]
+    j[0] = 0
+    return cast[uint64](utf8_width(utf8_get(&s[i], cast[uint32](n - i), &j[0])))
+
+
+def _ed_wd() -> uint64:
+    # the columns of a row the line is painted in (one row: no width)
+    if ed_cols != 0:
+        return ed_cols - 1
+    return 0x40000000
+
+
+def _ed_lin(p: uint64) -> uint64:
+    # where the line's byte p is painted, in columns from the prompt's
+    # start through the rows (row * width + column): every character its
+    # columns (2026-12-15: by bytes, one column too far right for every
+    # "é" before it).  A wide character that does not fit in a row's last
+    # column begins the next row, as a terminal puts it: the column left
+    # over counts.  Its own place is the column before (where painting it
+    # starts); the cursor on it, _ed_curpos
+    wd: uint64 = _ed_wd()
+    t: uint64 = ed_prompt_len
+    i: uint64 = 0
+    while i < p:
+        w: uint64 = _u8w(&ed_buf[0], ed_len, i)
+        if w == 2 and t % wd == wd - 1:
+            t = t + 1
+        t = t + w
+        i = i + 1
+    return t
+
+
+def _ed_curpos() -> uint64:
+    # where the cursor is shown: on its character, a wide one pushed to the
+    # next row included
+    t: uint64 = _ed_lin(ed_cur)
+    wd: uint64 = _ed_wd()
+    if ed_cur < ed_len and t % wd == wd - 1 and _u8w(&ed_buf[0], ed_len, ed_cur) == 2:
+        t = t + 1
+    return t
+
+
+def _ed_paint(s: Ptr[uint8], n: uint64, col: Ptr[uint64], row: Ptr[uint64]):
+    # s[0..n) painted from (row, col) on, in rows of _ed_wd() columns: a
+    # row ends (ESC [ K, CR LF) where the next character does not fit
+    wd: uint64 = _ed_wd()
+    i: uint64 = 0
+    while i < n:
+        if col[0] + _u8w(s, n, i) > wd:
+            _ed_esc(cast[Ptr[uint8]]("\x1b[K\r\n"))
+            col[0] = 0
+            row[0] = row[0] + 1
+        # as many characters as the row has columns left
+        j: uint64 = i
+        c: uint64 = col[0]
+        while j < n and c + _u8w(s, n, j) <= wd:
+            c = c + _u8w(s, n, j)
+            j = j + 1
+            while j < n and (s[j] & 0xC0) == 0x80:
+                j = j + 1
+        sh_out(1, &s[i], j - i)
+        col[0] = c
+        i = j
 
 
 def _ed_left() -> uint64:
@@ -13403,43 +13468,30 @@ def _ed_redraw_rows():
         _ed_csi_n(ed_row, 65)             # up to the line's first row
     _ed_putc(13)
     _ed_emit_prompt()
-    col: uint64 = ed_prompt_len
-    row: uint64 = 0
-    i: uint64 = 0
-    while i < ed_len:
-        if col >= wd:
-            _ed_esc(cast[Ptr[uint8]]("\x1b[K\r\n"))
-            col = 0
-            row = row + 1
-        # as many characters as the row has columns left
-        n: uint64 = 0
-        k: uint64 = 0
-        while i + n < ed_len and (k < wd - col or (ed_buf[i + n] & 0xC0) == 0x80):
-            if (ed_buf[i + n] & 0xC0) != 0x80:
-                k = k + 1
-            n = n + 1
-        sh_out(1, &ed_buf[i], n)
-        i = i + n
-        col = col + k
-    if ed_rows > row:
+    col: Array[1, uint64]
+    row: Array[1, uint64]
+    col[0] = ed_prompt_len
+    row[0] = 0
+    _ed_paint(&ed_buf[0], ed_len, &col[0], &row[0])
+    if ed_rows > row[0]:
         _ed_esc(cast[Ptr[uint8]]("\x1b[J"))   # the line got shorter: its old rows below go too
     else:
         _ed_esc(cast[Ptr[uint8]]("\x1b[K"))
-    t: uint64 = ed_prompt_len + _ed_chars(0, ed_cur)
+    t: uint64 = _ed_curpos()
     trow: uint64 = t / wd
-    if trow > row:
+    if trow > row[0]:
         # the cursor after a text that fills its last row: on a fresh row
         _ed_esc(cast[Ptr[uint8]]("\r\n\x1b[K"))
-        row = trow
-    elif row > trow:
-        _ed_csi_n(row - trow, 65)
-    ed_rows = row
+        row[0] = trow
+    elif row[0] > trow:
+        _ed_csi_n(row[0] - trow, 65)
+    ed_rows = row[0]
     ed_row = trow
     _ed_putc(13)
     if t % wd > 0:
         _ed_csi_n(t % wd, 67)
     ed_tx = t % wd
-    ed_tend = ed_prompt_len + _ed_chars(0, ed_len)
+    ed_tend = _ed_lin(ed_len)
     ed_defer = 0
 
 
@@ -13458,7 +13510,7 @@ def _ed_newline():
     # last row)
     _ed_to_end()
     _ed_putc(13)
-    if ed_cols == 0 or ed_len == 0 or ed_cur != ed_len or (ed_prompt_len + _ed_chars(0, ed_len)) % (ed_cols - 1) != 0:
+    if ed_cols == 0 or ed_len == 0 or ed_cur != ed_len or _ed_lin(ed_len) % (ed_cols - 1) != 0:
         _ed_putc(10)
     ed_row = 0
     ed_rows = 0
@@ -13488,9 +13540,9 @@ def _ed_redraw():
     # Park the cursor: back from the text's end over what follows the
     # cursor (2026-12-16; it was CR and forward over the prompt and the
     # text before the cursor)
-    ed_tend = ed_prompt_len + _ed_chars(0, ed_len)
+    ed_tend = _ed_lin(ed_len)
     ed_tx = ed_tend
-    _ed_move(0, ed_prompt_len + _ed_chars(0, ed_cur))
+    _ed_move(0, _ed_curpos())
     ed_defer = 0
 
 
@@ -13534,34 +13586,21 @@ def _ed_show(p: uint64):
         return
     while p > 0 and p < ed_len and (ed_buf[p] & 0xC0) == 0x80:
         p = p - 1                         # from the start of a character
-    wd: uint64 = 0x40000000               # one row: no width
-    if ed_cols != 0:
-        wd = ed_cols - 1
-    tp: uint64 = ed_prompt_len + _ed_chars(0, p)
-    tend: uint64 = tp + _ed_chars(p, ed_len)
+    wd: uint64 = _ed_wd()
+    tp: uint64 = _ed_lin(p)
+    tend: uint64 = _ed_lin(ed_len)
     if ed_cols != 0 and tp % wd == 0 and tp / wd > ed_rows:
         _ed_redraw_rows()                 # the change starts on a row not painted
         return
     if p < ed_len or tend < ed_tend:
         _ed_move(tp / wd, tp % wd)
     # the text from p on, in rows of wd columns
-    col: uint64 = ed_tx
-    row: uint64 = ed_row
-    i: uint64 = p
-    while i < ed_len:
-        if col >= wd:
-            _ed_esc(cast[Ptr[uint8]]("\x1b[K\r\n"))
-            col = 0
-            row = row + 1
-        n: uint64 = 0
-        k: uint64 = 0
-        while i + n < ed_len and (k < wd - col or (ed_buf[i + n] & 0xC0) == 0x80):
-            if (ed_buf[i + n] & 0xC0) != 0x80:
-                k = k + 1
-            n = n + 1
-        sh_out(1, &ed_buf[i], n)
-        i = i + n
-        col = col + k
+    cr: Array[2, uint64]
+    cr[0] = ed_tx
+    cr[1] = ed_row
+    _ed_paint(&ed_buf[p], ed_len - p, &cr[0], &cr[1])
+    col: uint64 = cr[0]
+    row: uint64 = cr[1]
     if tend < ed_tend:
         if ed_rows > row:
             _ed_esc(cast[Ptr[uint8]]("\x1b[J"))   # the line got shorter by a row or more
@@ -13573,7 +13612,7 @@ def _ed_show(p: uint64):
     ed_tend = tend
     ed_row = row
     ed_tx = col
-    t: uint64 = ed_prompt_len + _ed_chars(0, ed_cur)
+    t: uint64 = _ed_curpos()
     if t / wd > ed_rows:
         # the cursor after a text that fills its last row: on a fresh row
         _ed_move(ed_rows, ed_tx)
@@ -14223,19 +14262,12 @@ rs_row: uint64 = 0
 
 
 def _rs_put(s: Ptr[uint8], n: uint64):
-    wd: uint64 = ed_cols - 1
-    i: uint64 = 0
-    while i < n:
-        if rs_col >= wd:
-            _ed_esc(cast[Ptr[uint8]]("\x1b[K\r\n"))
-            rs_col = 0
-            rs_row = rs_row + 1
-        k: uint64 = wd - rs_col
-        if k > n - i:
-            k = n - i
-        sh_out(1, &s[i], k)
-        i = i + k
-        rs_col = rs_col + k
+    cr: Array[2, uint64]
+    cr[0] = rs_col
+    cr[1] = rs_row
+    _ed_paint(s, n, &cr[0], &cr[1])
+    rs_col = cr[0]
+    rs_row = cr[1]
 
 
 def _rs_paint_rows():

@@ -28,6 +28,10 @@
 #                              0 when out has no room (as utf8_put)
 #   u16_end(hs, out, o, cap)   the end of the units: a high surrogate still
 #                              waiting is U+FFFD
+#   utf8_width(cp)             the columns a PC terminal gives cp: 2 for the
+#                              East Asian wide and fullwidth characters (CJK,
+#                              kana, Hangul, fullwidth forms, the emoji
+#                              blocks), else 1 (a small table, below)
 
 U8_BAD: uint32 = 0xFFFFFFFF
 
@@ -196,3 +200,23 @@ def u16_end(hs: Ptr[uint32], out: Ptr[uint8], o: Ptr[uint32], cap: uint32) -> ui
         return 1
     hs[0] = 0
     return utf8_put(out, o, cap, 0xFFFD)
+
+
+# The wide ranges (first, last), in order: Unicode's East Asian Width W and F
+# (UAX #11) in a few blocks, as terminals draw them two columns.  Left out
+# to keep it small: Tangut and the other historic scripts, and the scattered
+# pictographs below U+2E80 (a watch, an umbrella...); the emoji blocks are
+# taken whole, though some of their symbols are narrow.  tests/utf8 compares
+# it with Python's unicodedata.
+U8_WIDE: Array[42, uint32] = [0x1100, 0x115F, 0x2E80, 0x303E, 0x3041, 0x33FF, 0x3400, 0x4DBF, 0x4E00, 0x9FFF, 0xA000, 0xA4CF, 0xA960, 0xA97F, 0xAC00, 0xD7A3, 0xF900, 0xFAFF, 0xFE10, 0xFE19, 0xFE30, 0xFE6F, 0xFF00, 0xFF60, 0xFFE0, 0xFFE6, 0x1B000, 0x1B2FF, 0x1F300, 0x1F64F, 0x1F680, 0x1F6FF, 0x1F900, 0x1F9FF, 0x1FA70, 0x1FAFF, 0x20000, 0x2FFFD, 0x30000, 0x3FFFD, 0x110000, 0x110000]
+
+
+def utf8_width(cp: uint32) -> uint32:
+    if cp < 0x1100 or cp >= 0x110000:
+        return 1
+    k: uint32 = 0
+    while cp > U8_WIDE[k + 1]:
+        k = k + 2
+    if cp >= U8_WIDE[k] and k < 40:
+        return 2
+    return 1

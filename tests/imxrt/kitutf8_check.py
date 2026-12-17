@@ -6,7 +6,8 @@
 The checks of tests/imxrt/kitutf8.sh (its session: kitutf8_session.sh):
 names outside ASCII in flick, 2026-12-17.  The panel's font (misc-fixed
 6x13) has ASCII, Latin-1 and a few signs; a character it has not is a
-hollow box, one cell (U+FFFD here).  The en dash is drawn as the hyphen
+hollow box, one cell (U+FFFD here); in the terminal an East Asian wide one
+is two cells, the box and a blank.  The en dash is drawn as the hyphen
 (read back as '-')."""
 import os
 import re
@@ -93,8 +94,10 @@ def main(fdir, font, shell):
         L = K.term_lines(f, 35)
         i = next((k for k, l in enumerate(L) if l.startswith('Café')), -1)
         got = L[i:i + 4] if i >= 0 else L[:6]
-        check(got == ['Café - Ünïcödé ' + BOX * 2 + '.txt', 'naïve.txt', BOX * 24 + '.txt', BOX + ' emoji.txt'],
-              f'the terminal: ls in UTF-8: Latin-1 letters drawn, the rest a box a character (they were "?") ({got})')
+        W2 = BOX + ' '
+        check(got == ['Café - Ünïcödé ' + W2 * 2 + '.txt', 'naïve.txt', W2 * 24 + '.txt', W2 + ' emoji.txt'],
+              f'the terminal: ls in UTF-8: Latin-1 letters drawn, the rest a box a character (they were "?"), an East Asian wide one (CJK, the emoji) '
+              f'two cells, the box and a blank, as a PC\'s terminal gives it two columns (2026-12-17; one cell) ({got})')
     return fails
 
 

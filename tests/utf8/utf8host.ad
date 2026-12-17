@@ -9,7 +9,9 @@
 #   d HEX4...   UTF-16 units (4 hex digits each) through u16_feed and
 #               u16_end into 256 bytes: the UTF-8 as hex, or "full"
 #   c HEX       utf8_cut at every place 0..n: the places, separated by ","
-from lib.utf8 import utf8_ok, utf8_cut, u16_len, u16_fit, u16_unit, u16_feed, u16_end
+#   w           utf8_width of every code point 0..10FFFF: the runs of 2 as
+#               "FIRST-LAST" in hex, separated by ","
+from lib.utf8 import utf8_ok, utf8_cut, u16_len, u16_fit, u16_unit, u16_feed, u16_end, utf8_width
 
 extern def ph_readline(buf: Ptr[uint8], cap: uint64) -> int64
 extern def ph_write(buf: Ptr[uint8], n: uint64)
@@ -120,6 +122,24 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                     o_c(44)
                 o_u(utf8_cut(&bin[0], p))
                 p = p + 1
+        elif lb[0] == 119:                  # w
+            cp: uint32 = 0
+            first: uint32 = 0
+            runs: uint32 = 0
+            while cp <= 0x110000:
+                wide: uint32 = 0
+                if cp < 0x110000 and utf8_width(cp) == 2:
+                    wide = 1
+                if wide != 0 and (cp == 0 or utf8_width(cp - 1) != 2):
+                    first = cp
+                if wide == 0 and cp > 0 and utf8_width(cp - 1) == 2:
+                    if runs > 0:
+                        o_c(44)
+                    o_hex(first, 6)
+                    o_c(45)
+                    o_hex(cp - 1, 6)
+                    runs = runs + 1
+                cp = cp + 1
         o_c(10)
         ph_write(&ob[0], cast[uint64](on))
         on = 0

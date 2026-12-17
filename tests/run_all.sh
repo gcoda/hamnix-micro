@@ -1816,7 +1816,7 @@ echo "[test] === 12. the shell and the programs answer as version 0.8 did; no li
 python3 -I tests/shell/linewrap_check.py $B $MACHINE > $B/linewrap.txt 2>&1; lrc=$?
 cat $B/linewrap.txt
 nl="$(grep -c '^\[wrap\] ok: ' $B/linewrap.txt)"
-[ $lrc -eq 0 ] && [ "$nl" = 15 ] && ok "line editor, a line longer than the terminal: $nl checks" || bad "line editor, long lines: status $lrc, $nl of 15 checks ok"
+[ $lrc -eq 0 ] && [ "$nl" = 17 ] && ok "line editor, a line longer than the terminal: $nl checks" || bad "line editor, long lines: status $lrc, $nl of 17 checks ok"
 if [ "$MACHINE" = mps2-an500 ]; then
 # Four sessions (the language, the shell, every program, the system from the
 # prompt) typed at this image and compared, command by command, with what
@@ -1874,7 +1874,7 @@ if [ "$MACHINE" = mps2-an500 ]; then
     if B=$B/utf8host ADDER=$ADDER bash tests/utf8/host.sh > $B/utf8host.log 2>&1; then
         python3 -I tests/utf8/utf8_test.py $B/utf8host/utf8host > $B/utf8.txt 2>&1; urc=$?
         nu="$(grep -c '^\[utf8\] ok: ' $B/utf8.txt)"
-        [ $urc -eq 0 ] && [ "$nu" = 6 ] && ok "utf8: lib/utf8.ad on the PC against Python's codecs: $nu checks" || { bad "utf8: status $urc, $nu of 6 checks ok ($B/utf8.txt)"; grep FAIL $B/utf8.txt | head -5; }
+        [ $urc -eq 0 ] && [ "$nu" = 8 ] && ok "utf8: lib/utf8.ad on the PC against Python's codecs and unicodedata: $nu checks" || { bad "utf8: status $urc, $nu of 8 checks ok ($B/utf8.txt)"; grep FAIL $B/utf8.txt | head -5; }
     else
         bad "utf8: the PC build of tests/utf8/utf8host.ad failed ($B/utf8host.log)"; cat $B/utf8host.log
     fi

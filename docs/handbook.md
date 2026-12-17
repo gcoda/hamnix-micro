@@ -1928,8 +1928,20 @@ Ctrl-T, Ctrl-Y (nothing is kept of what was cut), `!!`.
 **UTF-8** (2026-12-15): the cursor is placed by characters, and Left,
 Right, Backspace and Delete take a whole character (it stood by bytes: a
 column too far right for every `é` before it, and Backspace took half a
-character). Every character is counted one column wide; East Asian wide
-characters are not known.
+character). East Asian wide characters (CJK, kana, Hangul, fullwidth
+forms, the emoji blocks) are counted two columns, as a PC's terminal draws
+them, every other one column (2026-12-17; they were one, and the cursor
+stood a column left for each before it); in a line of several rows one
+that does not fit in a row's last column begins the next row, as a
+terminal puts it. The width is `utf8_width` in `lib/utf8.ad`: 20 ranges,
+compared with Python's `unicodedata` by `tests/utf8` (all of CJK, kana,
+Hangul and the fullwidth forms; Tangut and other historic scripts, and the
+scattered pictographs below U+2E80 such as a watch, are left out, and some
+narrow symbols of the emoji blocks are taken wide: 429 of 114,913 wide
+characters taken otherwise than Python's Unicode 15.1). Combining marks
+are not known (one column each). Flick's terminal draws a wide character
+in two cells, a box and a blank, the same way; the panel's console draws
+nothing outside ASCII.
 
 **Every key paints the whole line again.** That is simple and what every
 test of the tree reads; it also means n keys cost n*n/2 bytes: a pasted
@@ -3208,8 +3220,8 @@ These follow from the design above; the README has the full list.
   shell's glob takes `?` for one character and names of 255 bytes (127
   until then: a folder with one name of 43 CJK characters refused every
   glob in it); Tab completes them, never to half a character; the line
-  editor counts a character one column (East Asian wide characters are
-  not known: on a PC's terminal they take two). On the panel: the font
+  editor counts a character one column, an East Asian wide one two, as a
+  PC's terminal draws them (8.6b). On the panel: the font
   (misc-fixed 6x13) has ASCII, Latin-1 and a few signs; any other
   character is a hollow box, one cell, in flick's lists, the editor and
   the terminal (which showed '?' for anything outside ASCII); a name cut
