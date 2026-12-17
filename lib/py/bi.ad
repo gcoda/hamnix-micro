@@ -1669,14 +1669,60 @@ def _input(base: uint64, np: uint64) -> uint32:
         if s == 0:
             return 0
         _out_str(s)
+    return py_line_in(1)
+
+
+PY_LINE_MAX: uint64 = 65536     # the longest line input() and sys.stdin.readline() take
+
+
+def py_line_in(strip: int32) -> uint32:
+    # a line of standard input, of any length up to PY_LINE_MAX bytes, read
+    # in pieces of the port's reader (it gives at most 255 bytes at a time).
+    # strip (input()): without its newline, EOFError at the end of the
+    # input; else (readline) with it, "" at the end.  A longer line is read
+    # to its end and refused with ValueError.
     py_flush()
-    buf: Array[256, uint8]
-    n: int64 = pyport_readline(&buf[0], 256)
-    if n < 0:
+    sb: uint64 = py_sb_begin()
+    if sb == 0:
+        return 0
+    got: uint64 = 0
+    over: int32 = 0
+    any: int32 = 0
+    while True:
+        buf: Array[256, uint8]
+        n: int64 = pyport_readline(&buf[0], 256)
+        if n <= 0:
+            break
+        any = 1
+        nl: int32 = 0
+        if buf[cast[uint64](n) - 1] == 10:
+            nl = 1
+        k: uint64 = cast[uint64](n)
+        if strip != 0 and nl != 0:
+            while k > 0 and (buf[k - 1] == 10 or buf[k - 1] == 13):
+                k = k - 1
+        if over == 0:
+            if got + k > PY_LINE_MAX:
+                over = 1
+            elif k > 0:
+                d: Ptr[uint8] = py_sb_room(sb, k)
+                if d == cast[Ptr[uint8]](0):
+                    py_sb_drop(sb)
+                    return 0
+                i: uint64 = 0
+                while i < k:
+                    d[i] = buf[i]
+                    i = i + 1
+                got = got + k
+        if nl != 0:
+            break
+    if over != 0:
+        py_sb_drop(sb)
+        return py_raise_c(E_VALUE, "line longer than 65536 bytes (read and dropped)")
+    if any == 0 and strip != 0:
+        py_sb_drop(sb)
         return py_raise_v(E_EOF, 0)
-    while n > 0 and (buf[cast[uint64](n) - 1] == 10 or buf[cast[uint64](n) - 1] == 13):
-        n = n - 1
-    return py_str_from(PT_STR, &buf[0], cast[uint64](n))
+    return py_sb_end(sb, PT_STR)
 
 
 def _exec(base: uint64, np: uint64, is_eval: int32) -> uint32:

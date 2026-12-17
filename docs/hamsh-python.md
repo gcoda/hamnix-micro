@@ -305,6 +305,19 @@ many open files` ...), since 2026-12-09; before, every failed `open` for
 reading said errno 2.
 `print(..., file=f)` writes through `f.write` for any object.
 
+**Standard input** (since 2026-12-16, emulator only): `input()` and
+`sys.stdin` take a line of any length up to 65536 bytes. A longer line is
+read to its end and refused, `ValueError: line longer than 65536 bytes
+(read and dropped)`; the next read starts at the line after it. Before,
+`input()` gave at most 255 bytes, so a longer line came back as several
+lines. `sys.stdin` has CPython's `read([n])`, `readline()` (with its
+newline, `""` at the end), `readlines()`, `fileno()` and iteration (`for
+line in sys.stdin:`). A line is read a byte at a time, as `input()` reads
+it, so a pipeline's next reader (`read`, a command) gets the rest; on the
+console a carriage return is a newline. `read()` takes what is there, in
+256-byte pieces, unchanged. `sys.stdout.read()` raises `OSError: not
+readable`.
+
 **`open(DIR)` opens a directory for reading**, as Plan 9 reads a
 directory as a file (CPython refuses with `IsADirectoryError`): `read()`
 gives the names in it, a line each, in the directory's own order, which

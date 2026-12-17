@@ -160,6 +160,29 @@ def exportfs_paths(r):
           "a path of 260 bytes on the card (a name made on the PC): left out of the 9P listing, and said (%r)" % [l[-60:] for l in ls])
 
 
+def stdin_lines(r):
+    # Python's standard input (docs/hamsh-python.md): input() took 255 bytes
+    # at a time, so a longer line came back as several; sys.stdin had no
+    # read(), readline() or iteration.  A line of more than 65536 bytes is
+    # read to its end and refused aloud.
+    r.sh("import sys")
+    r.sh("def inp(): { s = input() ; print(\"len\", len(s)) ; s2 = input() ; print(\"len2\", len(s2)) }")
+    r.sh("def rd(): { d = sys.stdin.read() ; print(\"read\", len(d), d.count(\"\\n\")) }")
+    r.sh("def rl(): { a = sys.stdin.readline() ; b = sys.stdin.readline() ; print(repr(a), repr(b), len(sys.stdin.readlines()), repr(sys.stdin.readline())) }")
+    r.sh("def it(): { n = 0 ; t = 0 ; for line in sys.stdin: { n = n + 1 ; t = t + len(line) } ; print(\"lines\", n, t) }")
+    r.sh("def rn(): { print(repr(sys.stdin.read(5)), repr(sys.stdin.read(3)), sys.stdin.fileno()) }")
+    r.sh("sx = \"abcdefghij\" * 100 ; sy = \"q\" * 70000")
+    o = r.sh("printf \"%s\\nshort\\n\" $sx | inp")
+    check(lines(o) == ["len 1000", "len2 5"], "input() of a 1000-byte line: one line, the next line after it (%r)" % [l[-70:] for l in lines(o)])
+    o = r.sh("printf \"%s\\nshort\\n\" $sy | inp ; echo st=$status")
+    check(any("ValueError: line longer than 65536 bytes" in l for l in lines(o)) and not any(l.startswith("len") for l in lines(o)),
+          "input() of a 70000-byte line: refused aloud (%r)" % [l[-70:] for l in lines(o)])
+    o = r.sh("printf \"a\\nbb\\nccc\\n\" | rd ; printf \"a\\nbb\\nccc\\ndd\\n\" | rl")
+    check(lines(o) == ["read 9 3", "'a\\n' 'bb\\n' 2 ''"], "sys.stdin.read(), readline(), readlines(), readline() at the end (%r)" % lines(o))
+    o = r.sh("printf \"%s\\n%s\\nc\\n\" $sx $sx | it ; printf \"abcdefghi\" | rn")
+    check(lines(o) == ["lines 3 2004", "'abcde' 'fgh' 0"], "for line in sys.stdin (two lines of 1000 bytes), read(n), fileno() (%r)" % lines(o))
+
+
 def main():
     os.makedirs(W, exist_ok=True)
     card = os.path.join(W, "card.img")
@@ -173,6 +196,7 @@ def main():
     subprocess.run(["mcopy", "-i", card, src, "::d/" + "L" * 252 + ".t"], check=True)
     r = rc.Run(card)
     pipes(r)
+    stdin_lines(r)
     redirections(r)
     shell_tables(r)
     exportfs_paths(r)

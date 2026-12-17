@@ -17,7 +17,7 @@ from lib.py.obj import (
     py_dict_new, py_dlen, py_dfill, py_dkey, py_dval, py_dict_set, py_dict_get,
     py_dict_find, py_dict_del, py_raise_c, py_raise_v, py_raise_obj, py_memcpy, py_flush,
     py_init_heap, py_gc, py_gc_point, py_intr, py_hp, py_hcap, py_live, py_gcs, py_stkcap, py_ofd, py_out, py_outc,
-    py_err_out,
+    py_err_out, E_OS,
     PT_STR, PT_BYTES, PT_TUPLE, PT_LIST, PT_DICT, PT_SET, PT_MODULE, PT_INST, PT_CLASS,
     PT_NATIVE, PT_FUNC, PT_FLOAT, V_NONE, V_TRUE, V_FALSE, R_MODULES, R_BUILTINS, R_EXC,
     R_MAIN, R_PATH, R_ARGV, R_TB, R_EXCS, E_IMPORT, E_MODNF, E_VALUE, E_TYPE, E_SYSEXIT,
@@ -26,7 +26,7 @@ from lib.py.obj import (
 from lib.py.ops import (
     py_type, py_cls_name, py_exc_is, py_getattr_opt, py_getattr, py_setattr, py_repr,
     py_str, py_name, py_truthy, py_tofloat, py_isnum, py_isnan, py_isinf, py_sb_begin,
-    py_sb_addc, py_sb_addstr, py_sb_end, py_sb_int, py_sb_byte, py_raise_type, py_pair,
+    py_sb_addc, py_sb_addstr, py_sb_end, py_sb_int, py_sb_byte, py_raise_type, py_pair, py_sb_room, py_sb_drop,
     py_iter, py_next, py_float_digits,
     N_NAME, N_FILE, N_MAIN, N_DICT,
 )
@@ -39,7 +39,7 @@ from lib.py.vm import (
 from lib.py.comp import py_compile, py_syntax_line, py_comp_file
 from lib.py.bi import (
     py_init, py_toint, py_kwarg, py_builtin, R_SYSMOD, R_EMPTY, R_PORTMOD, R_SCRIPTDIR,
-    R_OBJECT, NM_MOD, py_new_class,
+    R_OBJECT, NM_MOD, py_new_class, py_line_in,
 )
 from lib.py.bi2 import py_list_of, py_str_split
 from lib.py.bi3 import py_to_float
@@ -55,6 +55,7 @@ extern def pyport_sleep_ms(ms: uint64)
 extern def pyport_module(name: Ptr[uint8], n: uint64) -> int32
 extern def pyport_call(id: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32
 extern def pyport_mem_free() -> uint64
+extern def pyport_fread(fd: int32, buf: Ptr[uint8], n: uint64) -> int64
 
 # module numbers: function id = NM_MOD + module * 50 + function
 M_SYS: uint32 = 0
@@ -355,18 +356,30 @@ def _stream_class() -> uint32:
     if d == 0 or py_push(d) == 0:
         py_pop()
         return 0
-    f: uint32 = py_alloc(PT_NATIVE, 12)
-    if f == 0:
-        py_sp = py_sp - 2
-        return 0
-    py_w(cast[uint64](f) + 12, py_intern_cstr("write"))
-    py_w(cast[uint64](f) + 16, NM_MOD + M_SYS * 50 + 40)
-    py_dict_set(py_peek(0), py_intern_cstr("write"), f)
-    f2: uint32 = py_alloc(PT_NATIVE, 12)
-    if f2 != 0:
-        py_w(cast[uint64](f2) + 12, py_intern_cstr("flush"))
-        py_w(cast[uint64](f2) + 16, NM_MOD + M_SYS * 50 + 41)
-        py_dict_set(py_peek(0), py_intern_cstr("flush"), f2)
+    # write flush read readline readlines __iter__ __next__ fileno: 40..47
+    names: Ptr[uint8] = "write flush read readline readlines __iter__ __next__ fileno"
+    i: uint64 = 0
+    k: uint32 = 40
+    while names[i] != 0:
+        j: uint64 = i
+        while names[j] != 32 and names[j] != 0:
+            j = j + 1
+        key: uint32 = py_intern_bytes(&names[i], j - i)
+        if key == 0 or py_push(key) == 0:
+            py_sp = py_sp - 2
+            return 0
+        f: uint32 = py_alloc(PT_NATIVE, 12)
+        key = py_pop()
+        if f == 0:
+            py_sp = py_sp - 2
+            return 0
+        py_w(cast[uint64](f) + 12, key)
+        py_w(cast[uint64](f) + 16, NM_MOD + M_SYS * 50 + k)
+        py_dict_set(py_peek(0), key, f)
+        k = k + 1
+        i = j
+        if names[i] == 32:
+            i = i + 1
     c: uint32 = py_new_class(py_intern_cstr("TextIOWrapper"), py_peek(1), py_peek(0), 0)
     py_sp = py_sp - 2
     return c
@@ -834,7 +847,76 @@ def _sys_call(f: uint32, base: uint64, np: uint64, a0: uint32) -> uint32:
     if f == 41:
         py_flush()
         return V_NONE
+    if f >= 42:
+        return _stdin_call(f, base, np, a0)
     return py_raise_c(E_VALUE, "no such sys function")
+
+
+def _stdin_call(f: uint32, base: uint64, np: uint64, a0: uint32) -> uint32:
+    # sys.stdin's read([n]), readline(), readlines(), iteration, fileno()
+    # (docs/hamsh-python.md); a line is read as input() reads it
+    fdv: uint32 = py_getattr_opt(a0, py_intern_cstr("_fd"))
+    fd: int64 = 0
+    if fdv != 0:
+        fd = py_intval(fdv)
+    if f == 47:
+        return py_mkint(fd)
+    if f == 45:
+        return a0
+    if fd != 0:
+        return py_raise_c(E_OS, "not readable")
+    if f == 42:
+        lim: int64 = -1
+        if np > 1 and py_stk[base + 1] != V_NONE:
+            okk: int32 = 0
+            lim = py_toint(py_stk[base + 1], &okk)
+            if okk == 0:
+                return 0
+        py_flush()
+        sb: uint64 = py_sb_begin()
+        if sb == 0:
+            return 0
+        got: int64 = 0
+        while lim < 0 or got < lim:
+            want: uint64 = 256
+            if lim >= 0 and cast[uint64](lim - got) < want:
+                want = cast[uint64](lim - got)
+            buf: Array[256, uint8]
+            r: int64 = pyport_fread(0, &buf[0], want)
+            if r <= 0:
+                break
+            d: Ptr[uint8] = py_sb_room(sb, cast[uint64](r))
+            if d == cast[Ptr[uint8]](0):
+                py_sb_drop(sb)
+                return 0
+            i: uint64 = 0
+            while i < cast[uint64](r):
+                d[i] = buf[i]
+                i = i + 1
+            got = got + r
+        return py_sb_end(sb, PT_STR)
+    if f == 43:
+        return py_line_in(0)
+    if f == 46:
+        ln: uint32 = py_line_in(0)
+        if ln != 0 and py_slen(ln) == 0:
+            return 0
+        return ln
+    # readlines()
+    l: uint32 = py_list_new(4)
+    if l == 0 or py_push(l) == 0:
+        return 0
+    while True:
+        ln2: uint32 = py_line_in(0)
+        if ln2 == 0:
+            py_pop()
+            return 0
+        if py_slen(ln2) == 0:
+            break
+        if py_list_append(py_peek(0), ln2) == 0:
+            py_pop()
+            return 0
+    return py_pop()
 
 
 def _out_bytes(s: uint32):
