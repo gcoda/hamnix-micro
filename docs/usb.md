@@ -427,9 +427,16 @@ at file level, while the device goes on using them (unlike `drive`).
   shown that file, said once on `mtpd`'s error output. Until then: a table
   of 96 files and folders and 1536 bytes of names in `mtpd`'s memory, and
   a folder with more was shown in part (said on the error output). Paths
-  of 255 bytes (191 until then). Names sent by the PC are kept to 63 ASCII
-  characters (others become `_`). `mtpd` on the Teensy: 11.4 KB of code and 3.6 KB of static data
-  (9.3 KB and 6.0 KB with the table). No events (a file the
+  of 255 bytes (191 until then). A name sent by the PC (SendObjectInfo)
+  is taken whole, up to the 254 characters an MTP string holds (since
+  2026-12-17, emulator only; it was cut to 63), its characters outside
+  ASCII becoming `_`; the file or folder is made right then, so a name
+  longer than the file system takes (63 on norfs, 255 in the RAM file
+  system, hmfs and FAT) or a path of more than 255 bytes is refused with
+  Invalid_Dataset (0xA806) and nothing is made. A name of 255 bytes on
+  the device is shown to the PC as its first 254. `mtpd` on the Teensy:
+  11.4 KB of code and 3.7 KB of static data (9.3 KB and 6.0 KB with the
+  table). No events (a file the
   device makes appears when the PC lists the folder again), no
   thumbnails, no renames, no dates; free space is a fixed guess (1 MiB of
   2 MiB: the system has no statfs).

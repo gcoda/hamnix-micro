@@ -3228,7 +3228,8 @@ These follow from the design above; the README has the full list.
   (a longer one ends in "..."; a seventh pushes the oldest out) and 6
   terminals ("6 terminals are open"); the editor 16 KB of text (a longer
   file is opened read-only with a message); the names a PC gives
-  `mtpd` 63 characters; `exportfs` a path of 255 bytes, the
+  `mtpd` 254 characters, an MTP string's most (63 until 2026-12-17; a
+  name too long for the file system is refused, never cut); `exportfs` a path of 255 bytes, the
   system's (127 until later that day, and an entry with a longer path was
   left out of a directory read without a word; now an entry whose path is
   longer than the system's, a name made on a PC on the card, is left out

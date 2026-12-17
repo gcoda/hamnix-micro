@@ -42,6 +42,7 @@ extern def sys_remove(path: Ptr[uint8]) -> int32
 extern def sys_sleep_ms(ms: uint64) -> int32
 
 BUF: uint32 = 512
+IOIN: uint32 = 640            # io's size: a dataset from the host is kept to there (an ObjectInfo with a name of 254 characters is 576 bytes)
 STORAGE: uint32 = 0x00010001
 REC: uint32 = 16              # a record of the object index (below)
 BATCH: uint32 = 64            # names of a listing matched against the index in one pass over it
@@ -73,7 +74,7 @@ b_len: Array[64, uint8]
 b_hash: Array[64, uint16]
 b_h: Array[64, uint32]
 b_n: uint32 = 0
-io: Array[512, uint8]         # a container, in or out
+io: Array[640, uint8]         # a container, in or out (out: BUF at a time)
 cmd: Array[64, uint8]         # the command container
 root: Array[96, uint8]
 path: Array[272, uint8]       # a path of 255 bytes, the system's
@@ -168,8 +169,8 @@ def pstr(s: Ptr[uint8]):
     if n == 0:
         put8(0)
         return
-    if n > 250:
-        n = 250
+    if n > 254:
+        n = 254                             # (a PTP string's most: 255 with its NUL)
     put8(n + 1)
     i: uint32 = 0
     while i < n:
@@ -182,8 +183,8 @@ def strlen16(s: Ptr[uint8]) -> uint32:
     n: uint32 = slen(s)
     if n == 0:
         return 1
-    if n > 250:
-        n = 250
+    if n > 254:
+        n = 254
     return 1 + 2 * (n + 1)
 
 
@@ -712,8 +713,9 @@ def f_write(f: int32, p: Ptr[uint8], n: uint32):
 
 # The data container of a SendObjectInfo or SendObject from the host: its
 # first part is in io (got bytes); the rest is read into io too, `sink`
-# taking each piece (0: kept in io as far as it fits, 1: written to file f,
-# its first error in werr).
+# taking each piece (0: kept in io as far as it fits, IOIN bytes, what is
+# past that read into `names` and dropped; 1: written to file f, its first
+# error in werr).
 def d_in(got: uint32, sink: uint32, f: int32) -> int32:
     len: uint32 = g32(&io[0], 0)
     werr = 0
@@ -725,12 +727,14 @@ def d_in(got: uint32, sink: uint32, f: int32) -> int32:
         c: uint32 = len - got
         if c > BUF:
             c = BUF
-        at: uint32 = 0
-        if sink == 0 and got < BUF:
-            at = got
-            if c > BUF - got:
-                c = BUF - got
-        r: int64 = sys_read(fd, &io[at], cast[uint64](c))
+        p: Ptr[uint8] = &io[0]
+        if sink == 0:
+            p = &names[0]
+            if got < IOIN:
+                p = &io[got]
+                if c > IOIN - got:
+                    c = IOIN - got
+        r: int64 = sys_read(fd, p, cast[uint64](c))
         if r <= 0:
             return -1
         if sink != 0:
@@ -869,13 +873,17 @@ def command(n: int64):
             respond(0x201A, 0, 0, 0, 0)
             return
         # the dataset at 12: format at +4, size at +8, the file name at +52
+        # (a PTP string: 254 characters at most).  The name is taken whole,
+        # and the file or folder is made now, so that a name longer than the
+        # file system takes (63 on norfs, 255 elsewhere) or a path of more
+        # than 255 bytes is refused here, with nothing made, never cut.
         nl: uint32 = cast[uint32](io[64])
-        if nl < 2 or 65 + 2 * nl > BUF:
+        if nl < 2 or 65 + 2 * nl > IOIN:
             respond(0x201D, 0, 0, 0, 0)
             return
-        nm: Array[64, uint8]
+        nm: Array[256, uint8]
         i: uint32 = 0
-        while i + 1 < nl and i < 63:
+        while i + 1 < nl:
             ch: uint32 = g16(&io[0], 65 + 2 * i)
             if ch == 47 or ch < 32 or ch > 126:
                 ch = 95                     # '/' and what is not ASCII: '_'
@@ -886,15 +894,24 @@ def command(n: int64):
         if h == 0:
             respond(0x200C, 0, 0, 0, 0)
             return
-        if mkpath(h) == 0:
+        e: int32 = -36                      # (a path of more than 255 bytes)
+        if mkpath(h) != 0:
+            if g16(&io[0], 16) == 0x3001:
+                e = sys_mkdir(&path[0])
+            else:
+                e = sys_create(&path[0], 0, 0)
+                if e >= 0:
+                    sys_close(e)
+        if e < 0:
             obj_free(h)
-            respond(0x2002, 0, 0, 0, 0)
+            if e == -36:
+                respond(0xA806, 0, 0, 0, 0)     # Invalid_Dataset: the name is too long here
+            elif e == -28:
+                respond(0x200C, 0, 0, 0, 0)
+            else:
+                respond(0x2002, 0, 0, 0, 0)
             return
         if g16(&io[0], 16) == 0x3001:
-            if sys_mkdir(&path[0]) < 0:
-                obj_free(h)
-                respond(0x2002, 0, 0, 0, 0)
-                return
             rec_rd(h)
             rec[13] = cast[uint8](F_USED | F_SEEN | F_DIR)
             rec_wr(h)

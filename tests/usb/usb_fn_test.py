@@ -24,7 +24,8 @@ runs are in docs/usb.md.
   * mtp: mtpd on /tmp: device info, storage, the objects of /tmp, a file
     read whole and in part, a folder of 500 files (every name, the same
     handles listed again, the first and last read, one deleted), a file
-    sent and seen on the device, deleted;
+    sent and seen on the device, deleted; names sent of 243 characters
+    (whole) and 251 (refused: the path), on norfs 63 and 64 (refused);
   * net: CDC-NCM parameters, the data interface's alternate setting 1, the
     link notifications, NTBs both ways: netd answers ARP, an IPv4 ping, an
     IPv6 neighbour solicitation and an IPv6 ping; /net/ether0's files;
@@ -387,7 +388,8 @@ try:
     # model (/tmp has 128 entries on the Teensy), bound there.  Empty but
     # the first and the last
     t = uart.sh('mkflashfs -t hmfs ; mkdir /n/flash/many ; for i in range(500): { f = open("/n/flash/many/f" + str(i) + ".txt", "wb") ; f.close() } ; '
-                'echo 0 > /n/flash/many/f0.txt ; echo 499 > /n/flash/many/f499.txt ; mkdir /tmp/many ; bind /n/flash/many /tmp/many ; ls /tmp/many | wc -l', 900)
+                'echo 0 > /n/flash/many/f0.txt ; echo 499 > /n/flash/many/f499.txt ; mkdir /tmp/many ; bind /n/flash/many /tmp/many ; '
+                "mkdir /tmp/nor ; bind '#n' /tmp/nor ; ls /tmp/many | wc -l", 900)
     check(t is not None and re.search(r"^\s*500\s*$", t, re.M) is not None, "mtp: 500 files made in /tmp/many (an hmfs folder bound there: %r)" % (t or "")[-200:])
     uart.sh("echo 'mtp /tmp' > /etc/usb.conf")
     n0 = opens()
@@ -510,6 +512,49 @@ try:
     _, code, _ = mtp(M, 0x100B, (newh,))
     t = uart.sh("ls /tmp")
     check(code == 0x2001 and t is not None and "frompc.txt" not in t, "mtp: DeleteObject: gone from /tmp")
+    # names from the PC up to what the file system takes, never cut (until
+    # 2026-12-17 mtpd cut them to 63 characters): 243 in /tmp (a path of
+    # 248 bytes: the system's paths are 255 bytes, a few less under a mount
+    # point, handbook "How long a name may be"), 251 refused there (the
+    # path would be 256); on norfs 63, and 64 refused, a folder too
+    # (Invalid_Dataset, nothing made): the flash made norfs, which mtpd
+    # sees at /tmp/nor (the flash's server, bound there before mtpd started:
+    # a bind made now would be the shell's alone)
+
+    def send_obj(par, name, body=b"x\n", fmt=0x3000):
+        info = struct.pack("<IHHIHIIIIIIIHII", 0x10001, fmt, 0, len(body), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) + mtp_pstr(name) + mtp_pstr("20261217T120000") * 2 + b"\0"
+        _, c1, prm = mtp(M, 0x100C, (0x10001, par), info)
+        c2 = None
+        if c1 == 0x2001 and fmt != 0x3001:
+            _, c2, _ = mtp(M, 0x100D, (), body)
+        return c1, c2, (prm[2] if len(prm) >= 3 else 0)
+    l243 = "L" * 120 + "o" * 119 + ".txt"
+    c1, c2, lh = send_obj(0xFFFFFFFF, l243, b"long\n")
+    oi, c3, _ = mtp(M, 0x1008, (lh,))
+    t = uart.sh("ls /tmp ; cat /tmp/" + l243)
+    check(c1 == 0x2001 and c2 == 0x2001 and c3 == 0x2001 and mtp_str(oi, 52)[0] == l243 and t is not None and ("\n" + l243 + "\n") in t and "\nlong\n" in t,
+          "mtp: a name of 243 characters from the PC: the file made with the whole name, its ObjectInfo gives it back (0x%04x 0x%04x)" % (c1 or 0, c2 or 0))
+    _, code, _ = mtp(M, 0x100B, (lh,))
+    c1, _, _ = send_obj(0xFFFFFFFF, "M" * 251)
+    t = uart.sh("ls /tmp")
+    check(c1 == 0xA806 and code == 0x2001 and t is not None and "MMMMMMMMMM" not in t and l243 not in t,
+          "mtp: a name of 251 characters in /tmp (a path of 256 bytes): refused, Invalid_Dataset (0x%04x), nothing made" % (c1 or 0))
+    t = uart.sh("unmount /tmp/many ; mkflashfs -f ; cat /dev/flashctl", 120)
+    hd, code, _ = mtp(M, 0x1007, (0x10001, 0, 0xFFFFFFFF))
+    nh = 0
+    for hnd in (list(struct.unpack_from("<%dI" % struct.unpack_from("<I", hd)[0], hd, 4)) if hd else []):
+        oi, c2, _ = mtp(M, 0x1008, (hnd,))
+        if c2 == 0x2001 and mtp_str(oi, 52)[0] == "nor":
+            nh = hnd
+    n63, n64 = "n" * 59 + ".txt", "N" * 60 + ".txt"
+    c1, c2, _ = send_obj(nh, n63, b"63\n")
+    d1, _, _ = send_obj(nh, n64)
+    e1, _, _ = send_obj(nh, "D" * 64, fmt=0x3001)
+    t2 = uart.sh("ls /n/flash ; cat /n/flash/" + n63)
+    ok = (t is not None and "norfs" in t and nh != 0 and c1 == 0x2001 and c2 == 0x2001 and d1 == 0xA806 and e1 == 0xA806 and t2 is not None
+          and ("\n" + n63 + "\n") in t2 and "\n63\n" in t2 and "NNNNNNNN" not in t2 and "DDDDDDDD" not in t2)
+    check(ok, "mtp: on norfs (bound at /tmp/nor): a name of 63 characters made whole; 64, a file and a folder: refused, Invalid_Dataset (0x%04x 0x%04x), nothing made%s"
+          % (d1 or 0, e1 or 0, "" if ok else " (handle %d: %r %r)" % (nh, (t or "")[-300:], (t2 or "")[-300:])))
     # more than /tmp can take: the host is told the store is full (not OK),
     # and no truncated file is left behind.  FileMax in /proc/meminfo is the
     # largest file there: the board's chunks (the Feather: 64 KB, so the
