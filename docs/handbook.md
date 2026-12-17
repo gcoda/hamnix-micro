@@ -3227,8 +3227,8 @@ These follow from the design above; the README has the full list.
   go, by design); flick keeps the last 6 notifications, 71 characters each
   (a longer one ends in "..."; a seventh pushes the oldest out) and 6
   terminals ("6 terminals are open"); the editor 16 KB of text (a longer
-  file is opened read-only with a message); `mtpd` 96 files
-  (said on its error output); `exportfs` a path of 255 bytes, the
+  file is opened read-only with a message); the names a PC gives
+  `mtpd` 63 characters; `exportfs` a path of 255 bytes, the
   system's (127 until later that day, and an entry with a longer path was
   left out of a directory read without a word; now an entry whose path is
   longer than the system's, a name made on a PC on the card, is left out
@@ -3302,8 +3302,12 @@ These follow from the design above; the README has the full list.
   memory or raise an error; `exportfs` serves a directory in pieces of
   2 KB of names (a path below it is 255 bytes at most, the system's; an
   entry with a longer one, made on a PC, is left out and said on
-  `exportfs`'s error output); `mtpd` shows a PC 96 files and folders and 1536 bytes
-  of names in all, and says so on its error output when there are more.
+  `exportfs`'s error output); `mtpd` shows a PC every file and folder,
+  however many (its handles are records of an index it keeps in `/tmp`:
+  [`usb.md`](usb.md), "mtp"; since 2026-12-17, emulator only: a folder of
+  500 files in `tests/usb/usb_fn_test.py`; until then 96 files and
+  folders and 1536 bytes of names in all, and it said so on its error
+  output when there were more).
   Tested with 900 and 1000 files on `/tmp`, `/sd` and `/n/card`, through
   `ls`, a glob, `os.listdir`, Tab, `cp -r`, `rm -r`, a 9P mount and a
   union (`tests/shell/bigdir_test.py`), and in the kernel tests with reads

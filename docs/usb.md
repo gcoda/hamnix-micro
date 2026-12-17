@@ -411,9 +411,25 @@ at file level, while the device goes on using them (unlike `drive`).
   a 1 MB file cut at 256 KB). The class requests (GET_DEVICE_STATUS, CANCEL, DEVICE
   RESET) are the kernel's; CANCEL and RESET end a transfer under way with
   EPIPE and mtpd waits for the next command.
-* Objects: a table of 96 files and folders (handle = entry), made as the
-  PC lists folders, dropped when they have gone from the device; names up
-  to 63 ASCII characters (others become `_`). No events (a file the
+* Objects: as many as the folders hold (since 2026-12-17; emulator only).
+  Handle n is record n of an index, `/tmp/.mtpd.obj` (16 bytes a record:
+  parent, size, where the name is in `/tmp/.mtpd.nam`, its length, a hash
+  of it, flags), made as the PC lists folders: a folder's listing is read
+  a piece at a time and its names matched with the index 64 at a time, in
+  one pass over it each, by hash, then by name; names that have gone from
+  the device are dropped. A handle is never given to another object while
+  a session lasts (OpenSession starts the index again), so the PC may keep
+  them. The index is in `/tmp` whatever the storage is (RAM; PSRAM on the
+  Teensy: about 16 bytes and the name's for each file or folder listed,
+  in pages of 4 KB, and two of the 128 entries `/tmp` has there), and
+  `mtpd` leaves its two files out of what it shows; it removes them when
+  the USB function goes. If `/tmp` has no room for a record the PC is not
+  shown that file, said once on `mtpd`'s error output. Until then: a table
+  of 96 files and folders and 1536 bytes of names in `mtpd`'s memory, and
+  a folder with more was shown in part (said on the error output). Paths
+  of 255 bytes (191 until then). Names sent by the PC are kept to 63 ASCII
+  characters (others become `_`). `mtpd` on the Teensy: 11.4 KB of code and 3.6 KB of static data
+  (9.3 KB and 6.0 KB with the table). No events (a file the
   device makes appears when the PC lists the folder again), no
   thumbnails, no renames, no dates; free space is a fixed guess (1 MiB of
   2 MiB: the system has no statfs).

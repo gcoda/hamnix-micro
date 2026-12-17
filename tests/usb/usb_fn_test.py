@@ -22,7 +22,9 @@ runs are in docs/usb.md.
     read back, an unknown command failing with the right sense, a failing
     read padded;
   * mtp: mtpd on /tmp: device info, storage, the objects of /tmp, a file
-    read whole and in part, a file sent and seen on the device, deleted;
+    read whole and in part, a folder of 500 files (every name, the same
+    handles listed again, the first and last read, one deleted), a file
+    sent and seen on the device, deleted;
   * net: CDC-NCM parameters, the data interface's alternate setting 1, the
     link notifications, NTBs both ways: netd answers ARP, an IPv4 ping, an
     IPv6 neighbour solicitation and an IPv6 ping; /net/ether0's files;
@@ -380,6 +382,13 @@ try:
     # ---- serial drive mtp net ----
     uart.sh("echo hello from the device > /tmp/hello.txt")
     uart.sh("seq 1 300 > /tmp/numbers")
+    # a folder of 500 files for MTP (mtpd showed a PC 96 objects until
+    # 2026-12-17), in /tmp/many: the folder of an hmfs on the flash chip's
+    # model (/tmp has 128 entries on the Teensy), bound there.  Empty but
+    # the first and the last
+    t = uart.sh('mkflashfs -t hmfs ; mkdir /n/flash/many ; for i in range(500): { f = open("/n/flash/many/f" + str(i) + ".txt", "wb") ; f.close() } ; '
+                'echo 0 > /n/flash/many/f0.txt ; echo 499 > /n/flash/many/f499.txt ; mkdir /tmp/many ; bind /n/flash/many /tmp/many ; ls /tmp/many | wc -l', 900)
+    check(t is not None and re.search(r"^\s*500\s*$", t, re.M) is not None, "mtp: 500 files made in /tmp/many (an hmfs folder bound there: %r)" % (t or "")[-200:])
     uart.sh("echo 'mtp /tmp' > /etc/usb.conf")
     n0 = opens()
     t = uart.sh("usb set serial drive mtp net", 90)
@@ -462,6 +471,33 @@ try:
     check(code == 0x2001 and data == want, "mtp: GetObject of /tmp/numbers: %d bytes, the same as on the device" % len(data or b""))
     part, code, prm = mtp(M, 0x101B, (names.get("numbers", (0,))[0], 100, 50))
     check(code == 0x2001 and part == want[100:150] and prm[:1] == [50], "mtp: GetPartialObject: 50 bytes from offset 100")
+    check(not any(n.startswith(".mtpd") for n in names), "mtp: mtpd's own list of objects (/tmp/.mtpd.*) is not shown")
+    # a folder of 500 files: every name, the same handles when it is listed
+    # again, the first and the last file read, one deleted
+    t0 = time.monotonic()
+    mh = names.get("many", (0,))[0]
+    hd, code, _ = mtp(M, 0x1007, (0x10001, 0, mh))
+    mhs = list(struct.unpack_from("<%dI" % struct.unpack_from("<I", hd)[0], hd, 4)) if hd else []
+    many = {}
+    for hnd in mhs:
+        oi, c2, _ = mtp(M, 0x1008, (hnd,))
+        if c2 == 0x2001:
+            many[mtp_str(oi, 52)[0]] = (hnd, struct.unpack_from("<I", oi, 8)[0], struct.unpack_from("<I", oi, 38)[0])
+    wantn = set("f%d.txt" % i for i in range(500))
+    check(code == 0x2001 and len(mhs) == 500 and len(set(mhs)) == 500 and set(many) == wantn and all(v[2] == mh for v in many.values()),
+          "mtp: GetObjectHandles of a folder of 500 files: %d handles, %d names, all of them, their parent the folder (%.0f s)" % (len(mhs), len(set(many) & wantn), time.monotonic() - t0))
+    hd2, code, _ = mtp(M, 0x1007, (0x10001, 0, mh))
+    mhs2 = list(struct.unpack_from("<%dI" % struct.unpack_from("<I", hd2)[0], hd2, 4)) if hd2 else []
+    check(code == 0x2001 and mhs2 == mhs, "mtp: the folder listed again: the same 500 handles")
+    d0, c0, _ = mtp(M, 0x1009, (many.get("f0.txt", (0,))[0],))
+    d9, c9, _ = mtp(M, 0x1009, (many.get("f499.txt", (0,))[0],))
+    check(c0 == 0x2001 and d0 == b"0\n" and c9 == 0x2001 and d9 == b"499\n", "mtp: GetObject of the first and the last of the 500 (%r, %r)" % (d0, d9))
+    _, code, _ = mtp(M, 0x100B, (many.get("f250.txt", (0,))[0],))
+    hd3, code3, _ = mtp(M, 0x1007, (0x10001, 0, mh))
+    n3 = struct.unpack_from("<I", hd3)[0] if hd3 else -1
+    t = uart.sh("ls /tmp/many | wc -l")
+    check(code == 0x2001 and code3 == 0x2001 and n3 == 499 and many.get("f250.txt", (0,))[0] not in list(struct.unpack_from("<%dI" % max(n3, 0), hd3, 4)) and t is not None and re.search(r"^\s*499\s*$", t, re.M) is not None,
+          "mtp: DeleteObject of one of the 500: 499 left on the device and in the folder's handles")
     body = b"sent over MTP\n" * 20
     info = struct.pack("<IHHIHIIIIIIIHII", 0x10001, 0x3000, 0, len(body), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) + mtp_pstr("frompc.txt") + b"\0\0\0"
     _, code, prm = mtp(M, 0x100C, (0x10001, 0xFFFFFFFF), info)

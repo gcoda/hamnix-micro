@@ -26,6 +26,7 @@ from board.board import board_halt_fn, board_halt_set
 from drivers.usb.usb import usb_init, usb_state
 from drivers.usb.acm import usb_cons_set_rx, usb_cons_rx_n, usb_cons_drain
 from drivers.tty.console import console_line_rx
+from drivers.flash.flash_ram import flash_ram_attach
 
 ARENA_LO: uint64 = 0x60800000         # tests/imxrt/t41image.sh: the program arena (the Teensy's OCRAM)
 LINK_IRQ: uint32 = 2                  # QEMU mps2: UART1's receive interrupt
@@ -145,6 +146,11 @@ def board_devices_start() -> int32:
     usb_cons_set_rx(_usb_rx)
     board_halt_fn = _halt
     board_halt_set = 1
+    # a blank NOR chip modelled in RAM, as on QEMU's board (1 MB at
+    # 0x20100000, link.ld keeps it free): tests/usb/usb_fn_test.py makes an
+    # hmfs on it for MTP's folder of 500 files (/tmp has 128 entries here,
+    # the Teensy's)
+    flash_ram_attach(0x20100000, 256, 4096, 0)
     usb_init()
     if usb_state != 0:
         kputs("usb: VBUS is there: the console is also a USB serial port (CDC-ACM, 1209:0001, full speed)\n")

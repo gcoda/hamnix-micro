@@ -23,10 +23,10 @@
 # ...Value: storage, format, protection, size, file name, parent, unique id,
 # name).  No events, no thumbnails, no renames.
 #
-# Objects: handle n is entry n of a table of OBJ_MAX files and directories
-# (their parent, name, size); a directory's entries are made when a host
-# lists it, and those that have gone from it are dropped.  Handles are not
-# kept across a restart of mtpd (MTP allows that between sessions).
+# Objects: handle n is record n of an index in /tmp (below), as many as the
+# folders hold; a directory's entries are made when a host lists it, and
+# those that have gone from it are dropped.  Handles are not kept across a
+# session or a restart of mtpd (MTP allows that between sessions).
 
 from lib.clihelp import help_if
 extern def sys_open(path: Ptr[uint8]) -> int32
@@ -41,25 +41,44 @@ extern def sys_mkdir(path: Ptr[uint8]) -> int32
 extern def sys_remove(path: Ptr[uint8]) -> int32
 extern def sys_sleep_ms(ms: uint64) -> int32
 
-OBJ_MAX: uint32 = 96
-POOL: uint32 = 1536
 BUF: uint32 = 512
 STORAGE: uint32 = 0x00010001
+REC: uint32 = 16              # a record of the object index (below)
+BATCH: uint32 = 64            # names of a listing matched against the index in one pass over it
 
-o_par: Array[96, uint8]       # parent entry (0: the storage's root); entry 0 is unused
-o_name: Array[96, uint16]     # offset of the name in pool + 1 (0: a free entry)
-o_dir: Array[96, uint8]
-o_seen: Array[96, uint8]
-o_size: Array[96, uint32]
-pool: Array[1536, uint8]
-pool_n: uint32 = 0
-np: Array[1536, uint8]        # the pool being packed
+# The objects (2026-12-17; until then a table of 96 in mtpd's memory, with
+# 1536 bytes of names: a folder with more was shown in part, said on the
+# error output).  Handle h is record h of the index /tmp/.mtpd.obj, REC
+# bytes each: parent handle (0 the storage's root), size, the name's offset
+# in /tmp/.mtpd.nam and its length, flags (F_USED, F_DIR, F_SEEN), a 16-bit
+# hash of the name.  Both files only grow while a session lasts (a handle
+# is never given to another object in it) and are made empty again by
+# OpenSession; they are in /tmp (RAM; PSRAM on the Teensy) whatever DIR is,
+# and are not shown to the PC.  A folder's records are made when the PC
+# lists it, and those whose names have gone from it are dropped.
+F_USED: uint32 = 1
+F_DIR: uint32 = 2
+F_SEEN: uint32 = 4
+of: int32 = -1                # /tmp/.mtpd.obj
+nf: int32 = -1                # /tmp/.mtpd.nam
+nrec: uint32 = 1              # records (record 0 stands for the root)
+nnam: uint32 = 0              # bytes of names
+rec: Array[16, uint8]         # a record read or to be written
+rb: Array[512, uint8]         # records of a pass over the index: rb_lo .. rb_lo + rb_n
+rb_lo: uint32 = 0
+rb_n: uint32 = 0
+nmb: Array[256, uint8]        # a name read from the index
+b_at: Array[64, uint16]       # a batch of a listing's names: where in `names`, length, hash, the handle found
+b_len: Array[64, uint8]
+b_hash: Array[64, uint16]
+b_h: Array[64, uint32]
+b_n: uint32 = 0
 io: Array[512, uint8]         # a container, in or out
 cmd: Array[64, uint8]         # the command container
 root: Array[96, uint8]
-path: Array[192, uint8]
+path: Array[272, uint8]       # a path of 255 bytes, the system's
 names: Array[1024, uint8]
-lost: uint32 = 0                    # files met that the tables had no room for (OBJ_MAX objects, POOL bytes of names): the PC is not shown them
+lost: uint32 = 0                    # files met that the index had no room for (/tmp full): the PC is not shown them
 sbuf: Array[128, uint8]
 serial: Array[34, uint8]
 fd: int32 = -1                # /dev/usb/mtp
@@ -69,6 +88,7 @@ pend_par: uint32 = 0          # SendObjectInfo's object, waiting for SendObject:
 pend: uint32 = 0
 o: uint32 = 0                 # where the next byte of io goes
 total: uint32 = 0             # bytes of the data container sent so far
+hide: uint32 = 0              # the folder being listed is /tmp: the index's files are left out
 
 
 def slen(s: Ptr[uint8]) -> uint32:
@@ -181,23 +201,155 @@ def respond(code: uint32, np: uint32, a: uint32, b: uint32, c: uint32):
     sys_write(fd, &r[0], cast[uint64](12 + 4 * np))
 
 
-# ---- objects ----------------------------------------------------------------
-def name_of(h: uint32) -> Ptr[uint8]:
-    return &pool[cast[uint32](o_name[h]) - 1]
+# ---- objects: the index ------------------------------------------------------
+def pread(f: int32, off: uint32, p: Ptr[uint8], n: uint32) -> uint32:
+    if sys_lseek(f, cast[int64](off), 0) < 0:
+        return 0
+    return cast[uint32](sys_read(f, p, cast[uint64](n)) == cast[int64](n))
+
+
+def pwrite(f: int32, off: uint32, p: Ptr[uint8], n: uint32) -> uint32:
+    if sys_lseek(f, cast[int64](off), 0) < 0:
+        return 0
+    return cast[uint32](sys_write(f, p, cast[uint64](n)) == cast[int64](n))
+
+
+# Both files made empty, record 0 (the root) written.  0 if they cannot be.
+def idx_reset() -> uint32:
+    if of >= 0:
+        sys_close(of)
+    if nf >= 0:
+        sys_close(nf)
+    of = sys_create("/tmp/.mtpd.obj", 0, 0)
+    nf = sys_create("/tmp/.mtpd.nam", 0, 0)
+    nrec = 1
+    nnam = 0
+    rb_n = 0
+    k: uint32 = 0
+    while k < REC:
+        rec[k] = 0
+        k = k + 1
+    if of < 0 or nf < 0:
+        return 0
+    return pwrite(of, 0, &rec[0], REC)
+
+
+def idx_gone():
+    if of >= 0:
+        sys_close(of)
+        sys_remove("/tmp/.mtpd.obj")
+    if nf >= 0:
+        sys_close(nf)
+        sys_remove("/tmp/.mtpd.nam")
+
+
+# Record h into rec; 0 if it is not there.
+def rec_rd(h: uint32) -> uint32:
+    if h >= nrec:
+        return 0
+    if h >= rb_lo and h < rb_lo + rb_n:
+        k: uint32 = 0
+        while k < REC:
+            rec[k] = rb[(h - rb_lo) * REC + k]
+            k = k + 1
+        return 1
+    return pread(of, h * REC, &rec[0], REC)
+
+
+# rec written as record h (the pass's copy too).
+def rec_wr(h: uint32) -> uint32:
+    if h >= rb_lo and h < rb_lo + rb_n:
+        k: uint32 = 0
+        while k < REC:
+            rb[(h - rb_lo) * REC + k] = rec[k]
+            k = k + 1
+    return pwrite(of, h * REC, &rec[0], REC)
+
+
+# Record h of a pass over the index (h going up from 1), in rb.
+def rec_at(h: uint32) -> Ptr[uint8]:
+    if h < rb_lo or h >= rb_lo + rb_n:
+        rb_lo = h
+        rb_n = nrec - h
+        if rb_n > BUF / REC:
+            rb_n = BUF / REC
+        if pread(of, h * REC, &rb[0], rb_n * REC) == 0:
+            rb_n = 0
+            k: uint32 = 0
+            while k < REC:
+                rb[k] = 0               # (cannot be: read as a free record)
+                k = k + 1
+            return &rb[0]
+    return &rb[(h - rb_lo) * REC]
+
+
+def r_flags(r: Ptr[uint8]) -> uint32:
+    return cast[uint32](r[13])
+
+
+def r_par(r: Ptr[uint8]) -> uint32:
+    return g32(r, 0)
 
 
 def valid(h: uint32) -> uint32:
-    return cast[uint32](h > 0 and h < OBJ_MAX and o_name[h] != 0)
+    return cast[uint32](h > 0 and rec_rd(h) != 0 and (r_flags(&rec[0]) & F_USED) != 0)
+
+
+def o_par(h: uint32) -> uint32:
+    if rec_rd(h) == 0:
+        return 0
+    return g32(&rec[0], 0)
+
+
+def o_size(h: uint32) -> uint32:
+    if rec_rd(h) == 0:
+        return 0
+    return g32(&rec[0], 4)
+
+
+def o_dir(h: uint32) -> uint32:
+    if rec_rd(h) == 0:
+        return 0
+    return cast[uint32]((r_flags(&rec[0]) & F_DIR) != 0)
+
+
+def set_size(h: uint32, v: uint32):
+    if rec_rd(h) != 0:
+        p32at(&rec[0], 4, v)
+        rec_wr(h)
+
+
+# The name of record h into nmb (empty if it cannot be read).
+def name_of(h: uint32) -> Ptr[uint8]:
+    nmb[0] = 0
+    if h == 0 or rec_rd(h) == 0:
+        return &nmb[0]
+    l: uint32 = cast[uint32](rec[12])
+    if pread(nf, g32(&rec[0], 8), &nmb[0], l) == 0:
+        l = 0
+    nmb[l] = 0
+    return &nmb[0]
+
+
+def nhash(s: Ptr[uint8], l: uint32) -> uint32:
+    v: uint32 = 2166136261
+    i: uint32 = 0
+    while i < l:
+        v = (v ^ cast[uint32](s[i])) * 16777619
+        i = i + 1
+    return (v ^ (v >> 16)) & 0xFFFF
 
 
 # The path of entry h (0: the root) in `path`; 0 if too long.
 def mkpath(h: uint32) -> uint32:
-    chain: Array[10, uint8]
+    chain: Array[10, uint32]
     d: uint32 = 0
     while h != 0 and d < 10:
-        chain[d] = cast[uint8](h)
-        h = cast[uint32](o_par[h])
+        chain[d] = h
+        h = o_par(h)
         d = d + 1
+    if h != 0:
+        return 0
     n: uint32 = slen(&root[0])
     i: uint32 = 0
     while i < n:
@@ -205,9 +357,9 @@ def mkpath(h: uint32) -> uint32:
         i = i + 1
     while d > 0:
         d = d - 1
-        s: Ptr[uint8] = name_of(cast[uint32](chain[d]))
+        s: Ptr[uint8] = name_of(chain[d])
         l: uint32 = slen(s)
-        if n + l + 2 >= 192:
+        if l == 0 or n + l + 2 > 256:
             return 0
         if n > 1 or path[0] != 47:
             path[n] = 47
@@ -221,11 +373,16 @@ def mkpath(h: uint32) -> uint32:
     return 1
 
 
+# Entry h dropped, and what was below it.
 def obj_free(h: uint32):
-    o_name[h] = 0
-    k: uint32 = 1
-    while k < OBJ_MAX:                      # what was below it
-        if o_name[k] != 0 and cast[uint32](o_par[k]) == h:
+    if rec_rd(h) == 0:
+        return
+    rec[13] = 0
+    rec_wr(h)
+    k: uint32 = h + 1                       # (what is below an entry came after it)
+    while k < nrec:
+        r: Ptr[uint8] = rec_at(k)
+        if (r_flags(r) & F_USED) != 0 and r_par(r) == h:
             obj_free(k)
         k = k + 1
 
@@ -235,48 +392,93 @@ def stat_path() -> uint32:
     return cast[uint32](sys_stat_p9(&path[0], &sbuf[0], 128) >= 49)
 
 
+# A new entry below par, named s[0..l): its handle, or 0 (the index has no
+# room: /tmp is full).
 def obj_new(par: uint32, s: Ptr[uint8], l: uint32) -> uint32:
-    h: uint32 = 1
-    while h < OBJ_MAX and o_name[h] != 0:
-        h = h + 1
-    if h >= OBJ_MAX:
+    if l == 0 or l > 255 or pwrite(nf, nnam, s, l) == 0:
         return 0
-    if pool_n + l + 1 > POOL:               # make room: the names still in use, packed
-        q: uint32 = 0
-        k: uint32 = 1
-        while k < OBJ_MAX:
-            if o_name[k] != 0:
-                t: Ptr[uint8] = name_of(k)
-                m: uint32 = slen(t)
-                o_name[k] = cast[uint16](q + 1)
-                i: uint32 = 0
-                while i <= m:
-                    np[q + i] = t[i]
-                    i = i + 1
-                q = q + m + 1
-            k = k + 1
-        i2: uint32 = 0
-        while i2 < q:
-            pool[i2] = np[i2]
-            i2 = i2 + 1
-        pool_n = q
-        if pool_n + l + 1 > POOL:
-            return 0
-    j: uint32 = 0
-    while j < l:
-        pool[pool_n + j] = s[j]
-        j = j + 1
-    pool[pool_n + l] = 0
-    o_name[h] = cast[uint16](pool_n + 1)
-    pool_n = pool_n + l + 1
-    o_par[h] = cast[uint8](par)
-    o_dir[h] = 0
-    o_size[h] = 0
-    o_seen[h] = 1
-    if mkpath(h) != 0 and stat_path() != 0:
-        o_dir[h] = cast[uint8]((sbuf[8] & 0x80) != 0)
-        o_size[h] = g32(&sbuf[0], 33)
+    h: uint32 = nrec
+    p32at(&rec[0], 0, par)
+    p32at(&rec[0], 4, 0)
+    p32at(&rec[0], 8, nnam)
+    rec[12] = cast[uint8](l)
+    rec[13] = cast[uint8](F_USED | F_SEEN)
+    v: uint32 = nhash(s, l)
+    rec[14] = cast[uint8](v & 0xFF)
+    rec[15] = cast[uint8](v >> 8)
+    if pwrite(of, h * REC, &rec[0], REC) == 0:
+        return 0
+    nnam = nnam + l
+    nrec = nrec + 1
+    if mkpath(h) != 0 and stat_path() != 0 and rec_rd(h) != 0:
+        if (sbuf[8] & 0x80) != 0:
+            rec[13] = cast[uint8](F_USED | F_SEEN | F_DIR)
+        p32at(&rec[0], 4, g32(&sbuf[0], 33))
+        rec_wr(h)
     return h
+
+
+# The batch of names (b_*) of folder par: each matched with its entry in
+# one pass over the index (by hash, then by name), its size made new; the
+# rest made entries.
+def batch(par: uint32):
+    if b_n == 0:
+        return
+    i: uint32 = 0
+    while i < b_n:
+        b_h[i] = 0
+        i = i + 1
+    k: uint32 = 1
+    while k < nrec:
+        r: Ptr[uint8] = rec_at(k)
+        f: uint32 = r_flags(r)
+        if (f & F_USED) != 0 and (f & F_SEEN) == 0 and r_par(r) == par:
+            hv: uint32 = g16(r, 14)
+            l: uint32 = cast[uint32](r[12])
+            i = 0
+            while i < b_n:
+                if b_h[i] == 0 and cast[uint32](b_hash[i]) == hv and cast[uint32](b_len[i]) == l:
+                    s: Ptr[uint8] = name_of(k)
+                    q: uint32 = 0
+                    at: uint32 = cast[uint32](b_at[i])
+                    while q < l and s[q] == names[at + q]:
+                        q = q + 1
+                    if q == l:
+                        b_h[i] = k
+                        rec[13] = cast[uint8](f | F_SEEN)
+                        rec_wr(k)
+                        break
+                i = i + 1
+        k = k + 1
+    i = 0
+    while i < b_n:
+        if b_h[i] != 0:
+            if mkpath(b_h[i]) != 0 and stat_path() != 0:
+                set_size(b_h[i], g32(&sbuf[0], 33))
+        elif obj_new(par, &names[cast[uint32](b_at[i])], cast[uint32](b_len[i])) == 0:
+            if lost == 0:
+                say("mtpd: no room in /tmp for its list of objects: the PC is not shown all the files\n")
+            lost = lost + 1
+        i = i + 1
+    b_n = 0
+
+
+# 1 when names[at..at+l) is one of the index's own files (in /tmp).
+def is_idx(at: uint32, l: uint32) -> uint32:
+    if hide == 0 or l != 9:
+        return 0
+    p: Ptr[uint8] = "/tmp/.mtpd.obj"
+    q: Ptr[uint8] = "/tmp/.mtpd.nam"
+    k: uint32 = 0
+    a: uint32 = 1
+    b: uint32 = 1
+    while k < 9:
+        if names[at + k] != p[5 + k]:
+            a = 0
+        if names[at + k] != q[5 + k]:
+            b = 0
+        k = k + 1
+    return a | b
 
 
 # List directory entry par (0: the root): entries for its names, the gone
@@ -284,18 +486,23 @@ def obj_new(par: uint32, s: Ptr[uint8], l: uint32) -> uint32:
 def scan(par: uint32) -> uint32:
     if mkpath(par) == 0:
         return 0
+    hide = cast[uint32](path[0] == 47 and path[1] == 116 and path[2] == 109 and path[3] == 112 and path[4] == 0)
     d: int32 = sys_open(&path[0])
     if d < 0:
         return 0
     k: uint32 = 1
-    while k < OBJ_MAX:
-        if o_name[k] != 0 and cast[uint32](o_par[k]) == par:
-            o_seen[k] = 0
+    while k < nrec:
+        r: Ptr[uint8] = rec_at(k)
+        if (r_flags(r) & F_USED) != 0 and r_par(r) == par:
+            rec_rd(k)
+            rec[13] = cast[uint8](r_flags(&rec[0]) & (F_USED | F_DIR))
+            rec_wr(k)
         k = k + 1
     # the listing ("NAME\n" lines) a piece at a time, the unfinished name
-    # of a piece first in the next (until 2026-12-16 the first 1023 bytes
-    # were all of it)
+    # of a piece first in the next; the names of a piece matched with the
+    # index BATCH at a time
     have: uint32 = 0
+    b_n = 0
     while True:
         n: int64 = sys_read(d, &names[have], cast[uint64](1023 - have))
         if n <= 0:
@@ -312,28 +519,15 @@ def scan(par: uint32) -> uint32:
             l: uint32 = p - st
             names[p] = 0
             p = p + 1
-            if l == 0:
+            if l == 0 or l > 255 or is_idx(st, l) != 0:
                 continue
-            found: uint32 = 0
-            k = 1
-            while k < OBJ_MAX:
-                if o_name[k] != 0 and cast[uint32](o_par[k]) == par:
-                    t: Ptr[uint8] = name_of(k)
-                    i: uint32 = 0
-                    while i < l and t[i] == names[st + i]:
-                        i = i + 1
-                    if i == l and t[l] == 0:
-                        found = k
-                        break
-                k = k + 1
-            if found != 0:
-                o_seen[found] = 1
-                if mkpath(found) != 0 and stat_path() != 0:
-                    o_size[found] = g32(&sbuf[0], 33)
-            elif obj_new(par, &names[st], l) == 0:
-                if lost == 0:
-                    say("mtpd: more files than its tables hold (96 files and folders, 1536 bytes of names): the PC is not shown all of them\n")
-                lost = lost + 1
+            b_at[b_n] = cast[uint16](st)
+            b_len[b_n] = cast[uint8](l)
+            b_hash[b_n] = cast[uint16](nhash(&names[st], l))
+            b_n = b_n + 1
+            if b_n == BATCH:
+                batch(par)
+        batch(par)                          # (before the piece's names are moved)
         if p == 0 and tot >= 1023:
             p = tot                         # (cannot be: a name longer than the piece)
         have = 0
@@ -343,15 +537,16 @@ def scan(par: uint32) -> uint32:
             p = p + 1
     sys_close(d)
     k = 1
-    while k < OBJ_MAX:
-        if o_name[k] != 0 and cast[uint32](o_par[k]) == par and o_seen[k] == 0:
+    while k < nrec:
+        r2: Ptr[uint8] = rec_at(k)
+        if (r_flags(r2) & (F_USED | F_SEEN)) == F_USED and r_par(r2) == par:
             obj_free(k)
         k = k + 1
     return 1
 
 
 def fmt(h: uint32) -> uint32:
-    if o_dir[h] != 0:
+    if o_dir(h) != 0:
         return 0x3001                       # association (a folder)
     s: Ptr[uint8] = name_of(h)
     l: uint32 = slen(s)
@@ -419,17 +614,23 @@ def storage_info():
 def handles(par: uint32, all: uint32):
     n: uint32 = 0
     k: uint32 = 1
-    while k < OBJ_MAX:
-        if o_name[k] != 0 and (all != 0 or cast[uint32](o_par[k]) == par):
+    while k < nrec:
+        r: Ptr[uint8] = rec_at(k)
+        if (r_flags(r) & F_USED) != 0 and (all != 0 or r_par(r) == par):
             n = n + 1
         k = k + 1
     d_begin(4 + 4 * n)
     put32(n)
     k = 1
-    while k < OBJ_MAX:
-        if o_name[k] != 0 and (all != 0 or cast[uint32](o_par[k]) == par):
+    while k < nrec and n > 0:
+        r2: Ptr[uint8] = rec_at(k)
+        if (r_flags(r2) & F_USED) != 0 and (all != 0 or r_par(r2) == par):
             put32(k)
+            n = n - 1
         k = k + 1
+    while n > 0:                            # (cannot be: the index changed between the passes)
+        put32(0)
+        n = n - 1
     d_end()
 
 
@@ -439,17 +640,17 @@ def object_info(h: uint32):
     put32(STORAGE)
     put16(fmt(h))
     put16(0)                                  # protection
-    put32(o_size[h])
+    put32(o_size(h))
     put16(0)                                  # no thumbnail
     i: uint32 = 0
     while i < 6:                            # thumbnail size, width, height; image width, height, depth
         put32(0)
         i = i + 1
-    put32(cast[uint32](o_par[h]))
-    put16(cast[uint32](o_dir[h]))             # association type: 1 generic folder
+    put32(o_par(h))
+    put16(o_dir(h))                           # association type: 1 generic folder
     put32(0)
     put32(0)                                  # sequence number
-    pstr(s)
+    pstr(name_of(h))
     pstr("")
     pstr("")
     pstr("")
@@ -463,10 +664,11 @@ def object_data(h: uint32, off: uint32, n: uint32) -> uint32:
     f: int32 = sys_open(&path[0])
     if f < 0:
         return 0x2009
-    if off > o_size[h]:
-        off = o_size[h]
-    if n > o_size[h] - off:
-        n = o_size[h] - off
+    sz: uint32 = o_size(h)
+    if off > sz:
+        off = sz
+    if n > sz - off:
+        n = sz - off
     sys_lseek(f, cast[int64](off), 0)
     d_begin(n)
     left: uint32 = n
@@ -559,9 +761,9 @@ def prop_val(p: uint32, h: uint32):
     elif p == 0xDC02:
         v = fmt(h)
     elif p == 0xDC04:
-        v = o_size[h]
+        v = o_size(h)
     elif p == 0xDC0B:
-        v = cast[uint32](o_par[h])
+        v = o_par(h)
     elif p == 0xDC41:
         v = h
     if t == 0xFFFF:
@@ -590,11 +792,10 @@ def command(n: int64):
         device_info()
     elif code == 0x1002 or code == 0x1003:
         if code == 0x1002:
-            k: uint32 = 1
-            while k < OBJ_MAX:
-                o_name[k] = 0
-                k = k + 1
-            pool_n = 0
+            if idx_reset() == 0:
+                say("mtpd: cannot make its list of objects in /tmp\n")
+                respond(0x2002, 0, 0, 0, 0)
+                return
             scan(0)
     elif code == 0x1004:
         d_begin(8)
@@ -613,7 +814,7 @@ def command(n: int64):
         if c == 0xFFFFFFFF or c == 0:
             scan(0)
             handles(0, cast[uint32](c == 0))
-        elif valid(c) != 0 and o_dir[c] != 0:
+        elif valid(c) != 0 and o_dir(c) != 0:
             scan(c)
             handles(c, 0)
         else:
@@ -625,13 +826,13 @@ def command(n: int64):
             return
         object_info(a)
     elif code == 0x1009 or code == 0x101B:
-        if valid(a) == 0 or o_dir[a] != 0:
+        if valid(a) == 0 or o_dir(a) != 0:
             respond(0x2009, 0, 0, 0, 0)
             return
         if mkpath(a) != 0 and stat_path() != 0:
-            o_size[a] = g32(&sbuf[0], 33)
+            set_size(a, g32(&sbuf[0], 33))
         off: uint32 = 0
-        cnt: uint32 = o_size[a]
+        cnt: uint32 = o_size(a)
         if code == 0x101B:
             off = b
             cnt = c
@@ -664,7 +865,7 @@ def command(n: int64):
         par: uint32 = b
         if par == 0xFFFFFFFF:
             par = 0
-        if par != 0 and (valid(par) == 0 or o_dir[par] == 0):
+        if par != 0 and (valid(par) == 0 or o_dir(par) == 0):
             respond(0x201A, 0, 0, 0, 0)
             return
         # the dataset at 12: format at +4, size at +8, the file name at +52
@@ -694,12 +895,14 @@ def command(n: int64):
                 obj_free(h)
                 respond(0x2002, 0, 0, 0, 0)
                 return
-            o_dir[h] = 1
+            rec_rd(h)
+            rec[13] = cast[uint8](F_USED | F_SEEN | F_DIR)
+            rec_wr(h)
             pend = 0
         else:
-            o_size[h] = g32(&io[0], 20)
+            set_size(h, g32(&io[0], 20))
             pend = h
-        respond(0x2001, 3, STORAGE, cast[uint32](o_par[h]), h)
+        respond(0x2001, 3, STORAGE, o_par(h), h)
         return
     elif code == 0x100D:                    # SendObject: the data
         got2: int64 = sys_read(fd, &io[0], cast[uint64](BUF))
@@ -731,7 +934,7 @@ def command(n: int64):
         if ln < 0:
             respond(0x2007, 0, 0, 0, 0)
             return
-        o_size[pend] = cast[uint32](ln) - 12
+        set_size(pend, cast[uint32](ln) - 12)
         pend = 0
     elif code == 0x1014 or code == 0x1015:
         if a != 0xD402:
@@ -837,9 +1040,13 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     if fd < 0:
         say("mtpd: cannot open /dev/usb/mtp (usb set serial mtp; one mtpd at a time)\n")
         return 1
+    if idx_reset() == 0:
+        say("mtpd: cannot make its list of objects in /tmp\n")
+        return 1
     while 1 == 1:
         n2: int64 = sys_read(fd, &cmd[0], 64)
         if n2 == -19:
+            idx_gone()
             return 0                        # the function is gone
         if n2 < 0:
             pend = 0                        # a reset or a cancel: wait for the next command
