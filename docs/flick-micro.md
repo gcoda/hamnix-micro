@@ -595,25 +595,48 @@ with the place; the book opened there.)
 - **A book** is a folder of MP3 or WAV files, its chapters, in natural
   order ("2 Two" before "10 Ten", case ignored), or one file. One file
   with ID3 chapter frames (CHAP, which ffmpeg and audiobook tools write)
-  has those chapters (their titles, their start times). Up to 12 books, 48
-  files (or 32 chapter marks) each; a name may be as long as the file
-  system lets it be, the names lie one after the other in 1000 bytes (the
-  books') and 3256 bytes (the open book's files). What has no room is not
-  listed and a notification says how many ("Audiobooks: 2 more books not
-  listed", "12 more files", "more chapters"): since 2026-12-16, emulator
-  only; until then a book whose name had 40 bytes or more and a file whose
-  name had 48 or more were left out without a word, as were a thirteenth
-  book, a forty-ninth file, a thirty-third chapter mark, whatever a
-  folder's listing had after its first 2 KB (1 KB for the library), and in
-  the resume file the places after its first 1900 bytes (it is written
-  and read a line at a time now, any length; a save that fails is said
-  once). Not done: more than 12 books or 48 files by reading the
-  listing as it is shown, as Music does. The library lists each with its place ("Chapter 3 of 3 at
+  has those chapters (their titles, their start times). **Any number** of
+  books, files and chapter marks (since 2026-12-17, emulator only): the
+  library, a book's files and a file's marks are each held as a window of
+  their order, as Music's list is (section 6b): 12 books, 16 chapters at a
+  time, each the first 63 bytes of its name (with a hash of the whole name
+  and its length, what tells two apart and finds the whole name again in
+  the folder when it is wanted) or a mark's start and title; when the
+  rows shown leave the window the folder is read again (or the ID3 tag's
+  CHAP frames, read one at a time: `lib/mp3/probe.ad` `mp3_chaps_next`)
+  for the entries after or before one the window has. Which folders of
+  `/sd/books` are books (a sound file in them) is learnt once when the app
+  opens; the ones that are not are kept as 16 hashes (a library with more
+  such folders looks into them at every reading). Opening a folder book
+  reads its listing once and probes every file for its length (the
+  book's); a file's length is probed again when it comes into the window.
+  The chapter that plays has its start, length and title kept beside the
+  window, so the list may be scrolled anywhere while a book plays. A skip
+  across files walks their lengths from the one that plays (-10 s in a
+  folder of 0.05 s files crosses 199 of them). In order: natural order of
+  the first 63 bytes of the names, then by length (names alike that far:
+  as the hash falls); marks by their start, then their place in the tag.
+  A book or a file whose path would be longer than 255 bytes cannot be
+  opened, is not listed, and a notification says so ("Audiobooks: 2 names
+  too long, not listed"). From 2026-12-16 to 2026-12-17 12 books, 48 files
+  and 32 marks were kept, the names whole in 1000 and 3256 bytes, and a
+  notification said how many more there were; until 2026-12-16 a book
+  whose name had 40 bytes or more and a file whose name had 48 or more
+  were left out without a word, as were a thirteenth book, a forty-ninth
+  file, a thirty-third chapter mark, whatever a folder's listing had after
+  its first 2 KB (1 KB for the library), and in the resume file the places
+  after its first 1900 bytes. flick's data is 2.1 KB smaller than with
+  the tables. The library lists each with its place ("Chapter 3 of 3 at
   0:15, 2:00 in all") or "Not started"; tap one to open it.
 - **The place** (chapter and time) of every book is kept on the card in
   `/sd/books/RESUME0.TXT` and `RESUME1.TXT`, written in turn, each with a
   sequence number and a checksum: a write cut by a power loss leaves the
-  other one, a little older. It is written at every pause, skip, chapter
+  other one, a little older. A book has a line there once it has been
+  opened (before 2026-12-17 every book had one, "Not started" too); a save
+  writes the open book's line and copies every other book's line from the
+  newer file, a line at a time, so the number of books does not matter
+  (the line of a book taken off the card stays). The library's rows read
+  their places from the newer file when they come into the window. It is written at every pause, skip, chapter
   change, speed change, at the end of a book and **every 10 s while it
   plays**, so a power cut loses at most 10 s. Opening a book takes up its
   place; play goes on from there (`play -t`, to the sample).
@@ -752,8 +775,20 @@ without `-a` (since 2026-12-12); there is no switch to show them:
   is a copy and a remove).
 - **Keys**: up/down choose, Enter or right opens, backspace or left goes
   up, `m` the menu.
-- The listing holds 64 entries and 1216 bytes of names (and says how many
-  more there are). A name is whole (255 bytes; 63 were kept until
+- **Any number of entries** (since 2026-12-17, emulator only): Files
+  holds a window of 24 entries of the folder in the order shown, each the
+  first 63 bytes of the name with a hash of the whole name and its length,
+  its type, size and date, and reads the folder again when the rows shown
+  leave it (as Music does, section 6b). Folders come first: which names
+  are folders is learnt from one stat of each when the folder is listed
+  (as `ls -l` does) and kept as 128 hashes (a folder with more folders
+  stats again at every reading). A name of 63 bytes or more is read whole
+  from the folder again when it is opened, renamed, deleted or copied.
+  Files' tables in flick's heap are 3232 bytes (2688 before; flick's block
+  with Files open is still 96 KB). Tested with 504 entries
+  (`tests/imxrt/kitlists.sh`). From 2026-12-16 to 2026-12-17 the listing
+  held 64 entries and 1216 bytes of names and said how many more there
+  were ("and 440 more"); before, the rest was left out without a word. A name is whole (255 bytes; 63 were kept until
   2026-12-16 and a longer name was shown cut, a name no file has); a path
   is 127 bytes at most, and a folder or a file beyond that is refused with
   "path too long" (delete, rename and copy said nothing then). The editor
@@ -881,7 +916,8 @@ new `note.txt` does not come back as `NOTE.TXT`.
 
 Not done: undo; copying text out of the terminal; folders copied (moved
 only); dates on the card (the FAT driver writes none); a selection by
-handles; more than 64 entries listed; files over 16 KB edited (only read).
+handles; files over 16 KB edited (only read). (More than 64 entries:
+listed since 2026-12-17.)
 
 ## 6e. Phone and Messages
 

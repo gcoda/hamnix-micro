@@ -95,22 +95,44 @@ FD_MENU: uint32 = 1
 FD_CONFIRM: uint32 = 2
 FD_NAME: uint32 = 3
 
-# The tables in the heap, FH_CLIP bytes in (FH_FILES of room):
-FL_MAX: uint32 = 64                 # entries listed
-FL_POOL: uint32 = 1216              # bytes of names
-O_NOFF: uint32 = 1216               # uint16 x FL_MAX: where each name starts
-O_SIZE: uint32 = 1344               # uint32 x FL_MAX
-O_TIME: uint32 = 1600               # uint32 x FL_MAX (seconds since 1970; 0 unknown)
-O_TYPE: uint32 = 1856               # uint8 x FL_MAX
-O_RO: uint32 = 1920                 # uint8 x FL_MAX: no write permission
-O_ORD: uint32 = 1984                # uint8 x FL_MAX: the order shown
-O_TMP: uint32 = 2048                # the buffers below (192, 128, 128, 64, 48, 32 bytes), to 2640
+# The tables in the heap, FH_CLIP bytes in (FH_FILES of room), since
+# 2026-12-17: a WINDOW of the folder's entries in the order shown, as
+# Music's list (lib/flick/music.ad), so a folder of any size is listed.
+# An entry: the name's first 63 bytes and a NUL, a hash of the whole name,
+# its length, the type, read-only, size and date.  When the rows shown
+# leave the window the folder is read again for the entries after (or
+# before) one the window has.  Folders come first: which names are folders
+# is known from one stat of each when the folder is listed, kept as the
+# folders' hashes (FX_DSET of them; a folder with more folders than that is
+# stat'ed again, name by name, at every reading).  (Until then: 64 entries
+# and 1216 bytes of names; more were left out, "and N more".)
+FX_WIN: uint32 = 24                 # entries of the window (ten rows and a bit show)
+FE: uint32 = 80                     # an entry: name 64, hash 4, length 2, type 1, flags 1, size 4, date 4
+FE_HASH: uint32 = 64
+FE_LEN: uint32 = 68
+FE_TYPE: uint32 = 70
+FE_FL: uint32 = 71                  # 1 read-only, 2 the stat is in
+FE_SIZE: uint32 = 72
+FE_TIME: uint32 = 76
+FX_DSET: uint32 = 128               # folders' hashes kept
+O_WIN: uint32 = 0                   # FX_WIN x FE
+O_DSET: uint32 = 1920               # uint32 x FX_DSET
+O_KEY: uint32 = 2432                # an entry: a key, or the entry being made
+O_NM: uint32 = 2512                 # a whole name (of fx_nmk), 128 bytes
+O_TMP: uint32 = 2640                # the buffers below (192, 128, 128, 64, 48, 32 bytes), to 3232
 
 fx_path: Array[128, uint8]
 fx_dir_ro: uint32 = 0               # the folder shown takes no changes
-fx_n: uint32 = 0
-fx_pool: uint32 = 0
-fx_more: uint32 = 0                 # entries left out (more than FL_MAX, or no room for names)
+fx_n: uint32 = 0                    # entries in all, as last counted
+fx_wn: uint32 = 0                   # entries in the window
+fx_base: uint32 = 0                 # the place in the whole list of its first
+fx_dn: uint32 = 0                   # folders' hashes in the set
+fx_dover: uint32 = 0                # more folders than the set holds
+fx_dok: uint32 = 0                  # the set is made (0: a reading stats every name and makes it)
+fx_nmk: int32 = -1                  # the entry whose whole name is at O_NM (-1 none)
+fx_pcnt: uint32 = 0
+fx_below: uint32 = 0
+fx_total: uint32 = 0
 fx_scroll: int32 = 0
 fx_sel: int32 = 0
 fx_kbd: uint32 = 0                  # the keyboard was used last: the selection shows
@@ -150,29 +172,34 @@ def _now() -> uint64:
     return sys_get_jiffies() * 10
 
 
-def _u16(off: uint32) -> Ptr[uint16]:
-    return cast[Ptr[uint16]](fh_ptr(FH_CLIP + off))
-
-
-def _u32(off: uint32) -> Ptr[uint32]:
-    return cast[Ptr[uint32]](fh_ptr(FH_CLIP + off))
-
-
 def _u8(off: uint32) -> Ptr[uint8]:
     return fh_ptr(FH_CLIP + off)
 
 
-# Entry k of the list as shown (k: 0 .. fx_n-1).
-def _ix(k: uint32) -> uint32:
-    return cast[uint32](_u8(O_ORD)[k])
+def _ent(i: uint32) -> Ptr[uint8]:
+    return _u8(O_WIN + i * FE)
 
 
-def fx_name(k: uint32) -> Ptr[uint8]:
-    return fh_ptr(FH_CLIP + cast[uint32](_u16(O_NOFF)[_ix(k)]))
+def _g32(e: Ptr[uint8], o: uint32) -> uint32:
+    return cast[uint32](e[o]) | (cast[uint32](e[o + 1]) << 8) | (cast[uint32](e[o + 2]) << 16) | (cast[uint32](e[o + 3]) << 24)
 
 
-def fx_type(k: uint32) -> uint32:
-    return cast[uint32](_u8(O_TYPE)[_ix(k)])
+def _p32(e: Ptr[uint8], o: uint32, v: uint32):
+    e[o] = cast[uint8](v)
+    e[o + 1] = cast[uint8](v >> 8)
+    e[o + 2] = cast[uint8](v >> 16)
+    e[o + 3] = cast[uint8](v >> 24)
+
+
+def _elen(e: Ptr[uint8]) -> uint32:
+    return cast[uint32](e[FE_LEN]) | (cast[uint32](e[FE_LEN + 1]) << 8)
+
+
+def _ecopy(d: Ptr[uint8], e: Ptr[uint8]):
+    k: uint32 = 0
+    while k < FE:
+        d[k] = e[k]
+        k = k + 1
 
 
 def _lower(c: uint8) -> uint8:
@@ -290,24 +317,65 @@ def fx_stat(path: Ptr[uint8], ty: Ptr[uint32], ro: Ptr[uint32], size: Ptr[uint32
     return 0
 
 
-def _add(name: Ptr[uint8], n: uint32):
-    if n == 0 or name[0] == 46:
-        # Names that start with a dot are not shown, as ls leaves them out
-        # without -a (2026-12-12: ~/.hamsh_history), "." and ".." among
-        # them (a FAT folder lists them): the back button is "..".
-        return
-    if fx_n >= FL_MAX or fx_pool + n + 1 > FL_POOL:
-        fx_more = fx_more + 1
-        return
-    p: Ptr[uint8] = fh_ptr(FH_CLIP + fx_pool)
+# A hash of a whole name (FNV-1a): with the first 63 bytes and the length,
+# what tells two entries apart.
+def _hash(p: Ptr[uint8], n: uint32) -> uint32:
+    h: uint32 = 2166136261
     i: uint32 = 0
     while i < n:
-        p[i] = name[i]
+        h = (h ^ cast[uint32](p[i])) * 16777619
         i = i + 1
-    p[n] = 0
-    k: uint32 = fx_n
-    _u16(O_NOFF)[k] = cast[uint16](fx_pool)
-    fx_pool = fx_pool + n + 1
+    return h
+
+
+# Entry a against b in the order shown: folders first, then the name (case
+# ignored: its first 63 bytes), its length, the hash.
+def _fcmp(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
+    da: int32 = cast[int32](a[FE_TYPE] == 0)
+    db: int32 = cast[int32](b[FE_TYPE] == 0)
+    if da != db:
+        return db - da
+    i: uint32 = 0
+    while i < 64:
+        ca: uint8 = _lower(a[i])
+        cb: uint8 = _lower(b[i])
+        if ca != cb:
+            return cast[int32](ca) - cast[int32](cb)
+        if ca == 0:
+            break
+        i = i + 1
+    la: uint32 = _elen(a)
+    lb: uint32 = _elen(b)
+    if la != lb:
+        return cast[int32](la) - cast[int32](lb)
+    ha: uint32 = _g32(a, FE_HASH)
+    hb: uint32 = _g32(b, FE_HASH)
+    if ha < hb:
+        return -1
+    if ha > hb:
+        return 1
+    return 0
+
+
+def _dset_has(h: uint32) -> uint32:
+    d: Ptr[uint8] = _u8(O_DSET)
+    i: uint32 = 0
+    while i < fx_dn:
+        if _g32(d, i * 4) == h:
+            return 1
+        i = i + 1
+    return 0
+
+
+# The stat of fx_path/NAME (n bytes) into entry e (its type, flags, size,
+# date).  1 when there was one.
+def _estat(e: Ptr[uint8], name: Ptr[uint8], n: uint32) -> uint32:
+    nb: Array[256, uint8]
+    k: uint32 = 0
+    while k < n and k < 255:
+        nb[k] = name[k]
+        k = k + 1
+    nb[k] = 0
     ty: Array[1, uint32]
     ro: Array[1, uint32]
     sz: Array[1, uint32]
@@ -316,27 +384,263 @@ def _add(name: Ptr[uint8], n: uint32):
     ro[0] = 0
     sz[0] = 0
     mt[0] = 0
-    if _join(&fx_tmp[0], 192, &fx_path[0], p) != 0:
-        fx_stat(&fx_tmp[0], &ty[0], &ro[0], &sz[0], &mt[0])
-    _u8(O_TYPE)[k] = cast[uint8](ty[0])
-    _u8(O_RO)[k] = cast[uint8](ro[0])
-    _u32(O_SIZE)[k] = sz[0]
-    _u32(O_TIME)[k] = mt[0]
-    # folders first, then by name (ignoring case)
-    o: Ptr[uint8] = _u8(O_ORD)
-    j: uint32 = k
-    while j > 0:
-        q: uint32 = cast[uint32](o[j - 1])
-        qd: uint32 = cast[uint32](_u8(O_TYPE)[q] == 0)
-        kd: uint32 = cast[uint32](ty[0] == T_DIR)
-        if qd > kd:
+    r: uint32 = 0
+    if _join(&fx_tmp[0], 192, &fx_path[0], &nb[0]) != 0 and fx_stat(&fx_tmp[0], &ty[0], &ro[0], &sz[0], &mt[0]) == 0:
+        r = 1
+    e[FE_TYPE] = cast[uint8](ty[0])
+    e[FE_FL] = cast[uint8](ro[0] | 2)
+    _p32(e, FE_SIZE, sz[0])
+    _p32(e, FE_TIME, mt[0])
+    return r
+
+
+# One name of the folder met by a reading (p, n bytes).  1: the reading is
+# done.
+FX_AFTER: uint32 = 0                # the first `cap` entries after `key` (no key: of all), into the window
+FX_BEFORE: uint32 = 1               # the last `cap` entries before `key`
+FX_FIND: uint32 = 2                 # the whole name of entry `key` into O_NM
+
+
+def _ps_one(mode: uint32, key: Ptr[uint8], cap: uint32, p: Ptr[uint8], n: uint32) -> uint32:
+    if n == 0 or p[0] == 46:
+        # Names that start with a dot are not shown, as ls leaves them out
+        # without -a (2026-12-12: ~/.hamsh_history), "." and ".." among
+        # them (a FAT folder lists them): the back button is "..".
+        return 0
+    h: uint32 = _hash(p, n)
+    k: uint32 = 0
+    if mode == FX_FIND:
+        if h != _g32(key, FE_HASH) or n != _elen(key):
+            return 0
+        while k < n and k < 63 and p[k] == key[k]:
+            k = k + 1
+        if k < n and k < 63:
+            return 0
+        nm: Ptr[uint8] = _u8(O_NM)
+        k = 0
+        while k < n and k < 127:
+            nm[k] = p[k]
+            k = k + 1
+        nm[k] = 0
+        fx_pcnt = 1
+        return 1
+    tb: Array[80, uint8]
+    t: Ptr[uint8] = &tb[0]
+    k = 0
+    while k < 64:
+        if k < n and k < 63:
+            t[k] = p[k]
+        else:
+            t[k] = 0
+        k = k + 1
+    _p32(t, FE_HASH, h)
+    t[FE_LEN] = cast[uint8](n)
+    t[FE_LEN + 1] = cast[uint8](n >> 8)
+    t[FE_FL] = 0
+    t[FE_TYPE] = cast[uint8](T_TEXT)
+    if fx_dok == 0 or (fx_dover != 0 and _dset_has(h) == 0):
+        # the folder's first reading (or one with more folders than the
+        # set holds): a stat says what it is
+        _estat(t, p, n)
+        if fx_dok == 0 and t[FE_TYPE] == 0:
+            if fx_dn < FX_DSET:
+                _p32(_u8(O_DSET), fx_dn * 4, h)
+                fx_dn = fx_dn + 1
+            else:
+                fx_dover = 1
+    elif _dset_has(h) != 0:
+        t[FE_TYPE] = 0
+    fx_total = fx_total + 1
+    c: int32 = 1
+    if key != cast[Ptr[uint8]](0):
+        c = _fcmp(t, key)
+    out: Ptr[uint8] = _u8(O_WIN)
+    if mode == FX_AFTER:
+        if c <= 0:
+            fx_below = fx_below + 1
+            return 0
+        if fx_pcnt == cap:
+            if cap == 0 or _fcmp(t, &out[(cap - 1) * FE]) >= 0:
+                return 0
+            fx_pcnt = fx_pcnt - 1
+    else:
+        if c >= 0:
+            return 0
+        fx_below = fx_below + 1
+        if fx_pcnt == cap:
+            if cap == 0 or _fcmp(t, out) <= 0:
+                return 0
+            k = FE
+            while k < cap * FE:
+                out[k - FE] = out[k]
+                k = k + 1
+            fx_pcnt = fx_pcnt - 1
+    if n >= 63 and (t[FE_FL] & 2) == 0:
+        _estat(t, p, n)                 # (the name is whole only now)
+    q: uint32 = fx_pcnt
+    while q > 0 and _fcmp(t, &out[(q - 1) * FE]) < 0:
+        _ecopy(&out[q * FE], &out[(q - 1) * FE])
+        q = q - 1
+    _ecopy(&out[q * FE], t)
+    fx_pcnt = fx_pcnt + 1
+    return 0
+
+
+# A reading of the folder fx_path ("NAME\n" lines).  What it found (PS_*);
+# fx_total and fx_below for FX_AFTER and FX_BEFORE.  -1 when it cannot be
+# read.
+def _pass(mode: uint32, key: Ptr[uint8], cap: uint32) -> int32:
+    fx_pcnt = 0
+    fx_total = 0
+    fx_below = 0
+    fd: int32 = sys_open(cast[Ptr[char]](&fx_path[0]))
+    if fd < 0:
+        return -1
+    rb: Array[256, uint8]
+    nm: Array[256, uint8]               # a whole name (2026-12-16: 63 bytes of it were kept, and a longer name was
+                                        # shown cut: a name no file has, so a tap on it found nothing)
+    nn: uint32 = 0
+    stop: uint32 = 0
+    while stop == 0:
+        got: int64 = sys_read(fd, &rb[0], 256)
+        if got <= 0:
             break
-        if qd == kd and _cmp(fh_ptr(FH_CLIP + cast[uint32](_u16(O_NOFF)[q])), p) <= 0:
-            break
-        o[j] = o[j - 1]
-        j = j - 1
-    o[j] = cast[uint8](k)
-    fx_n = fx_n + 1
+        i: int64 = 0
+        while i < got and stop == 0:
+            c: uint8 = rb[i]
+            if c == 10:
+                stop = _ps_one(mode, key, cap, &nm[0], nn)
+                nn = 0
+            elif nn < 255:
+                nm[nn] = c
+                nn = nn + 1
+            i = i + 1
+    if stop == 0 and nn != 0:
+        _ps_one(mode, key, cap, &nm[0], nn)
+    sys_close(fd)
+    if mode != FX_FIND:
+        fx_dok = 1
+        # the window's entries whose stat a reading did not make: their size and date
+        w: uint32 = 0
+        while w < fx_pcnt:
+            e: Ptr[uint8] = _ent(w)
+            if (e[FE_FL] & 2) == 0:
+                d: uint8 = e[FE_TYPE]
+                _estat(e, e, slen(e))
+                if d == 0:
+                    e[FE_TYPE] = 0
+            w = w + 1
+    return cast[int32](fx_pcnt)
+
+
+def _load_after(key: Ptr[uint8]):
+    r: int32 = _pass(FX_AFTER, key, FX_WIN)
+    if r < 0:
+        fx_wn = 0
+        return
+    fx_wn = cast[uint32](r)
+    fx_base = fx_below
+    fx_n = fx_total
+
+
+def _load_before(key: Ptr[uint8]):
+    r: int32 = _pass(FX_BEFORE, key, FX_WIN)
+    if r < 0:
+        fx_wn = 0
+        return
+    fx_wn = cast[uint32](r)
+    fx_base = fx_below - fx_wn
+    fx_n = fx_total
+
+
+# The window from place s of the list on (as Music's _win_to).
+def _win_to(s: int32):
+    tries: uint32 = 0
+    key: Ptr[uint8] = _u8(O_KEY)
+    while tries < 200:
+        tries = tries + 1
+        if s + cast[int32](FX_WIN) > cast[int32](fx_n):
+            s = cast[int32](fx_n) - cast[int32](FX_WIN)
+        if s < 0:
+            s = 0
+        b: int32 = cast[int32](fx_base)
+        w: int32 = cast[int32](fx_wn)
+        if w > 0 and s == b:
+            return
+        if s == 0 or w == 0:
+            _load_after(cast[Ptr[uint8]](0))
+            if s == 0 or fx_wn == 0:
+                return
+        elif s > b and s <= b + w:
+            _ecopy(key, _ent(cast[uint32](s - 1 - b)))
+            _load_after(key)
+            return
+        elif s > b + w:
+            _ecopy(key, _ent(fx_wn - 1))
+            _load_after(key)
+        elif s + cast[int32](FX_WIN) >= b and s + cast[int32](FX_WIN) < b + w:
+            _ecopy(key, _ent(cast[uint32](s + cast[int32](FX_WIN) - b)))
+            _load_before(key)
+            return
+        else:
+            _ecopy(key, _ent(0))
+            _load_before(key)
+
+
+# The window made to hold entries a..b (as many as it can), the rows shown.
+def _cover(a: int32, b: int32):
+    if b >= cast[int32](fx_n):
+        b = cast[int32](fx_n) - 1
+    if a < 0:
+        a = 0
+    if b < a:
+        return
+    if a >= cast[int32](fx_base) and b < cast[int32](fx_base + fx_wn):
+        return
+    # the rows moved down: the window from just above them (the most room
+    # to go on down), up: to just below them
+    if fx_wn > 0 and a >= cast[int32](fx_base):
+        _win_to(a - 1)
+    else:
+        _win_to(b + 2 - cast[int32](FX_WIN))
+
+
+# Entry i of the list (the window is moved there if need be), or none.
+def _at(i: int32) -> Ptr[uint8]:
+    if i < 0 or i >= cast[int32](fx_n):
+        return cast[Ptr[uint8]](0)
+    if i < cast[int32](fx_base) or i >= cast[int32](fx_base + fx_wn):
+        _win_to(i - cast[int32](FX_WIN) / 2)
+    if i < cast[int32](fx_base) or i >= cast[int32](fx_base + fx_wn):
+        return cast[Ptr[uint8]](0)
+    return _ent(cast[uint32](i) - fx_base)
+
+
+# Entry k's whole name (the first 127 bytes of a longer one: a path of it
+# is too long for Files anyway, and says so).
+def fx_name(k: uint32) -> Ptr[uint8]:
+    nm: Ptr[uint8] = _u8(O_NM)
+    if fx_nmk == cast[int32](k):
+        return nm
+    e: Ptr[uint8] = _at(cast[int32](k))
+    nm[0] = 0
+    if e == cast[Ptr[uint8]](0):
+        return nm
+    if _elen(e) < 63:
+        _cpy(nm, e, 128)
+    else:
+        _ecopy(_u8(O_KEY), e)
+        if _pass(FX_FIND, _u8(O_KEY), 0) <= 0:
+            _cpy(nm, e, 128)            # (gone meanwhile: what the entry has)
+    fx_nmk = cast[int32](k)
+    return nm
+
+
+def fx_type(k: uint32) -> uint32:
+    e: Ptr[uint8] = _at(cast[int32](k))
+    if e == cast[Ptr[uint8]](0):
+        return T_TEXT
+    return cast[uint32](e[FE_TYPE])
 
 
 # The folder fx_path read again.  `keep` the name to show (the folder come
@@ -344,8 +648,12 @@ def _add(name: Ptr[uint8], n: uint32):
 def _list(keep: Ptr[uint8]):
     rt_zone_read()                      # the zone the dates are shown in, as it is now
     fx_n = 0
-    fx_pool = 0
-    fx_more = 0
+    fx_wn = 0
+    fx_base = 0
+    fx_dn = 0
+    fx_dover = 0
+    fx_dok = 0
+    fx_nmk = -1
     fx_scroll = 0
     fx_sel = 0
     fx_msg[0] = 0
@@ -357,38 +665,42 @@ def _list(keep: Ptr[uint8]):
     fx_dir_ro = 0
     if fx_stat(&fx_path[0], &ty[0], &ro[0], &sz[0], &mt[0]) == 0:
         fx_dir_ro = ro[0]
-    fd: int32 = sys_open(cast[Ptr[char]](&fx_path[0]))
-    if fd < 0:
+    if _pass(FX_AFTER, cast[Ptr[uint8]](0), FX_WIN) < 0:
         _fail("cannot list")
         return
-    rb: Array[256, uint8]
-    nm: Array[256, uint8]               # a whole name (2026-12-16: 63 bytes of it were kept, and a longer name was
-                                        # shown cut: a name no file has, so a tap on it found nothing)
-    nn: uint32 = 0
-    while 1 == 1:
-        got: int64 = sys_read(fd, &rb[0], 256)
-        if got <= 0:
-            break
-        i: int64 = 0
-        while i < got:
-            c: uint8 = rb[i]
-            if c == 10:
-                _add(&nm[0], nn)
-                nn = 0
-            elif nn < 255:
-                nm[nn] = c
-                nn = nn + 1
-            i = i + 1
-    _add(&nm[0], nn)
-    sys_close(fd)
-    if keep != cast[Ptr[uint8]](0):
+    fx_wn = fx_pcnt
+    fx_base = 0
+    fx_n = fx_total
+    if keep != cast[Ptr[uint8]](0) and keep[0] != 0:
+        # its place: the entries in front of it counted
+        n: uint32 = slen(keep)
+        kt: Array[80, uint8]
+        t: Ptr[uint8] = &kt[0]
         k: uint32 = 0
-        while k < fx_n:
-            if _cmp(fx_name(k), keep) == 0:
-                fx_sel = cast[int32](k)
-                _show_sel()
-                break
+        while k < 64:
+            if k < n and k < 63:
+                t[k] = keep[k]
+            else:
+                t[k] = 0
             k = k + 1
+        h: uint32 = _hash(keep, n)
+        _p32(t, FE_HASH, h)
+        t[FE_LEN] = cast[uint8](n)
+        t[FE_LEN + 1] = cast[uint8](n >> 8)
+        t[FE_TYPE] = cast[uint8](T_TEXT)
+        if _dset_has(h) != 0:
+            t[FE_TYPE] = 0
+        elif fx_dover != 0:
+            _estat(t, keep, n)
+        _load_after(t)
+        if fx_below > 0:
+            # (below counts it, when it is there: the entry before the window)
+            fx_sel = cast[int32](fx_below) - 1
+            e: Ptr[uint8] = _at(fx_sel)
+            if e != cast[Ptr[uint8]](0) and _fcmp(e, t) == 0:
+                _show_sel()
+            else:
+                fx_sel = 0
 
 
 def _max_scroll() -> int32:
@@ -452,10 +764,10 @@ def fx_refresh():
     if fx_path[0] == 0:
         return
     sc: int32 = fx_scroll
-    keep: Array[64, uint8]
+    keep: Array[128, uint8]
     keep[0] = 0
     if fx_sel < cast[int32](fx_n):
-        _cpy(&keep[0], fx_name(cast[uint32](fx_sel)), 64)
+        _cpy(&keep[0], fx_name(cast[uint32](fx_sel)), 128)
     _list(&keep[0])
     fx_scroll = sc
     _clamp()
@@ -481,11 +793,11 @@ def _up():
     n: uint32 = slen(&fx_path[0])
     if n <= 1:
         return
-    last: Array[64, uint8]
+    last: Array[128, uint8]
     k: uint32 = n
     while k > 0 and fx_path[k - 1] != 47:
         k = k - 1
-    _cpy(&last[0], &fx_path[k], 64)
+    _cpy(&last[0], &fx_path[k], 128)
     if k <= 1:
         fx_path[1] = 0
     else:
@@ -588,8 +900,8 @@ def _paste():
     if fx_stat(&src[0], &ty[0], &ro[0], &sz[0], &mt[0]) != 0:
         _fail("cannot paste")
         return
-    keep: Array[64, uint8]
-    _cpy(&keep[0], _basename(&src[0]), 64)
+    keep: Array[128, uint8]
+    _cpy(&keep[0], _basename(&src[0]), 128)
     if clip_kind == CLIP_CUT:
         if sys_rename(&src[0], &dst[0]) != 0:
             if ty[0] == T_DIR:
@@ -628,8 +940,8 @@ def _delete(k: uint32):
     if sys_remove(&fx_tmp[0]) != 0:
         _fail("cannot delete")
         return
-    keep: Array[64, uint8]
-    _cpy(&keep[0], fx_name(k), 64)
+    keep: Array[128, uint8]
+    _cpy(&keep[0], fx_name(k), 128)
     _list(cast[Ptr[uint8]](0))
     if fx_sel >= cast[int32](fx_n):
         fx_sel = 0
@@ -848,9 +1160,8 @@ def fx_date(out: Ptr[uint8], o: Ptr[uint32], t: uint32):
     put_u(out, o, cast[uint64]((s / 60) % 60), 2)
 
 
-def _meta(k: uint32, out: Ptr[uint8]):
-    i: uint32 = _ix(k)
-    t: uint32 = cast[uint32](_u8(O_TYPE)[i])
+def _meta(e: Ptr[uint8], out: Ptr[uint8]):
+    t: uint32 = cast[uint32](e[FE_TYPE])
     o: Array[1, uint32]
     o[0] = 0
     out[0] = 0
@@ -861,12 +1172,12 @@ def _meta(k: uint32, out: Ptr[uint8]):
     else:
         if t == T_PROG:
             put_s(out, &o[0], "program  ")
-        _size(out, &o[0], _u32(O_SIZE)[i])
-    mt: uint32 = _u32(O_TIME)[i]
+        _size(out, &o[0], _g32(e, FE_SIZE))
+    mt: uint32 = _g32(e, FE_TIME)
     if mt >= 946684800:                 # a real date (the clock was set when it was written)
         put_s(out, &o[0], "  ")
         fx_date(out, &o[0], mt)
-    if _u8(O_RO)[i] != 0 and t == T_TEXT:
+    if (e[FE_FL] & 1) != 0 and t == T_TEXT:
         put_s(out, &o[0], "  read-only")
 
 
@@ -905,10 +1216,6 @@ def fx_draw(x0: int32, y0: int32, focus: uint32):
             put_s(&t[0], &o[0], " item")
         else:
             put_s(&t[0], &o[0], " items")
-        if fx_more != 0:
-            put_s(&t[0], &o[0], " (and ")
-            put_u(&t[0], &o[0], cast[uint64](fx_more), 1)
-            put_s(&t[0], &o[0], " more)")
         if fx_dir_ro != 0:
             put_s(&t[0], &o[0], ", read-only")
         op_text(x0 + 46, y0 + 25, &t[0], FC_DIM)
@@ -925,21 +1232,24 @@ def fx_draw(x0: int32, y0: int32, focus: uint32):
     if fx_n == 0 and fx_msg_err == 0:
         op_textc(x0, 320, y0 + 120, "empty folder", FC_DIM)
     k: int32 = fx_scroll / FX_ROW
+    _cover(k, (fx_scroll + FX_LIST_H - 1) / FX_ROW)
     while k < cast[int32](fx_n):
         ry: int32 = FX_HDR + k * FX_ROW - fx_scroll
         if ry >= FX_HDR + FX_LIST_H:
             break
         if clipped != 0 or ry >= FX_HDR:
-            u: uint32 = cast[uint32](k)
-            ty: uint32 = fx_type(u)
+            e: Ptr[uint8] = _at(k)
+            if e == cast[Ptr[uint8]](0):
+                break                   # (the folder changed under the list)
+            ty: uint32 = cast[uint32](e[FE_TYPE])
             y: int32 = y0 + ry
             pressed: uint32 = cast[uint32](fx_down != 0 and fx_drag == 0 and fx_lp == 0 and fx_dlg == 0 and fx_y0 >= FX_HDR and (fx_y0 - FX_HDR + fx_scroll) / FX_ROW == k)
             if pressed != 0 or (fx_kbd != 0 and fx_sel == k) or (fx_dlg != 0 and fx_ent == k):
                 op_rfill(x0 + 4, y + 2, 312, FX_ROW - 4, 8, FC_SURF)
             op_rfill(x0 + 10, y + 6, 28, 28, 7, _tile_of(ty))
             op_icon(x0 + 16, y + 12, _icon_of(ty), _ink_of(ty))
-            op_textm(x0 + 48, y + 6, fx_name(u), 44, FC_TXT)
-            _meta(u, &t[0])
+            op_textm(x0 + 48, y + 6, e, 44, FC_TXT)
+            _meta(e, &t[0])
             op_text(x0 + 48, y + 22, &t[0], FC_DIM)
         k = k + 1
     if clipped != 0:

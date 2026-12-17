@@ -19,6 +19,9 @@
 #                        converted, nothing is checked
 #   KITSYS_TAG=NAME      work in build/imxrt/NAME (default kitsys): a second
 #                        run beside the session's (tests/imxrt/kitboot5.sh)
+#   KITSYS_CARD_FILL=FILE  a shell file sourced once the card is made, to
+#                        put more on it (tests/imxrt/kitlists.sh's large
+#                        folders)
 #   KITSYS_CARD_RUNLEVEL=N   put etc/runlevel with N on the card before the
 #                        boot: the boot shell enters level N by itself
 #   KITSYS_FLASH=1       the image also has the Teensy's flash region driver
@@ -110,6 +113,8 @@ if [ -n "${KITSYS_PHONE:-}" ]; then
     [ -n "${KITSYS_CARD_RUNLEVEL:-}" ] || mmd -i $B/card.img ::etc || exit 1
     printf '# the kit test\x27s modem (tests/imxrt/kitphone.sh)\npoll 20\nsleep on\nwake 20\n' > $B/phone.conf && mcopy -i $B/card.img $B/phone.conf ::etc/phone.conf || exit 1
 fi
+# KITSYS_CARD_FILL=FILE: more on the card (sourced; $B/card.img, $B/gen)
+if [ -n "${KITSYS_CARD_FILL:-}" ]; then . "$KITSYS_CARD_FILL" || exit 1; fi
 mkdir -p $B/mp3ref && ${HOSTCC:-cc} -O2 -Ithird_party/minimp3 -o $B/mp3ref/mp3ref tests/imxrt/mp3ref.c || exit 1
 for f in $B/gen/mp3/*.mp3; do $B/mp3ref/mp3ref "$f" $B/mp3ref/$(basename "$f" .mp3).raw > /dev/null || exit 1; done
 

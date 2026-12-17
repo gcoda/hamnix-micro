@@ -43,8 +43,8 @@
 #      scroll and are flung, pressed buttons, long names, the calculator's
 #      display, the Clock's zone, a terminal full of colours  (kitpolish.sh)
 #  9h. flick's lists with more in them than their tables held: Music with
-#      20 and 40 files, Audiobooks with long names, 60 files, 14 books
-#                                                             (kitlists.sh)
+#      20 and 40 files, Audiobooks with 300 books, 500 files, 100 chapter
+#      marks and long names, Files with 504 entries          (kitlists.sh)
 #  9c. the on-chip clock keeps the time across a restart: the kit's image
 #      with the SNVS model, whose battery the test carries from one
 #      emulator to the next                                    (rtc_test.py)

@@ -3143,7 +3143,12 @@ These follow from the design above; the README has the full list.
   lists names of 255 bytes now, sixteen files and 976 bytes of paths in all, and
   says so in a notification when files are left out; later that day it
   lists every file, and Audiobooks' names are whole:
-  [`flick-micro.md`](flick-micro.md), sections 6b and 6c).
+  [`flick-micro.md`](flick-micro.md), sections 6b and 6c). Audiobooks
+  (books, a book's files, a file's chapter marks) and Files list any
+  number since 2026-12-17, each a window of its order read again from the
+  card as it scrolls (sections 6c and 6d there; until then 12 books, 48
+  files, 32 marks and 64 entries, and how many more there were was said;
+  emulator only).
 * **A stat buffer too short for the record** gets the record's beginning,
   as much as it holds, and the call returns that many bytes; the first two
   bytes say the size of the whole record less themselves, as always. So
@@ -3200,8 +3205,7 @@ These follow from the design above; the README has the full list.
   go, by design); flick keeps the last 6 notifications, 71 characters each
   (a longer one ends in "..."; a seventh pushes the oldest out) and 6
   terminals ("6 terminals are open"); the editor 16 KB of text (a longer
-  file is opened read-only with a message); Audiobooks 12 books and 48
-  files (said); Files 64 entries (said: "and N more"); `mtpd` 96 files
+  file is opened read-only with a message); `mtpd` 96 files
   (said on its error output); `exportfs` a path of 255 bytes, the
   system's (127 until later that day, and an entry with a longer path was
   left out of a directory read without a word; now an entry whose path is
