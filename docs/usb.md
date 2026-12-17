@@ -447,7 +447,16 @@ at file level, while the device goes on using them (unlike `drive`).
   a name of more than 254 units (255 bytes of ASCII) is shown as its
   first 254, cut at a character. A file the PC sends is made and
   written write-only (2026-12-17; it was opened for reading and writing,
-  which the card's FAT refuses: `mtp /sd` took no file from a PC). `mtpd`
+  which the card's FAT refuses: `mtp /sd` took no file from a PC). MTP
+  onto the card is in `usb_fn_test.py` since then (emulator only; the
+  USB system test had no card until 2026-12-17, now a FAT32 image at
+  `/sd`, as the kit tests have): with `mtp /sd` a file the PC sends
+  across six clusters, a name with accents, CJK and an emoji, one of
+  200 characters, a folder named in CJK with a name of 214 bytes in it,
+  read back whole and in part, the card then read on the PC (its
+  long-name slots, mtools, `fsck.fat -n`: nothing), all deleted again;
+  with mtpd opening files read-write as before, five of those checks
+  fail. `mtpd`
   on the Teensy: 12.9 KB of code and 3.7 KB of static data (11.6 KB
   before UTF-16 was converted; 9.3 KB and 6.0 KB with the table).
 * Events (since 2026-12-17, emulator only): ObjectAdded when a file the
@@ -591,7 +600,7 @@ ECM: a transfer is a frame (usbnet may add one pad byte, which IP ignores).
   the console, flow control, suspend, the port closed, the cable pulled, an
   echoing host, the host tool and 9P on it), `tests/usb/usb_fn_test.py`
   (`usb set serial drive mtp net`: mass storage, MTP, NCM with netd, 9P on
-  a second line, `usb boot`, back to `serial`) and `tests/usb/net_test.py`
+  a second line, `usb boot`, MTP onto the card, back to `serial`) and `tests/usb/net_test.py`
   (netd over CDC-NCM), were written for the Feather in Renode against this
   tree's C# model of the nRF52840's controller and its host; since the
   Feather was retired (2026-12-05; the model and the Renode steps are in

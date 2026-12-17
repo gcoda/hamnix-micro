@@ -3222,7 +3222,7 @@ These follow from the design above; the README has the full list.
   folder's order, not sorted. Checked by `tests/utf8` (the conversions
   against Python's codecs), `tests/sd/utf8_card.py`,
   `tests/shell/names_test.py` (every file system), `tests/9p/pcmount_test.py`
-  (FUSE), `tests/usb/usb_fn_test.py` (MTP), `tests/imxrt/kitutf8.sh` (the
+  (FUSE), `tests/usb/usb_fn_test.py` (MTP, on `/tmp` and on the card), `tests/imxrt/kitutf8.sh` (the
   kit's screens).
 * **A stat buffer too short for the record** gets the record's beginning,
   as much as it holds, and the call returns that many bytes; the first two

@@ -30,6 +30,8 @@ feather-legacy) run with RENODE pointing here (tests/imxrt/usbsys.sh).  It
     enumeration again), ZlpIn EP, StallIn EP, StallOut EP (counts),
     ModelStats (the model's rules, IN and OUT dTDs on cached memory checked,
     cache operations seen, dTDs ended in error, frames from the host);
+    CardSave FILE (the card, when T41USB_CARD gave one, as the device left
+    it: QEMU's memory at 0x20200000 written to FILE);
     and DeviceClock (the device's milliseconds and the frames it has seen,
     read from it: what a test waits in when the device must be left still),
     Stall echo | false and Stalled (a host that stops once its echo is out).
@@ -37,7 +39,9 @@ feather-legacy) run with RENODE pointing here (tests/imxrt/usbsys.sh).  It
 Besides what the C# model's host does, this host keeps data toggles both
 ways (a wrong one is a BAD line), offers high speed at every bus reset (the
 driver must force full speed: the speed is logged), and logs every rule the
-model saw broken ("HmNrfUsbd: RULE ...").  T41USB_QEMU names qemu-system-arm.
+model saw broken ("HmNrfUsbd: RULE ...").  T41USB_QEMU names qemu-system-arm;
+T41USB_CARD (optional) a FAT image QEMU loads as the card at /sd, as the kit
+tests' (tests/imxrt/kitsys.sh), at the RAM disk's 0x20200000.
 EMULATOR ONLY: the model is the same reading of NXP's manual as the driver.
 """
 import os, re, select, socket, subprocess, sys, time
@@ -681,6 +685,7 @@ class Fake:
         self.hport = int(m.group(1)) if m else None
         self.elf = os.environ["T41USB_ELF"]
         self.qemu = os.environ.get("T41USB_QEMU", "qemu-system-arm")
+        self.card = os.environ.get("T41USB_CARD") or None     # a FAT image: the card at /sd (QEMU's RAM disk)
         self.socks = {}
         self.uart_echo = False           # sysbus.uart0 TtyEcho
         self.listen = {}
@@ -722,6 +727,7 @@ class Fake:
         self.qmon = os.path.join(os.path.dirname(os.path.abspath(self.elf)), "qemu-monitor.%d.sock" % os.getpid())
         self.proc = subprocess.Popen(["setpriv", "--pdeathsig", "TERM", self.qemu, "-M", "mps2-an500", "-nographic", "-monitor", "unix:%s,server=on,wait=off" % self.qmon, "-no-reboot",
                                       "-serial", "tcp:127.0.0.1:%d" % cport, "-serial", "tcp:127.0.0.1:%d" % lport,
+                                      ] + (["-device", "loader,file=%s,addr=0x20200000" % self.card] if self.card else []) + [
                                       "-kernel", self.elf], stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stdout)
 
     def command(self, line):
@@ -766,6 +772,8 @@ class Fake:
                 h.tty_echo_stall = int(w[3]) / 1000.0 if len(w) >= 4 else 0.0
             elif c == "QemuRegs":
                 out = '"%s"' % self.qemu_regs().replace("\n", " ; ")
+            elif c == "CardSave" and len(w) >= 3:
+                out = '"%s"' % self.card_save(w[2])
             elif c == "HostPending":
                 out = str(len(h.hostOut) + sum(1 for x in h.out_busy if x is not None))
             elif c == "HoldIn" and len(w) >= 3:
@@ -919,6 +927,36 @@ class Fake:
                 self.proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+
+    def qemu_monitor(self, line, until=b"(qemu) ", wait=10):
+        """One line to QEMU's monitor; what it answered."""
+        m = socket.socket(socket.AF_UNIX)
+        m.settimeout(wait)
+        m.connect(self.qmon)
+        got = b""
+        end = time.monotonic() + wait
+        while time.monotonic() < end and until not in got:      # its banner and first prompt
+            got += m.recv(65536)
+        m.sendall(line.encode() + b"\n")
+        got = b""
+        while time.monotonic() < end and got.count(until) < 1:
+            try:
+                got += m.recv(65536)
+            except socket.timeout:
+                break
+        m.close()
+        return got.decode("latin1")
+
+    def card_save(self, path):
+        """The card as the device left it (T41USB_CARD's size from 0x20200000),
+        written to PATH: what a PC would find on it (QEMU's pmemsave)."""
+        if not self.card:
+            return "no card"
+        try:
+            self.qemu_monitor("pmemsave 0x20200000 %d \"%s\"" % (os.path.getsize(self.card), os.path.abspath(path)))
+            return "saved %d" % os.path.getsize(path)
+        except OSError as ex:
+            return "no QEMU monitor: %s" % ex
 
     def qemu_regs(self):
         """QEMU's 'info registers' (where the processor is: for a run that hung)."""

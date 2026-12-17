@@ -32,8 +32,11 @@ runs are in docs/usb.md.
   * `usb set serial 9p`: 9P over the second ACM line with exportfs on it
     (tools/hm9p.py's client through the model);
   * refusals (an unknown function, too many endpoints); `usb boot` with an
-    /etc/usb.conf; back to `usb set serial`: the device of before, the
-    programs ended.
+    /etc/usb.conf;
+  * mtp /sd: MTP onto the card (T41USB_CARD, tests/imxrt/usbsys.sh): a file
+    from the PC made there, names in UTF-8 and of 200 characters, a folder,
+    read back, the card read on the PC (mtools, fsck.fat), all deleted;
+  * back to `usb set serial`: the device of before, the programs ended.
 Exit status 0 when all passed; 77 when there is no Renode.
 """
 import os, re, socket, struct, subprocess, sys, time
@@ -330,6 +333,47 @@ def mtp_pstr(s):
         return b"\0"
     u = (s + "\0").encode("utf-16-le", "surrogatepass")     # (a character beyond U+FFFF is two units)
     return bytes([len(u) // 2]) + u
+
+
+# ---- the card (mtp /sd) ----
+def fat_entries(img, cluster=None):
+    """A folder of a FAT32 image (the root, or the one at `cluster`): its
+    8.3 entries, each {sfn, clu, long}: long the name its long-name slots
+    give (checksums checked), decoded from UTF-16 here (as
+    tests/sd/utf8_card.py reads them), or its 8.3 name."""
+    d = open(img, "rb").read()
+    spc, rsvd, nfats = d[13], struct.unpack_from("<H", d, 14)[0], d[16]
+    spf, root = struct.unpack_from("<I", d, 36)[0], struct.unpack_from("<I", d, 44)[0]
+    fat, data = rsvd * 512, (rsvd + nfats * spf) * 512
+    c, out, run = cluster or root, [], []
+    while 2 <= c < 0x0FFFFFF8:
+        base = data + (c - 2) * spc * 512
+        for i in range(spc * 16):
+            e = d[base + 32 * i:base + 32 * i + 32]
+            if e[0] == 0:
+                return out
+            if e[0] == 0xE5:
+                run = []
+            elif e[11] == 0x0F:
+                run.append(e)
+            elif not e[11] & 8:
+                ck = 0
+                for b in e[:11]:
+                    ck = (((ck & 1) << 7) + (ck >> 1) + b) & 0xFF
+                long = None
+                if run and all(x[13] == ck for x in run):
+                    u = b"".join(x[1:11] + x[14:26] + x[28:32] for x in reversed(run))
+                    u = [struct.unpack_from("<H", u, 2 * k)[0] for k in range(len(u) // 2)]
+                    u = u[:u.index(0)] if 0 in u else [x for x in u if x != 0xFFFF]
+                    long = b"".join(struct.pack("<H", x) for x in u).decode("utf-16-le", "surrogatepass")
+                if long is None:            # 8.3 alone: its case flags (lower-case base 0x08, extension 0x10)
+                    b_, x_ = e[:8].decode("latin1").rstrip(), e[8:11].decode("latin1").rstrip()
+                    long = (b_.lower() if e[12] & 8 else b_) + ("." + (x_.lower() if e[12] & 16 else x_) if x_ else "")
+                if e[0] != 0x2E:
+                    out.append({"sfn": e[:11], "clu": struct.unpack_from("<H", e, 20)[0] << 16 | struct.unpack_from("<H", e, 26)[0], "long": long})
+                run = []
+        c = struct.unpack_from("<I", d, fat + 4 * c)[0] & 0x0FFFFFFF
+    return out
 
 
 # ---- Ethernet in NTBs ----
@@ -838,6 +882,117 @@ try:
     t2 = uart.sh("cat /dev/usb/ctl ; ps")
     check(ok and t2 is not None and "functions serial net\n" in t2 and "netd" not in t2 and "exportfs" not in t2,
           "usb boot: /etc/usb.conf's functions set ('serial net'), 'net none' starts no netd, exportfs ended with the 9p function")
+    uart.sh("rm /etc/usb.conf")
+    # ---- mtp /sd: MTP onto the card (2026-12-17) ----
+    # The card (tests/imxrt/usbsys.sh: FAT32, 2 MB, clusters of 512 bytes,
+    # /music/Café – Ünïcödé.txt made on the PC by mtools) at /sd, `mtp /sd`
+    # in /etc/usb.conf.  The PC makes a file across several clusters, one
+    # with accents, CJK and an emoji in its name (a surrogate pair in MTP),
+    # one of 200 characters, one of 70 CJK characters (214 bytes of UTF-8,
+    # in a folder of its own); reads them back whole and in part; the card
+    # as the device left it (CardSave) is read on the PC by mtools: the same
+    # names and bytes, and fsck.fat finds nothing; then deletes them all.
+    # (mtpd opened files read-write until 2026-12-17, which FAT refuses:
+    # `mtp /sd` took no file from a PC, and no test had a card to find it.)
+    uart.sh("echo 'mtp /sd' > /etc/usb.conf")
+    n0 = opens()
+    t = uart.sh("usb set serial mtp", 90)
+    ok = t is not None and "usb: mtp: started /bin/mtpd" in t and enumerated_again(n0)
+    cfg = bytes.fromhex(cmd("sysbus.usbd ConfigDesc").split()[-1].strip('"'))
+    ifs, iads = interfaces(cfg)
+    _, min_, mout = bulk_eps(ifs, 6)
+    M = Host(min_, mout)
+    _, code, _ = mtp(M, 0x1002, (1,))
+    si, code2, _ = mtp(M, 0x1005, (0x10001,))
+    desc = mtp_str(si, 26)[0] if si else ""
+    check(ok and code == 0x2001 and code2 == 0x2001 and desc == "sd", "mtp /sd: usb set serial mtp with 'mtp /sd' in /etc/usb.conf: mtpd started, a session, the storage is named sd (%r)" % desc)
+
+    def listing(parent):
+        hd, c, _ = mtp(M, 0x1007, (0x10001, 0, parent))
+        got = {}
+        for hnd in (list(struct.unpack_from("<%dI" % struct.unpack_from("<I", hd)[0], hd, 4)) if hd and c == 0x2001 else []):
+            oi, c2, _ = mtp(M, 0x1008, (hnd,))
+            if c2 == 0x2001:
+                got[mtp_str(oi, 52)[0]] = (hnd, struct.unpack_from("<I", oi, 8)[0], struct.unpack_from("<H", oi, 4)[0])
+        return got
+    top = listing(0xFFFFFFFF)
+    mus = listing(top["music"][0]) if "music" in top else {}
+    pcn = "Café – Ünïcödé.txt"
+    data, code, _ = mtp(M, 0x1009, (mus.get(pcn, (0,))[0],))
+    check("music" in top and top["music"][2] == 0x3001 and pcn in mus and code == 0x2001 and data == b"made on the PC\n",
+          "mtp /sd: the card's folder and the file a PC made there (mtools, UTF-8): listed by its name, copied whole (%r %r)" % (sorted(top), sorted(mus)))
+    big = bytes((i * 7 + i // 256) & 255 for i in range(3000))           # six clusters
+    c1, c2, bh = send_obj(0xFFFFFFFF, "frompc.bin", big)
+    data, c3, _ = mtp(M, 0x1009, (bh,))
+    part_, c4, prm = mtp(M, 0x101B, (bh, 1000, 1100))
+    t = uart.sh("wc -c /sd/frompc.bin")
+    check(c1 == 0x2001 and c2 == 0x2001 and c3 == 0x2001 and data == big and c4 == 0x2001 and part_ == big[1000:2100] and t is not None and re.search(r"^\s*3000\s", t, re.M) is not None,
+          "mtp /sd: a file of 3000 bytes (six clusters) from the PC: made on the card, copied back whole and 1100 bytes from 1000 (GetPartialObject) the same (0x%04x 0x%04x 0x%04x 0x%04x)" % (c1 or 0, c2 or 0, c3 or 0, c4 or 0))
+    uni = "Café – Ünïcödé 日本 \U0001F600.mp3"
+    c1, c2, uh = send_obj(top.get("music", (0,))[0], uni, b"uni on the card\n")
+    oi, c3, _ = mtp(M, 0x1008, (uh,))
+    t = utf(uart.sh("ls /sd/music ; cat '/sd/music/" + uni + "'"))
+    check(c1 == 0x2001 and c2 == 0x2001 and c3 == 0x2001 and mtp_str(oi, 52)[0] == uni and ("\n" + uni + "\n") in t and "\nuni on the card\n" in t,
+          "mtp /sd: a name with accents, a dash, CJK and an emoji (a surrogate pair) from the PC into /sd/music: made in UTF-8 on the card, its ObjectInfo gives it back (0x%04x 0x%04x)" % (c1 or 0, c2 or 0))
+    l200 = "A long name " + "x" * 184 + ".txt"
+    c1, c2, lh = send_obj(0xFFFFFFFF, l200, b"two hundred\n")
+    c3, _, dh = send_obj(0xFFFFFFFF, "日本", fmt=0x3001)
+    l70 = "日" * 70 + ".txt"
+    c4, c5, ch = send_obj(dh, l70, b"cjk on the card\n")
+    t = utf(uart.sh("ls /sd ; cat '/sd/" + l200 + "' ; ls '/sd/日本' ; cat '/sd/日本/" + l70 + "'"))
+    again = listing(dh)
+    check(c1 == 0x2001 and c2 == 0x2001 and c3 == 0x2001 and c4 == 0x2001 and c5 == 0x2001 and ("\n" + l200 + "\n") in t and "\ntwo hundred\n" in t
+          and ("\n" + l70 + "\n") in t and "\ncjk on the card\n" in t and list(again) == [l70],
+          "mtp /sd: a name of 200 characters, a folder named in CJK and in it 70 CJK characters (214 bytes of UTF-8): made whole, read on the device, listed again (0x%04x 0x%04x 0x%04x 0x%04x)" % (c1 or 0, c2 or 0, c3 or 0, c4 or 0))
+    # the card on the PC: what the device wrote, as mtools and fsck.fat read it
+    img = os.path.abspath(os.path.join(OUT, "card-after.img"))
+    sv = cmd("sysbus.usbd CardSave " + img)
+    env = dict(os.environ, LC_ALL="C.UTF-8", MTOOLS_SKIP_CHECK="1")
+
+    def mt(*a):
+        p = subprocess.run(list(a), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return p.returncode, p.stdout.decode("utf-8", "replace")
+    fk = "/usr/sbin/fsck.fat" if os.path.exists("/usr/sbin/fsck.fat") else "fsck.fat"
+    if os.path.exists(img):
+        # the names as the device wrote them in the folders' long-name slots
+        # (UTF-16, the emoji a surrogate pair: mtools shows such a pair as
+        # "__", so the names are read here), the bytes by mtools, the emoji's
+        # file by its 8.3 alias
+        r0 = fat_entries(img)
+        rm = fat_entries(img, next((e["clu"] for e in r0 if e["long"] == "music"), 0))
+        rj = fat_entries(img, next((e["clu"] for e in r0 if e["long"] == "\u65e5\u672c"), 0))
+        got = sorted(["/" + (e["long"] or "") for e in r0] + ["/music/" + (e["long"] or "") for e in rm] + ["/\u65e5\u672c/" + (e["long"] or "") for e in rj])
+        want = ["/frompc.bin", "/" + l200, "/music", "/\u65e5\u672c", "/music/" + pcn, "/music/" + uni, "/\u65e5\u672c/" + l70]
+        ua = [e["sfn"] for e in rm if e["long"] == uni]
+        alias = (ua[0][:8].decode("ascii", "replace").rstrip() + "." + ua[0][8:].decode("ascii", "replace").rstrip()) if ua else "?"
+        _, b1 = mt("mtype", "-i", img, "::/music/" + alias)
+        _, b2 = mt("mtype", "-i", img, "::/\u65e5\u672c/" + l70)
+        p = subprocess.run(["mcopy", "-i", img, "::/frompc.bin", "-"], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        ok = all(w in got for w in want) and b1 == "uni on the card\n" and b2 == "cjk on the card\n" and p.stdout == big
+        check(ok, "mtp /sd: the card on the PC: the five names exactly in its long-name slots (the emoji a surrogate pair), the files' bytes by mtools (%s; %r)" % (sv, [w for w in want if w not in got] or "all"))
+        c, o = mt(fk, "-n", img)
+        bad_ = [l for l in o.split("\n") if l.strip() and not l.startswith("fsck.fat") and not (l.startswith(img) and "clusters" in l)
+                and "Filesystem is FAT32 according to" not in l and "less than the required minimum" not in l and "This may lead to problems" not in l]
+        check(c == 0 and not bad_, "mtp /sd: fsck.fat -n on the card the device wrote: status 0, not a word (%r)" % bad_)
+    else:
+        check(False, "mtp /sd: the card could not be saved from the emulator (%s)" % sv)
+    codes = [mtp(M, 0x100B, (h_,))[1] for h_ in (bh, uh, lh, ch, dh)]
+    t = utf(uart.sh("ls /sd ; ls /sd/music"))
+    top2 = listing(0xFFFFFFFF)
+    check(codes == [0x2001] * 5 and t is not None and "frompc" not in t and uni not in t and l200 not in t and "日本" not in t and pcn in t
+          and sorted(top2) == sorted(top),
+          "mtp /sd: DeleteObject of the four files and the folder: gone from the card and from the PC's list, the PC's own file kept (%s; %s)" % (["0x%04x" % (c_ or 0) for c_ in codes], sorted(top2)))
+    img2 = os.path.abspath(os.path.join(OUT, "card-end.img"))
+    cmd("sysbus.usbd CardSave " + img2)
+    if os.path.exists(img2):
+        c, o = mt(fk, "-n", img2)
+        bad_ = [l for l in o.split("\n") if l.strip() and not l.startswith("fsck.fat") and not (l.startswith(img2) and "clusters" in l)
+                and "Filesystem is FAT32 according to" not in l and "less than the required minimum" not in l and "This may lead to problems" not in l]
+        d2 = sorted(e["long"] or "" for e in fat_entries(img2))
+        check(c == 0 and not bad_ and d2 == sorted(top),
+              "mtp /sd: after the deletes: the card's top folder as before (%s), fsck.fat -n finds nothing (%r)" % (" ".join(d2), bad_))
+    else:
+        check(False, "mtp /sd: the card could not be saved after the deletes")
     uart.sh("rm /etc/usb.conf")
     # ---- back to serial ----
     n0 = opens()
