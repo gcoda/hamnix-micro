@@ -16,6 +16,13 @@ name's beginning either (the shell cut a redirection's path at 255 bytes
 until then and made that file, status 0).  And grep takes a pattern of 240
 characters (it ran out of stack at 60).
 
+Names outside ASCII (2026-12-17), on the same three and the flash's norfs:
+the tools make names in UTF-8 (CJK, accents, an emoji), listed whole; 256
+bytes of them are refused; ls lists in byte order; a glob's '?' is one
+character, and a folder with a name of 200 bytes keeps its globs (they
+were refused past 127); Tab completes such names, never to half a
+character.
+
 Prints "[names] ok:" or "[names] FAIL:" per check; exit status 1 on a
 failure."""
 import os
@@ -42,6 +49,10 @@ def check(cond, msg):
 
 def lines(o):
     return [l for l in o.split("\n") if l and not l.startswith("hamsh$ ") and l != "0 0 0"]
+
+
+def utf(o):
+    return lines(o.encode("latin-1").decode("utf-8", "replace"))
 
 
 def name(tool, n):
@@ -105,6 +116,61 @@ def main():
                 r.sh("rm -r %s/%s* ; rm %s/mvsrc" % (d, nm[:12], d))
         check(not bad, "%s: names of 249, 256 and 300 bytes (a path of more than 255, or a name of more than 255): each tool ends with a status that is not 0 and says \"too long\"; nothing is made, no cut name either (%d of 15)%s"
               % (d, len(good), "" if not bad else ": " + "; ".join(bad)))
+    # Names outside ASCII (2026-12-17): the system's names are UTF-8 bytes,
+    # passed through as they are by the RAM file system, hmfs and norfs, and
+    # written as UTF-16 by the card's FAT.  On each: the five tools make a
+    # name with accents, CJK and an emoji, listed whole; a name of 256 bytes
+    # (128 é) is refused; ls lists in byte order (UTF-8's is the characters'
+    # order); a glob's '?' is one character; a name of 200 bytes leaves the
+    # folder's globs working
+    o = r.sh("mkflashfs -f", 120)
+    flash = "/n/flash" if "norfs" in o or "mounted at /n/flash" in o else None
+    uni = "\u65e5\u672c\u8a9e Caf\u00e9 \u00fcber \U0001F600 %s.txt"
+    for d, what, big in (("/tmp", "the RAM file system", 200), ("/sd", "the card's FAT", 200), ("/n/card", "the card's hmfs", 200), (flash, "the flash's norfs", 0)):
+        if d is None:
+            check(False, "no /n/flash after mkflashfs -f: %r" % o[-200:])
+            continue
+        r.sh("mkdir %s/u" % d)
+        u = d + "/u"
+        good, bad = [], []
+        for tool in TOOLS:
+            nm = uni % tool if big else "\u00e9t\u00e9 \U0001F600 %s" % tool
+            p = u + "/" + nm
+            o2 = utf(r.sh(command(tool, u, p) + " ; echo st=$status"))
+            ls = utf(r.sh("ls %s" % u))
+            if "st=0" in o2 and nm in ls:
+                good.append(tool)
+            else:
+                bad.append("%s: %r" % (tool, [l[-50:] for l in o2[-2:]]))
+            r.sh("rm -r '%s' ; rm %s/mvsrc" % (p, u))
+        o2 = utf(r.sh("echo x > %s/%s ; echo st=$status" % (u, "\u00e9" * 128)))
+        refused = "st=0" not in o2 and any("too long" in l for l in o2)
+        names = ["\u00e9t\u00e9", "zebra", "Zebra", "\u65e5\u672c", "caf\u00e9", "cafe", "\u00c9t\u00e9", "\U0001F600"]
+        r.sh(" ; ".join("echo %d > '%s/%s'" % (k, u, n) for k, n in enumerate(names) if d != "/sd" or n != "Zebra"))
+        if d == "/sd":
+            names.remove("Zebra")                   # (FAT ignores the case of ASCII letters: Zebra is zebra)
+        ls = [l for l in utf(r.sh("ls %s" % u)) if l in names]
+        g = utf(r.sh("echo %s/caf?  ; echo %s/?t? ; echo %s/*\u672c" % (u, u, u)))
+        okg = (len(g) >= 3 and sorted(g[0].split()) == sorted(["%s/cafe" % u, "%s/caf\u00e9" % u])
+               and sorted(g[1].split()) == sorted(["%s/\u00e9t\u00e9" % u, "%s/\u00c9t\u00e9" % u]) and g[2] == "%s/\u65e5\u672c" % u)
+        okl = True
+        if big:
+            r.sh("touch %s/%s" % (u, "\u65e5" * 66 + "xy"))          # 200 bytes
+            g2 = utf(r.sh("echo %s/z* ; echo st=$status" % u))
+            okl = g2[:2] == ["%s/zebra" % u, "st=0"]
+        check(not bad and refused and ls == sorted(names, key=lambda x: x.encode()) and okg and okl,
+              "%s (%s): names in UTF-8 (%s) made by cp, >, touch, mkdir and mv, listed whole; 128 \u00e9 (256 bytes) refused, \"too long\"; ls in byte order %r; '?' is one character (%r)%s%s"
+              % (d, what, "200 bytes with CJK, accents, an emoji" if big else "norfs's 63 bytes: accents and an emoji", ls, g[:3],
+                 "; a glob in a folder with a name of 200 bytes works" if big else "", "" if not bad else ": " + "; ".join(bad)))
+        r.sh("rm -r %s" % u)
+    # Tab completion of such names: the common part of two names that
+    # differ in an accent ends before that character, not inside it
+    r.sh("mkdir /tmp/tc ; touch /tmp/tc/caf\u00e9.txt /tmp/tc/caf\u00e8.txt /tmp/tc/\u65e5\u672c\u8a9e.txt")
+    o = utf(r.sh("echo /tmp/tc/caf\t"))
+    o2 = utf(r.sh("echo /tmp/tc/\u65e5\t"))
+    check("/tmp/tc/caf" in o and not [l for l in o if "\ufffd" in l] and "/tmp/tc/\u65e5\u672c\u8a9e.txt" in o2,
+          "Tab: café.txt and cafè.txt complete to \"caf\" (not caf and half an accent); 日 completes to 日本語.txt (%r %r)" % (o[-2:], o2[-1:]))
+    r.sh("rm -r /tmp/tc")
     pat = "abcdefghijklmnopqrstuvwxyz0123" * 8
     o = lines(r.sh("echo %s > /tmp/g ; echo %sx >> /tmp/g ; grep -c '^%s$' /tmp/g ; echo st=$status" % (pat, pat, pat)))
     check("1" in o and "st=0" in o, "grep with a pattern of 242 characters: one line matches, status 0 (a pattern of 60 ran grep out of its stack) (%r)" % [l[-60:] for l in o[-2:]])

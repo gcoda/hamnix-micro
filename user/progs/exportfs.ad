@@ -97,6 +97,7 @@ extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open(path: Ptr[uint8]) -> int32
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
 extern def sys_create(path: Ptr[uint8], flags: uint32, mode: uint32) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
 extern def sys_close(fd: int32) -> int32
 extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
 extern def sys_stat_p9(path: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64) -> int64
@@ -755,7 +756,16 @@ def t_create(w: Ptr[Work], size: uint32) -> int32:
         fd = sys_open(&w[0].tmp[0])
         f_dir[u] = 1
     else:
-        fd = sys_create(&w[0].tmp[0], 0, 0)
+        # opened as the create asks (2026-12-17; read and write until
+        # then, which the card's FAT refuses: a PC could make no file there)
+        m9: uint32 = cast[uint32](w[0].rx[13 + nl + 4]) & 3
+        if m9 == 2:
+            fd = sys_create(&w[0].tmp[0], 0, 0)
+        else:
+            fd = sys_open_write(&w[0].tmp[0])
+            if fd >= 0 and m9 != 1:
+                sys_close(fd)
+                fd = sys_open_mode(&w[0].tmp[0], 0)
         f_dir[u] = 0
     if fd < 0:
         return rerror_sys(w)

@@ -194,6 +194,32 @@ def main(argv):
             os.remove(j("tmp", "pcd", "h2"))
             os.rmdir(j("tmp", "pcd"))
             check(not [n for n in os.listdir(j("tmp")) if n.startswith("pc")], "rm and rmdir")
+            # names outside ASCII (2026-12-17): the device's names are bytes,
+            # UTF-8; the PC's are too, so they pass through 9P whole, in the
+            # RAM file system and on the card's FAT (UTF-16 there); a name
+            # that is not UTF-8 is kept as its bytes in /tmp and refused by
+            # the card, which cannot write it as UTF-16
+            uni = "Caf\u00e9 \u2013 \u65e5\u672c \U0001F600.txt"
+            okn = []
+            for d_ in ("tmp", "sd"):
+                with open(j(d_, uni), "w") as f:
+                    f.write("\u00fcber\n")
+                okn.append(uni in os.listdir(j(d_)) and open(j(d_, uni)).read() == "\u00fcber\n")
+                os.remove(j(d_, uni))
+                okn.append(uni not in os.listdir(j(d_)))
+            bmnt = os.fsencode(mnt)
+            with open(os.path.join(bmnt, b"tmp", b"bad\xff.bin"), "wb") as f:
+                f.write(b"x")
+            okb = b"bad\xff.bin" in os.listdir(os.path.join(bmnt, b"tmp")) and open(os.path.join(bmnt, b"tmp", b"bad\xff.bin"), "rb").read() == b"x"
+            os.remove(os.path.join(bmnt, b"tmp", b"bad\xff.bin"))
+            try:
+                open(os.path.join(bmnt, b"sd", b"bad\xff.bin"), "wb").close()
+                sdbad = "made"
+            except OSError as e:
+                sdbad = e.strerror
+            check(okn == [True] * 4 and okb and sdbad == "Invalid argument" and b"bad\xff.bin" not in os.listdir(os.path.join(bmnt, b"sd")),
+                  "a name with accents, CJK and an emoji written, listed, read and removed through the mount in /tmp and on the card (%r); a name that is not UTF-8 kept as its bytes in /tmp (%s), refused on the card (%s)"
+                  % (okn, okb, sdbad))
             errs = []
             for f_, a in ((open, (j("nonesuch"),)), (os.mkdir, (j("proc", "x"),)), (os.rename, (j("bin", "hello"), j("tmp", "moved")))):
                 try:

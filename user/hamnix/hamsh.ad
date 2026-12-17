@@ -11922,6 +11922,8 @@ def _dir_listing_done(off: uint64, n: int64):
 def _fnmatch(pat: Ptr[uint8], name: Ptr[uint8]) -> int32:
     # Minimal glob match: '*' (any run) and '?' (one char). No
     # bracket classes here — generous enough for *.ad and friends.
+    # A character is a UTF-8 character (2026-12-17: '?' took one byte, so
+    # "caf?.txt" did not find café.txt, and '*' could end inside one).
     pi: uint64 = 0
     ni: uint64 = 0
     star_p: int64 = -1
@@ -11932,12 +11934,19 @@ def _fnmatch(pat: Ptr[uint8], name: Ptr[uint8]) -> int32:
             star_p = cast[int64](pi)
             star_n = ni
             pi = pi + 1
-        elif pc == 63 or pc == name[ni]:      # '?' or literal match
+        elif pc == 63:                        # '?': one character, all its bytes
+            pi = pi + 1
+            ni = ni + 1
+            while (name[ni] & 0xC0) == 0x80:
+                ni = ni + 1
+        elif pc == name[ni]:                  # literal match
             pi = pi + 1
             ni = ni + 1
         elif star_p >= 0:
             pi = cast[uint64](star_p) + 1
             star_n = star_n + 1
+            while (name[star_n] & 0xC0) == 0x80:
+                star_n = star_n + 1
             ni = star_n
         else:
             return 0
@@ -12009,13 +12018,15 @@ def _glob_try(pattern: Ptr[uint8]) -> int32:
         elen: uint64 = p - es
         if p < cast[uint64](nlist):
             p = p + 1
-        # NUL-terminate the entry name in a temp
-        ent: Array[128, uint8]
-        if elen + 1 >= 128:
+        # NUL-terminate the entry name in a temp (a name's 255 bytes:
+        # 127 until 2026-12-17, and a folder holding one name of 43 CJK
+        # characters refused every glob in it)
+        ent: Array[256, uint8]
+        if elen + 1 >= 256:
             # A name too long for the scratch would be TRUNCATED, and a
             # truncated name is a DIFFERENT path — `rm` would then delete
             # the wrong file or silently skip it. Refuse the whole glob.
-            rt_raise("glob: directory entry name too long (>127 bytes) — command NOT run")
+            rt_raise("glob: directory entry name too long (>255 bytes) — command NOT run")
             return 0
         ec: uint64 = 0
         while ec < elen:

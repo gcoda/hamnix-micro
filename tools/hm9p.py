@@ -350,7 +350,7 @@ class Client:
 
     def walk(self, path):
         """A new fid for `path`; returns (fid, qid type of the last element)."""
-        names = [n.encode() for n in path.split("/") if n]
+        names = [n.encode("utf-8", "surrogateescape") for n in path.split("/") if n]
         fid = self.nextfid
         self.nextfid += 1
         r = self._rpc(TWALK, struct.pack("<IIH", 0, fid, len(names)) + b"".join(_s(n) for n in names))
@@ -391,7 +391,10 @@ class Client:
         """One stat record (after its size[2]) as a dict."""
         typ, dev, qt, qv, qp, mode, atime, mtime, length = struct.unpack_from("<HIBIQIIIQ", b, 0)
         nl, = struct.unpack_from("<H", b, 39)
-        return {"name": b[41:41 + nl].decode("utf-8", "replace"), "mode": mode, "length": length,
+        # a name is the device's bytes (UTF-8); one that is not UTF-8 keeps
+        # them (surrogateescape), so that it can be walked to and given
+        # back to the PC's file system (tools/hmfuse.py) as it is
+        return {"name": b[41:41 + nl].decode("utf-8", "surrogateescape"), "mode": mode, "length": length,
                 "qtype": qt, "qpath": qp, "dir": bool(mode & DMDIR)}
 
     def ls(self, path):
@@ -422,7 +425,7 @@ class Client:
                 raise
             d, _, name = path.rstrip("/").rpartition("/")
             fid, _ = self.walk(d)
-            unit = self._io(self._rpc(TCREATE, struct.pack("<I", fid) + _s(name.encode()) + struct.pack("<IB", 0o644, 1)))
+            unit = self._io(self._rpc(TCREATE, struct.pack("<I", fid) + _s(name.encode("utf-8", "surrogateescape")) + struct.pack("<IB", 0o644, 1)))
         try:
             off = 0
             while off < len(data):
@@ -439,7 +442,7 @@ class Client:
         d, _, name = path.rstrip("/").rpartition("/")
         fid, _ = self.walk(d)
         try:
-            self._rpc(TCREATE, struct.pack("<I", fid) + _s(name.encode()) + struct.pack("<IB", DMDIR | 0o755, 0))
+            self._rpc(TCREATE, struct.pack("<I", fid) + _s(name.encode("utf-8", "surrogateescape")) + struct.pack("<IB", DMDIR | 0o755, 0))
         finally:
             self.clunk(fid)
 
@@ -542,7 +545,8 @@ def run_commands(c, words, out=sys.stdout):
         op, args = cmd[0], cmd[1:]
         if op == "ls":
             for e in c.ls(args[0] if args else "/"):
-                out.write("%s %8d %s\n" % ("d" if e["dir"] else "-", e["length"], e["name"]))
+                shown = e["name"].encode("utf-8", "surrogateescape").decode("utf-8", "replace")   # (a byte that is not UTF-8: U+FFFD)
+                out.write("%s %8d %s\n" % ("d" if e["dir"] else "-", e["length"], shown))
         elif op == "cat":
             out.write(c.read(args[0]).decode("utf-8", "replace"))
         elif op == "write":

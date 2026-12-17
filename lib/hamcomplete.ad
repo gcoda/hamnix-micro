@@ -23,12 +23,21 @@
 # on-device path and the host unit test share ONE implementation.
 
 # Longest common prefix length of two byte spans. Never reads past either
-# span's length; stops at the first differing byte.
+# span's length; stops at the first differing byte, and goes back to the
+# start of the UTF-8 character that byte is in (2026-12-17: "café" and
+# "cafè" have "caf" in common, not "caf" and half an accent, which Tab
+# then typed).
 def hc_common_prefix_len(a: Ptr[uint8], alen: uint64,
                          b: Ptr[uint8], blen: uint64) -> uint64:
     k: uint64 = 0
     while k < alen and k < blen and a[k] == b[k]:
         k = k + 1
+    if k < alen:
+        while k > 0 and (a[k] & 0xC0) == 0x80:
+            k = k - 1
+    elif k < blen:
+        while k > 0 and (b[k] & 0xC0) == 0x80:
+            k = k - 1
     return k
 
 

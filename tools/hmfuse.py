@@ -99,7 +99,8 @@ def errno_of(e):
                       (("read-only", "forbids"), errno.EROFS), (("permission", "not allowed", "refused"), errno.EACCES),
                       (("is a directory",), errno.EISDIR), (("not a directory",), errno.ENOTDIR),
                       (("not empty",), errno.ENOTEMPTY), (("busy", "in use"), errno.EBUSY),
-                      (("no space", "full", "no memory"), errno.ENOSPC), (("interrupted",), errno.EINTR)):
+                      (("no space", "full", "no memory"), errno.ENOSPC), (("interrupted",), errno.EINTR),
+                      (("too long",), errno.ENAMETOOLONG), (("not a name",), errno.EINVAL)):
         if any(w in m for w in words):
             return no
     return errno.EIO
