@@ -96,7 +96,10 @@ loads the two files there at the start and writes them back (QEMU's
 monitor, `pmemsave`; first to a new file, then renamed) when the system
 ends, however it ends, and every 30 seconds while it runs. If
 `tools/hamnix` is killed outright (SIGKILL, a power cut) what was written
-in the last 30 seconds is lost, as on a card pulled out too early. One
+in the last 30 seconds is lost, as on a card pulled out too early; its QEMU
+and `tools/hm9pd.py` end with it (they are started through `setpriv
+--pdeathsig TERM` when the PC has `setpriv`, util-linux: since 2026-12-17,
+`tests/leash_test.py`; before, both stayed). One
 system at a time uses a data directory (a lock file); `--data DIR` starts a
 second one beside it. `--reset` with `--data DIR` starts from a new card
 and chip.

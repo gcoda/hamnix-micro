@@ -121,6 +121,7 @@ start(); tests/9p/host_test.py uses it.
 import base64
 import os
 import select
+import shutil
 import struct
 import subprocess
 import sys
@@ -137,6 +138,17 @@ ENDED = b"the console is a console again"
 
 class P9Error(Exception):
     pass
+
+
+def leash(argv):
+    """argv started through `setpriv --pdeathsig TERM` when this PC has
+    setpriv (util-linux): the kernel sends the program SIGTERM when the
+    process that started it ends, however it ends (SIGKILL too), so nothing
+    this tool starts outlives it.  Without setpriv (not Linux), or when the
+    program is not there (its own error is then the one said), argv as it is."""
+    if shutil.which("setpriv") and shutil.which(argv[0]):
+        return ["setpriv", "--pdeathsig", "TERM"] + list(argv)
+    return list(argv)
 
 
 class Transport:
@@ -182,7 +194,7 @@ class Transport:
 
     @classmethod
     def command(cls, argv, stderr=subprocess.DEVNULL):
-        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        p = subprocess.Popen(leash(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=stderr, bufsize=0)
         return cls(p.stdout.fileno(), p.stdin.fileno(), p)
 
@@ -261,7 +273,7 @@ def _s(b):
 def sshsig(key, msg):
     """An OpenSSH signature (the binary SSHSIG blob) of msg with key, made by
     ssh-keygen -Y sign: a key file, or a .pub whose key is in ssh-agent."""
-    p = subprocess.run(["ssh-keygen", "-Y", "sign", "-f", key, "-n", AUTH_NS, "-q"],
+    p = subprocess.run(leash(["ssh-keygen", "-Y", "sign", "-f", key, "-n", AUTH_NS, "-q"]),
                        input=msg, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if p.returncode != 0:
         raise P9Error("ssh-keygen -Y sign: " + p.stderr.decode("utf-8", "replace").strip())

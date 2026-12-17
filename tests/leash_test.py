@@ -21,6 +21,10 @@ Checked here:
   * the same bash driver with the leash taken out: its QEMU is still there
     after the driver is killed (the check above can fail; that QEMU is then
     ended by this test, by its PID)
+  * the user tools tools/hamnix and tools/hm9p.py (since 2026-12-17): every
+    program they start goes through their leash() (setpriv when the PC has
+    it), and tools/hamnix killed with SIGKILL takes its QEMU and its
+    hm9pd.py with it
 """
 import os
 import re
@@ -76,6 +80,83 @@ def lint():
         ok("every one of the %d places in tests/ that starts an emulator starts it with `%s`" % (n, LEASH))
     else:
         bad("emulators started without `%s` (%d places found): %s" % (LEASH, n, " ".join(missing) or "too few places found"))
+
+
+# ---- the user tools too (2026-12-17) -----------------------------------
+TOOLS = ("tools/hamnix", "tools/hm9p.py")
+
+
+def lint_tools():
+    """tools/hamnix (QEMU, hm9pd.py) and tools/hm9p.py (--cmd, ssh,
+    ssh-keygen): every program they start goes through their leash()."""
+    missing, n = [], 0
+    for t in TOOLS:
+        for i, line in enumerate(open(os.path.join(ROOT, t)), 1):
+            if re.search(r"subprocess\.(Popen|run|call|check_call|check_output)\(|os\.(exec|spawn|system|popen)", line):
+                n += 1
+                if not re.search(r"\(leash\(", line):
+                    missing.append("%s:%d" % (t, i))
+    if n >= 4 and not missing:
+        ok("every one of the %d places in %s that starts a program starts it through leash() (`%s`)" % (n, " and ".join(TOOLS), LEASH))
+    else:
+        bad("programs started by the tools without leash() (%d places found): %s" % (n, " ".join(missing) or "too few places found"))
+
+
+def procs(mark, name):
+    """PIDs of the processes whose command line has `name` in its first two words and names `mark`."""
+    out = []
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            a = open("/proc/%s/cmdline" % d, "rb").read().split(b"\0")
+        except OSError:
+            continue
+        if any(name.encode() in x for x in a[:3]) and any(mark.encode() in x for x in a):
+            out.append(int(d))
+    return out
+
+
+def hamnix_killed(b, w):
+    """tools/hamnix (QEMU and tools/hm9pd.py serving /n/host) killed with
+    SIGKILL: both of them gone within 5 s."""
+    env = dict(os.environ, XDG_RUNTIME_DIR=w)          # its run directory (QEMU's sockets) under w: the mark
+    host = os.path.join(w, "host")
+    os.makedirs(host, exist_ok=True)
+    r, wfd = os.pipe()                                  # its input: open, nothing typed
+    drv = subprocess.Popen([sys.executable, "-I", os.path.join(ROOT, "tools/hamnix"), "--image", os.path.join(b, "hmicro.elf"),
+                            "--data", os.path.join(w, "data"), "--host", host, "--no-net", "--no-clock"],
+                           cwd=w, env=env, stdin=r, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    os.close(r)
+    t0 = time.monotonic()
+    q, s = [], []
+    while time.monotonic() - t0 < 60 and not (q and s) and drv.poll() is None:
+        time.sleep(0.1)
+        q, s = qemus(w), procs(w, "hm9pd.py")
+    if not (q and s):
+        drv.kill()
+        drv.wait()
+        os.close(wfd)
+        bad("tools/hamnix: its QEMU and hm9pd.py never both started (%s, %s)" % (q, s))
+        return
+    time.sleep(1)
+    drv.send_signal(signal.SIGKILL)
+    drv.wait()
+    t0 = time.monotonic()
+    left = q + s
+    while time.monotonic() - t0 < 5 and left:
+        time.sleep(0.1)
+        left = [p for p in left if p in qemus(w) + procs(w, "hm9pd.py")]
+    os.close(wfd)
+    if left:
+        bad("tools/hamnix killed (SIGKILL): %s still running 5 s later" % left)
+    else:
+        ok("tools/hamnix killed (SIGKILL): its QEMU (pid %s) and hm9pd.py (pid %s) ended %.1f s later" % (q[0], s[0], time.monotonic() - t0))
+    for p in left:
+        try:
+            os.kill(p, signal.SIGKILL)  # this test's own, by its PID
+        except OSError:
+            pass
 
 
 # ---- a killed driver takes its QEMU with it -----------------------------
@@ -135,6 +216,7 @@ def run_and_kill(argv, mark, cwd, what, leashed=True):
 def main(argv):
     b = os.path.abspath(argv[0] if argv else os.path.join(ROOT, "build"))
     lint()
+    lint_tools()
     w = tempfile.mkdtemp(prefix="leash-", dir=b)
     try:
         # the Python driver: drive.py, the shell on a pipe, a session that waits
@@ -155,8 +237,10 @@ def main(argv):
             with open(os.path.join(w, "tests/flash/run.sh"), "w") as f:
                 f.write(src.replace(LEASH + " ", ""))
             run_and_kill(["bash", os.path.join(w, "tests/flash/run.sh"), w], w, ROOT, "tests/flash/run.sh (bash)", leashed=False)
+        # the user tool that starts QEMU and a 9P server
+        hamnix_killed(b, w)
     finally:
-        for p in qemus(w):
+        for p in qemus(w) + procs(w, "hm9pd.py"):
             try:
                 os.kill(p, signal.SIGKILL)
             except OSError:

@@ -104,6 +104,17 @@ listen tcp 564 raw /bin/exportfs -a -r /
 """
 
 
+def leash(argv):
+    """argv started through `setpriv --pdeathsig TERM` when this PC has
+    setpriv (util-linux): the kernel sends the program SIGTERM when the
+    process that started it ends, however it ends (SIGKILL too), so nothing
+    this tool starts outlives it.  Without setpriv (not Linux), or when the
+    program is not there (its own error is then the one said), argv as it is."""
+    if shutil.which("setpriv") and shutil.which(argv[0]):
+        return ["setpriv", "--pdeathsig", "TERM"] + list(argv)
+    return list(argv)
+
+
 def say(s):
     sys.stderr.write("hamnix: " + s + "\n")
     sys.stderr.flush()
@@ -349,7 +360,7 @@ def main(argv):
 
     tty = os.isatty(0)
     qerr = open(os.path.join(run, "qemu.err"), "w+b")
-    q = subprocess.Popen(argv_q, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=qerr, bufsize=0)
+    q = subprocess.Popen(leash(argv_q), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=qerr, bufsize=0)
     srv = None
     qmp = None
     saved = None
@@ -387,7 +398,7 @@ def main(argv):
             a = [sys.executable, "-I", os.path.join(TOOLS, "hm9pd.py"), "--unix", esock, os.path.abspath(host)]
             if ro:
                 a.insert(3, "--read-only")
-            srv = subprocess.Popen(a, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            srv = subprocess.Popen(leash(a), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if made:
             say("first start with %s: made %s" % (d, " and ".join(made)))
         say("Hamnix Micro on QEMU %s; /sd and /n/flash are kept in %s%s%s; Ctrl-] leaves"

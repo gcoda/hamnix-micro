@@ -3006,7 +3006,14 @@ were found, some two days old, after test loops had been stopped).
 `tests/leash_test.py`, part 2 of `make test`, checks that no place lacks
 it, kills a Python driver (`drive.py`) and a bash one (`tests/flash/run.sh`)
 with SIGKILL while their QEMU runs and wants the QEMU gone within 5 s, and
-shows that without the leash it stays.
+shows that without the leash it stays. The user tools have it too (since
+2026-12-17; on this PC only): `tools/hamnix` starts its QEMU and
+`tools/hm9pd.py`, and `tools/hm9p.py` its `--cmd` program, `ssh` and
+`ssh-keygen`, through a `leash()` of their own (`setpriv` when the PC has
+it and the program is there; otherwise as before), so a `tools/hamnix`
+killed with SIGKILL no longer leaves a QEMU and a 9P server behind; the
+test checks that every start in the two goes through it and kills a
+`tools/hamnix` (both gone within 5 s; without the leash both stay).
 
 **`make test-m4`** (`tests/m4/run_all.sh`) checks that the build really
 is Cortex-M4F code and then runs parts 5, 8, 9 and 10 again.
