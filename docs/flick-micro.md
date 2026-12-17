@@ -1114,6 +1114,13 @@ in the emulator: the card pulled out while Files or Music is open.
 
 ## 7. Testing in the emulator
 
+The pictures in this document are frames the kit tests save (what the
+emulated panel showed at that step). `tests/imxrt/docimg.sh` copies them
+into `docs/img` after `make test-teensy` (or `kitsys.sh` and `kitphone.sh`)
+and lists which frame each picture is; until 2026-12-16 they were copied by
+hand, and many were older than the toolbar, the status bar and the lists
+(made again that day).
+
 `tests/imxrt/kitsys.sh` builds the whole system for QEMU's Cortex-M7 board
 with the Teensy's kernel heap and program arena, and the kit's three devices
 as models on the board's buses: the ST7796 (fed by the unchanged driver),
