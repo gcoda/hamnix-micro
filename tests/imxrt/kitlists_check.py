@@ -87,6 +87,12 @@ def main(fdir, font, shell):
     check(m is not None and m.groups() == ('22', '40', '301', '500', '504'),
           f'the card: 22 files in /sd/music (20 of them sound), 40 in /sd/many; the library 301 (300 books and a folder that is not one), 500 files in one book, 504 entries in /sd/fx ({m.groups() if m else None})')
 
+    # ---- play -i: the 100 marks (the tag has them shuffled), by their start
+    r = re.search(r'^li-playi\n((?:.*\n)*?)li-playi-end$', txt, re.M)
+    got = re.findall(r'^  chapter (\d+):(\d\d)\.(\d) ?(.*)$', r.group(1) if r else '', re.M)
+    want = [(str(i * 400 // 60000), '%02d' % (i * 400 // 1000 % 60), str(i * 4 % 10), '' if i + 1 in (50, 51) else 'Mark %03d' % (i + 1)) for i in range(100)]
+    check(got == want, f'play -i: all 100 chapter marks of Marks.mp3, by their start, their titles (it listed 32; {len(got)} lines, first {got[:2]}, last {got[-2:]})')
+
     # ---- Music
     f = need('li-music')
     if f:

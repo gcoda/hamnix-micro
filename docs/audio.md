@@ -210,7 +210,9 @@ decode.
   Not with a resampled WAV. For speech (audiobooks) it is the usual method;
   for music with strong transients it can smear them slightly.
 - `-i` prints the format, length and tags (ID3 title, artist, album, and
-  the chapters of CHAP frames) instead of playing; `-x` writes an MP3's
+  the chapters of CHAP frames: every one, by its start, then its place in
+  the tag, with its title's first 63 characters; until 2026-12-17 the
+  tag's first 32 and 31 characters, emulator only) instead of playing; `-x` writes an MP3's
   index and prints its number of frames.
 
 ### A.6 Tests (all in `make test-teensy`, no board)

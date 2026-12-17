@@ -42,7 +42,7 @@
 
 from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textn, op_textc, op_big, op_icon, op_clip, put_u, put_s, slen, sb_ell, sb_sc, sb_pressed, sb_btn
 from lib.flick.scroll import Scroll, sl_range, sl_show, sl_bar
-from lib.flick.media import md_claim, md_ctl, md_readctl, md_drained, md_reap, md_kill, md_play, md_probe, md_time, md_pr, md_dev, md_vol, md_sfound, md_srate, md_splayed, md_src, MD_BOOKS
+from lib.flick.media import md_claim, md_ctl, md_readctl, md_drained, md_reap, md_kill, md_play, md_probe, md_time, md_dev, md_vol, md_sfound, md_srate, md_splayed, md_src, MD_BOOKS
 from lib.mp3.probe import Mp3Chaps, mp3_chaps_open, mp3_chaps_next, mp3_chap_title
 
 extern def sys_open(path: Ptr[char]) -> int32
@@ -1238,17 +1238,19 @@ def bk_open(i: uint32):
         if p != cast[Ptr[uint8]](0):
             bk_fms = md_probe(p)
         bk_total = bk_fms
-        ch_n = 1
-        if md_pr.nchap > 1 or md_pr.chap_more != 0:
-            bk_marks = 1
-            ch_n = 0
-            fd: int32 = sys_open(cast[Ptr[char]](_bpath(cast[Ptr[uint8]](0))))
+        ch_n = 0                        # its chapter marks, when it has two or more
+        if p != cast[Ptr[uint8]](0):
+            fd: int32 = sys_open(cast[Ptr[char]](p))
             c: Mp3Chaps
             if fd >= 0 and mp3_chaps_open(fd, &c) == 0:
                 while mp3_chaps_next(fd, &c) != 0:
                     ch_n = ch_n + 1
             if fd >= 0:
                 sys_close(fd)
+        if ch_n > 1:
+            bk_marks = 1
+        else:
+            ch_n = 1
     cw.n = ch_n
     # the saved place
     bk_ch = pl[0]

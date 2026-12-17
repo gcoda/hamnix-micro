@@ -20,6 +20,9 @@ sh 'mkdir /sd/many; b = open("/sd/music/low-8bit.wav", "rb").read()[:1200]'
 sh 'for i in range(40): { f = open("/sd/many/Track " + ("%03d" % i) + ".wav", "wb") ; f.write(b) ; f.close() }'
 sh 'for i in range(12): { f = open("/sd/music/Extra " + ("%02d" % i) + ".wav", "wb") ; f.write(b) ; f.close() }'
 sh 'bind /sd/lib /sd/books; echo li-counts; ls /sd/music | wc -l; ls /sd/many | wc -l; ls /sd/books | wc -l; ls /sd/books/Many | wc -l; ls /sd/fx | wc -l'
+# play -i lists every chapter mark of the file with 100, by their start (it
+# listed the tag's first 32)
+sh 'echo li-playi; play -i /sd/books/Marks.mp3; echo li-playi-end'
 sh 'flick -d 0 -o 0 &'
 sh 'sleep 2'
 

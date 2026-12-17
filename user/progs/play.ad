@@ -20,7 +20,8 @@
 # the MP3, written the first time) and decoding from 10 frames before it
 # (the bit reservoir and the filter banks), the samples before MS dropped.
 # A start past the end plays nothing.  -i prints the format, the length
-# and the ID3 tags (chapters too) instead of playing; -x writes the index.
+# and the ID3 tags (every chapter mark too, by its start) instead of
+# playing; -x writes the index.
 #
 # -s PCT plays at PCT % of the speed (50..200), the pitch kept: WSOLA
 # (below), 20 ms segments; not with a file that is resampled.
@@ -52,7 +53,7 @@ extern def sys_open_write(path: Ptr[uint8]) -> int32
 extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
 
 from lib.mp3.minimp3 import Mp3Dec, Mp3Info, mp3dec_init, mp3dec_decode_frame
-from lib.mp3.probe import Mp3Probe, mp3_probe, MP3_CHTXT
+from lib.mp3.probe import Mp3Probe, mp3_probe, Mp3Chaps, mp3_chaps_open, mp3_chaps_next, mp3_chap_title
 from lib.mp3.seek import mp3_seek, mp3_index_path, mp3_index_build, mp3_index_frames
 
 OUT_RATE_MIN: uint32 = 8000
@@ -823,15 +824,61 @@ def mp3_info(path: Ptr[uint8]):
         ls(&pr.album[0])
         ls("\n")
     lflush(1)
-    c: uint32 = 0
-    while c < pr.nchap:
-        ls("  chapter ")
-        ms_line(cast[uint64](pr.chap_ms[c]))
-        ls(" ")
-        ls(&pr.chap_title[c * MP3_CHTXT])
-        ls("\n")
-        lflush(1)
-        c = c + 1
+    chapters()
+
+
+# The chapter marks (CHAP frames), by their start, as many as the tag has
+# (until 2026-12-17 the first 32 of the tag): passes over the tag's CHAP
+# frames, each keeping the CW that come next after the last one printed
+# (by start, then by place in the tag) and printing them.
+CW: uint32 = 32
+cw_ms: Array[32, uint32]
+cw_ord: Array[32, uint32]
+cw_at: Array[32, uint32]
+ch_title: Array[64, uint8]
+
+
+def chapters():
+    c: Mp3Chaps
+    lms: uint32 = 0                         # the last printed: start, place (0: none yet)
+    lord: uint32 = 0
+    while mp3_chaps_open(rd_fd, &c) == 0:
+        n: uint32 = 0
+        while mp3_chaps_next(rd_fd, &c) != 0:
+            if lord != 0 and (c.ms < lms or (c.ms == lms and c.ord <= lord)):
+                continue
+            i: uint32 = n                   # its place among those kept
+            while i > 0 and (cw_ms[i - 1] > c.ms or (cw_ms[i - 1] == c.ms and cw_ord[i - 1] > c.ord)):
+                i = i - 1
+            if i >= CW:
+                continue
+            k: uint32 = n
+            if k == CW:
+                k = CW - 1                  # the last kept falls out
+            while k > i:
+                cw_ms[k] = cw_ms[k - 1]
+                cw_ord[k] = cw_ord[k - 1]
+                cw_at[k] = cw_at[k - 1]
+                k = k - 1
+            cw_ms[i] = c.ms
+            cw_ord[i] = c.ord
+            cw_at[i] = c.at
+            if n < CW:
+                n = n + 1
+        i2: uint32 = 0
+        while i2 < n:
+            mp3_chap_title(rd_fd, &c, cw_at[i2], &ch_title[0], 64)
+            ls("  chapter ")
+            ms_line(cast[uint64](cw_ms[i2]))
+            ls(" ")
+            ls(&ch_title[0])
+            ls("\n")
+            lflush(1)
+            i2 = i2 + 1
+        if n < CW:
+            return
+        lms = cw_ms[n - 1]
+        lord = cw_ord[n - 1]
 
 
 def play_mp3(path: Ptr[uint8]) -> int32:

@@ -3170,7 +3170,8 @@ These follow from the design above; the README has the full list.
   number since 2026-12-17, each a window of its order read again from the
   card as it scrolls (sections 6c and 6d there; until then 12 books, 48
   files, 32 marks and 64 entries, and how many more there were was said;
-  emulator only).
+  emulator only). `play -i` lists every chapter mark of a file (the
+  tag's first 32 until 2026-12-17, without a word about the rest).
 * **A stat buffer too short for the record** gets the record's beginning,
   as much as it holds, and the call returns that many bytes; the first two
   bytes say the size of the whole record less themselves, as always. So

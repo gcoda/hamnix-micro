@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
 # Hamnix Micro -- what an MP3 file is, without decoding it: the ID3v2 tag
-# (title, artist, album, chapters), the first frame (rate, channels,
+# (title, artist, album; chapters one at a time, below), the first frame (rate, channels,
 # samples a frame, bitrate), a Xing/Info or VBRI header (the number of
 # frames: the length of a VBR file), the length.  Used by play and by
 # flick's apps (lib/flick/books.ad); a few KB of reads, no decoder state.
@@ -14,7 +14,7 @@
 # number of frames is known (a Xing/VBRI header, or an index file:
 # lib/mp3/seek.ad), else from the bitrate of the first frame (exact for
 # CBR).  ID3v2.3 and 2.4 text frames TIT2, TPE1, TALB and the chapter
-# frames CHAP (with their TIT2) are read, as ASCII: ISO-8859-1 and UTF-8
+# frames CHAP (with their TIT2: mp3_chaps_*) are read, as ASCII: ISO-8859-1 and UTF-8
 # bytes above 127 and UTF-16 characters above 255 become '?'.  An ID3v1 tag
 # at the end is not read (play stops at it).
 
@@ -24,8 +24,6 @@ extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
 
 MP3_TXT: uint32 = 48                 # bytes of a title/artist/album, NUL included
-MP3_CHAPS: uint32 = 32               # chapters kept from CHAP frames
-MP3_CHTXT: uint32 = 32               # bytes of a chapter's title
 
 
 class Mp3Probe:
@@ -43,10 +41,6 @@ class Mp3Probe:
     title: Array[48, uint8]
     artist: Array[48, uint8]
     album: Array[48, uint8]
-    nchap: uint32
-    chap_more: uint32                # CHAP frames beyond the MP3_CHAPS kept (who shows the chapters says so)
-    chap_ms: Array[32, uint32]
-    chap_title: Array[1024, uint8]   # MP3_CHAPS x MP3_CHTXT
 
 
 pb_buf: Array[4096, uint8]
@@ -123,9 +117,10 @@ def _id(p: Ptr[uint8], s: Ptr[uint8]) -> uint32:
     return cast[uint32](p[0] == s[0] and p[1] == s[1] and p[2] == s[2] and p[3] == s[3])
 
 
-# The frames of an ID3v2 tag in [a, b) of the file (a CHAP's sub-frames
-# too: chap >= 0 is the chapter they belong to).
-def _id3_frames(fd: int32, a: uint32, b: uint32, ver: uint32, p: Ptr[Mp3Probe], chap: int32):
+# The text frames TIT2, TPE1 and TALB of an ID3v2 tag in [a, b) of the file
+# (until 2026-12-17 its first 32 CHAP frames too, kept in Mp3Probe: play -i
+# showed no more; they are read one at a time now, mp3_chaps_*).
+def _id3_frames(fd: int32, a: uint32, b: uint32, ver: uint32, p: Ptr[Mp3Probe]):
     h: Array[10, uint8]
     pos: uint32 = a
     while pos + 10 <= b:
@@ -137,56 +132,18 @@ def _id3_frames(fd: int32, a: uint32, b: uint32, ver: uint32, p: Ptr[Mp3Probe], 
         if sz > b - pos - 10:
             return
         body: uint32 = pos + 10
-        if chap < 0 and _id(&h[0], "CHAP") != 0 and p[0].nchap < MP3_CHAPS:
-            # element id (a string), start ms, end ms, start, end offset, sub-frames
-            n: uint32 = sz
-            if n > 300:
-                n = 300
-            got: uint32 = _pread(fd, body, &pb_buf[0], n)
-            e: uint32 = 0
-            while e < got and pb_buf[e] != 0:
-                e = e + 1
-            if e + 17 <= got:
-                k: uint32 = p[0].nchap
-                p[0].chap_ms[k] = _be32(&pb_buf[e + 1])
-                p[0].chap_title[k * MP3_CHTXT] = 0
-                p[0].nchap = k + 1
-                _id3_frames(fd, body + e + 17, body + sz, ver, p, cast[int32](k))
-        elif chap < 0 and _id(&h[0], "CHAP") != 0:
-            p[0].chap_more = p[0].chap_more + 1
-        elif _id(&h[0], "TIT2") != 0 or (chap < 0 and (_id(&h[0], "TPE1") != 0 or _id(&h[0], "TALB") != 0)):
+        if _id(&h[0], "TIT2") != 0 or _id(&h[0], "TPE1") != 0 or _id(&h[0], "TALB") != 0:
             n2: uint32 = sz
             if n2 > 200:
                 n2 = 200
             got2: uint32 = _pread(fd, body, &pb_buf[0], n2)
-            if chap >= 0:
-                _text(&pb_buf[0], got2, &p[0].chap_title[cast[uint32](chap) * MP3_CHTXT], MP3_CHTXT)
-            elif h[1] == 73:                # TIT2
+            if h[1] == 73:                  # TIT2
                 _text(&pb_buf[0], got2, &p[0].title[0], MP3_TXT)
             elif h[1] == 80:                # TPE1
                 _text(&pb_buf[0], got2, &p[0].artist[0], MP3_TXT)
             else:
                 _text(&pb_buf[0], got2, &p[0].album[0], MP3_TXT)
         pos = body + sz
-
-
-# Sort the chapters by start time (the tag need not list them in order).
-def _chap_sort(p: Ptr[Mp3Probe]):
-    i: uint32 = 1
-    while i < p[0].nchap:
-        j: uint32 = i
-        while j > 0 and p[0].chap_ms[j - 1] > p[0].chap_ms[j]:
-            t: uint32 = p[0].chap_ms[j]
-            p[0].chap_ms[j] = p[0].chap_ms[j - 1]
-            p[0].chap_ms[j - 1] = t
-            k: uint32 = 0
-            while k < MP3_CHTXT:
-                c: uint8 = p[0].chap_title[j * MP3_CHTXT + k]
-                p[0].chap_title[j * MP3_CHTXT + k] = p[0].chap_title[(j - 1) * MP3_CHTXT + k]
-                p[0].chap_title[(j - 1) * MP3_CHTXT + k] = c
-                k = k + 1
-            j = j - 1
-        i = i + 1
 
 
 # The number of frames a Xing/Info or VBRI header in the frame at buf says
@@ -229,8 +186,6 @@ def mp3_probe(fd: int32, size: uint32, p: Ptr[Mp3Probe]) -> int32:
     p[0].title[0] = 0
     p[0].artist[0] = 0
     p[0].album[0] = 0
-    p[0].nchap = 0
-    p[0].chap_more = 0
     h: Array[10, uint8]
     if _pread(fd, 0, &h[0], 10) == 10 and h[0] == 73 and h[1] == 68 and h[2] == 51 and h[3] >= 3 and h[3] <= 4:
         tag: uint32 = _syncsafe(&h[6])
@@ -244,8 +199,7 @@ def mp3_probe(fd: int32, size: uint32, p: Ptr[Mp3Probe]) -> int32:
                     a = a + 4 + _be32(&h[0])
                 else:
                     a = a + _syncsafe(&h[0])
-        _id3_frames(fd, a, 10 + tag, cast[uint32](h[3]), p, -1)
-        _chap_sort(p)
+        _id3_frames(fd, a, 10 + tag, cast[uint32](h[3]), p)
         p[0].id3_end = end
     elif h[0] == 73 and h[1] == 68 and h[2] == 51:
         p[0].id3_end = 10 + _syncsafe(&h[6])    # ID3v2.2 or later: skipped, not read
@@ -320,8 +274,7 @@ def mp3_set_length(p: Ptr[Mp3Probe]):
 # ---- chapters one at a time (2026-12-17) ----------------------------------------
 # For a list of chapters of any length (flick's Audiobooks, which holds a
 # window of them): the CHAP frames of the ID3v2 tag in the order the tag
-# has them, read again whenever they are wanted, nothing kept.  mp3_probe
-# keeps the first MP3_CHAPS (play's list).
+# has them, read again whenever they are wanted, nothing kept (play -i too).
 class Mp3Chaps:
     pos: uint32                      # the next frame
     end: uint32                      # where the frames end
