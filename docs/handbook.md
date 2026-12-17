@@ -1573,7 +1573,13 @@ exFAT (cards of 64 GB and more as sold) and FAT16 are not read, and the
 kernel's log says which it found (`grep fat: /dev/kmesg`). Names are VFAT's: a long name (up to 255
 characters) has long-name slots before its 8.3 entry, a name is found by
 its long or its short name, ignoring case, and a name in mixed case is
-kept with long-name slots. (Until 2026-12-04 a name longer than 8.3 was cut
+kept with long-name slots. A name is looked for from the place of the
+name found last in that folder, round to it (since 2026-12-17, emulator
+only; four folders are remembered, all forgotten at any write to the
+card): a folder's names looked up in their order, as `ls -l`, flick's
+Files and Audiobooks and `mtpd` do, cost a sector or two each, where each
+read half the folder's sectors on the average before (opening a folder of
+504 entries in Files: 158 ms of the kit emulator's guest time, now 19). (Until 2026-12-04 a name longer than 8.3 was cut
 to 8.3 on the way in, so `try_else_finally.py` opened, wrote, created over
 or removed `try_else.py`, whose short name `TRY_ELSE.PY` it became; and a
 file made on the device with a long name got only that cut 8.3 entry.)

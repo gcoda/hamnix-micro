@@ -145,6 +145,7 @@ def fat_init(slot: int32) -> int32:
     if _fat_bufs() != 0:
         printk0("fat: no memory for the sector buffers\n")
         return -1
+    _lk_forget()
     rc: int32 = blk_read_sectors(slot, 0, 1, &fat_sector_buf[0])
     if rc != 0:
         printk0("fat: failed to read boot sector\n")
@@ -277,7 +278,7 @@ def _fat_fsinfo_flush():
         return
     _write_u32_le(cast[Ptr[uint8]](cast[uint64](&fat_sector_buf[0]) + 488), fat_free_count)
     _write_u32_le(cast[Ptr[uint8]](cast[uint64](&fat_sector_buf[0]) + 492), cast[uint32](fat_next_free))
-    blk_write_sectors(fat_blockdev_slot, fat_fsinfo_lba, 1, &fat_sector_buf[0])
+    _fat_wsec(fat_blockdev_slot, fat_fsinfo_lba, 1, &fat_sector_buf[0])
 
 
 def _cluster_to_lba(cluster: uint64) -> uint64:
@@ -467,96 +468,62 @@ _lk_lfn_collect: Ptr[uint8]             # 640 bytes: up to 20 physical LFN slots
 _lk_lfn_decoded: Ptr[uint8]             # 272 bytes: decoded long name (NUL-term)
 
 
+# Where the last lookups in a directory found their entries (since
+# 2026-12-17): a lookup in a directory that has one starts at the entry
+# found last (the first slot of its long name) and goes round, so a
+# folder's names looked up in their order (ls -l, flick's Files and
+# Audiobooks, mtpd: a stat or an open of each) read a sector or two each
+# rather than every sector before the name (half the folder's sectors on
+# the average: for each of a folder's n names, so n * n / 2 sectors in all).
+# LK_N directories, the oldest replaced; all forgotten when anything is
+# written to the card (an entry made, changed or dropped, data) and when
+# a card is mounted, so a lookup finds what a walk from the start finds.
+LK_N: uint32 = 4
+lk_dir: Array[4, uint64]                # the directory's first cluster (0: none)
+lk_clu: Array[4, uint64]                # the entry's place: cluster, sector in it, entry in that
+lk_sec: Array[4, uint64]
+lk_ei: Array[4, uint64]
+lk_next: uint32 = 0
+
+
+def _lk_forget():
+    i: uint32 = 0
+    while i < LK_N:
+        lk_dir[i] = 0
+        i = i + 1
+
+
+def _fat_wsec(slot: int32, lba: uint64, count: uint64, buf: Ptr[uint8]) -> int32:
+    _lk_forget()
+    return blk_write_sectors(slot, lba, count, buf)
+
+
 def _lookup_in_dir(dir_cluster: uint64, target83: Ptr[uint8],
                    long_name: Ptr[uint8],
                    out_cluster: Ptr[uint64], out_size: Ptr[uint64],
                    out_is_dir: Ptr[uint32]) -> int32:
-    # Walk one directory's cluster chain looking for an entry that
-    # matches EITHER the 8.3 padded name `target83` OR the VFAT long
-    # name `long_name` (a NUL-terminated leaf; may be NULL to disable
-    # long-name matching). LFN slots (attr 0x0F) preceding each 8.3
-    # entry are reassembled and compared case-insensitively against
-    # `long_name`, with the standard checksum verifying the slot chain
-    # belongs to the trailing short entry. On hit, fills out_cluster
-    # (first cluster of the entry's data), out_size (byte size; 0 for
-    # directories) and out_is_dir (1 if attr & 0x10 is set). Returns 1
-    # on hit, 0 on miss / read failure.
-    cluster: uint64 = dir_cluster
-    collected:  uint64 = 0                  # buffered LFN slots
-    seen_cksum: uint8  = 0
-    hops: uint64 = _fat_chain_cap()
-    while _is_end_of_chain(cast[uint32](cluster)) == 0 and cluster != 0:
-        sec_in_cluster: uint64 = 0
-        while sec_in_cluster < fat_sectors_per_clu:
-            lba: uint64 = _cluster_to_lba(cluster) + sec_in_cluster
-            rc: int32 = blk_read_sectors(fat_blockdev_slot, lba, 1,
-                                         &fat_sector_buf[0])
-            if rc != 0:
-                return 0
-            n: uint64 = _dir_entries_per_sector()
-            ei: uint64 = 0
-            while ei < n:
-                entry: Ptr[uint8] = cast[Ptr[uint8]](
-                    cast[uint64](&fat_sector_buf[0]) + ei * 32)
-                first_byte: uint8 = entry[0]
-                if first_byte == 0:
-                    return 0                # end-of-directory sentinel
-                attr: uint8 = entry[11]
-                if first_byte == 0xE5:
-                    collected = 0           # deleted: discard LFN run
-                elif attr == 0x0F:
-                    # Buffer this physical LFN slot for the next 8.3; the
-                    # slot that starts a run (0x40) drops an orphan run
-                    if (first_byte & 0x40) != 0:
-                        collected = 0
-                    if collected < 20:
-                        memcpy(cast[Ptr[uint8]](
-                                   cast[uint64](&_lk_lfn_collect[0])
-                                   + collected * 32),
-                               entry, 32)
-                        seen_cksum = entry[13]
-                        collected = collected + 1
-                    else:
-                        collected = 0       # overlong: bail this run
-                else:
-                    # A real 8.3 entry. Decide if it matches.
-                    matched: int32 = 0
-                    if _name_match(entry, target83) != 0:
-                        matched = 1
-                    elif collected > 0 and \
-                         cast[uint64](long_name) != 0:
-                        # Reassemble the long name and compare. Verify
-                        # the checksum binds the slots to THIS 8.3 entry.
-                        _fat_decode_lfn_run(&_lk_lfn_collect[0],
-                                            collected,
-                                            &_lk_lfn_decoded[0], 272)
-                        ck: uint8 = _fat_lfn_checksum(entry)
-                        if ck == seen_cksum:
-                            if _fat_streq_ci(&_lk_lfn_decoded[0],
-                                             long_name) != 0:
-                                matched = 1
-                    if matched != 0:
-                        hi: uint16 = _read_u16_le(
-                            cast[Ptr[uint8]](cast[uint64](entry) + 20))
-                        lo: uint16 = _read_u16_le(
-                            cast[Ptr[uint8]](cast[uint64](entry) + 26))
-                        out_cluster[0] = (cast[uint64](hi) << 16) \
-                                       | cast[uint64](lo)
-                        out_size[0]    = cast[uint64](_read_u32_le(
-                            cast[Ptr[uint8]](cast[uint64](entry) + 28)))
-                        if (attr & 0x10) != 0:
-                            out_is_dir[0] = 1
-                        else:
-                            out_is_dir[0] = 0
-                        return 1
-                    collected = 0           # consumed this run
-                ei = ei + 1
-            sec_in_cluster = sec_in_cluster + 1
-        next_cluster: uint32 = _fat_next_checked(cluster, &hops)
-        if _is_end_of_chain(next_cluster) != 0:
-            return 0
-        cluster = cast[uint64](next_cluster)
-    return 0
+    # Look in one directory for an entry that matches EITHER the 8.3
+    # padded name `target83` OR the VFAT long name `long_name` (the
+    # search is _fat_find_leaf's: _lk_find).  1 on a hit (out_cluster,
+    # out_size, out_is_dir filled), 0 on a miss or a read failure.
+    lba: uint64 = 0
+    off: uint64 = 0
+    return _lk_find(dir_cluster, target83, long_name, &lba, &off, out_cluster, out_size, out_is_dir)
+
+
+def _lk_keep(d: uint64, c: uint64, sc: uint64, e: uint64):
+    if d == 0:
+        return
+    h: uint32 = 0
+    while h < LK_N and lk_dir[h] != d:
+        h = h + 1
+    if h == LK_N:
+        h = lk_next
+        lk_next = (lk_next + 1) % LK_N
+    lk_dir[h] = d
+    lk_clu[h] = c
+    lk_sec[h] = sc
+    lk_ei[h] = e
 
 
 def _path_next_component(path: Ptr[char], start: uint64,
@@ -1060,7 +1027,7 @@ def _fat_set_cluster(cluster: uint64, value: uint32) -> int32:
         # Keep the reserved top nibble, replace the 28-bit cluster val.
         merged: uint32 = (old & 0xF0000000) | (value & 0x0FFFFFFF)
         _write_u32_le(p, merged)
-        if blk_write_sectors(fat_blockdev_slot, fat_lba, 1,
+        if _fat_wsec(fat_blockdev_slot, fat_lba, 1,
                              &fat_fat_buf[0]) != 0:
             return -1
         fat_idx = fat_idx + 1
@@ -1175,7 +1142,7 @@ def _fat_zero_cluster(cluster: uint64) -> int32:
             fat_sector_buf[i] = 0
             i = i + 1
         lba: uint64 = _cluster_to_lba(cluster) + s
-        if blk_write_sectors(fat_blockdev_slot, lba, 1,
+        if _fat_wsec(fat_blockdev_slot, lba, 1,
                              &fat_sector_buf[0]) != 0:
             return -1
         s = s + 1
@@ -1325,7 +1292,7 @@ def _fat_write_dir_entry(lba: uint64, off: uint64, name83: Ptr[uint8],
                   cast[uint16](cluster & 0xFFFF))
     # 0x1C: 32-bit file size.
     _write_u32_le(cast[Ptr[uint8]](e + 28), cast[uint32](size))
-    return blk_write_sectors(fat_blockdev_slot, lba, 1,
+    return _fat_wsec(fat_blockdev_slot, lba, 1,
                              &fat_sector_buf[0])
 
 
@@ -1403,19 +1370,61 @@ def _fat_find_leaf(dir_cluster: uint64, leaf: Ptr[uint8],
     target83: Array[11, uint8]
     if fat_name_to_83(cast[Ptr[char]](leaf), &target83[0]) == 0:
         _fat_blank83(&target83[0])
-    cluster: uint64 = dir_cluster
+    return _lk_find(dir_cluster, &target83[0], leaf, out_lba, out_off, out_cluster, out_size, out_is_dir)
+
+
+# The search of _fat_find_leaf and _lookup_in_dir: from the place of the
+# entry found last in the directory (lk_*) to its end, then from its start
+# to that place; without a place, from the start.
+def _lk_find(dir_cluster: uint64, target83: Ptr[uint8], leaf: Ptr[uint8],
+             out_lba: Ptr[uint64], out_off: Ptr[uint64],
+             out_cluster: Ptr[uint64], out_size: Ptr[uint64],
+             out_is_dir: Ptr[uint32]) -> int32:
+    h: uint32 = 0
+    while h < LK_N and lk_dir[h] != dir_cluster:
+        h = h + 1
+    if h == LK_N or dir_cluster < 2:
+        return _lk_scan(dir_cluster, dir_cluster, 0, 0, 0, 0, 0, target83, leaf, out_lba, out_off, out_cluster, out_size, out_is_dir)
+    c: uint64 = lk_clu[h]
+    sc: uint64 = lk_sec[h]
+    e: uint64 = lk_ei[h]
+    r: int32 = _lk_scan(dir_cluster, c, sc, e, 0, 0, 0, target83, leaf, out_lba, out_off, out_cluster, out_size, out_is_dir)
+    if r != 0 or (c == dir_cluster and sc == 0 and e == 0):
+        return r
+    return _lk_scan(dir_cluster, dir_cluster, 0, 0, c, sc, e, target83, leaf, out_lba, out_off, out_cluster, out_size, out_is_dir)
+
+
+# One directory's entries from (cluster, sec0, ei0) on, to its end, or to
+# the place (sc_clu, sc_sec, sc_ei) when sc_clu is not 0.  The match:
+# the 8.3 name target83, or the long name `leaf` (NULL: not compared) of
+# the LFN slots before an entry whose checksum they carry; not the volume
+# label.  A hit keeps the place of its first slot for the directory's next
+# search (_lk_keep).
+def _lk_scan(dir_cluster: uint64, cluster: uint64, sec0: uint64, ei0: uint64,
+             sc_clu: uint64, sc_sec: uint64, sc_ei: uint64,
+             target83: Ptr[uint8], leaf: Ptr[uint8],
+             out_lba: Ptr[uint64], out_off: Ptr[uint64],
+             out_cluster: Ptr[uint64], out_size: Ptr[uint64],
+             out_is_dir: Ptr[uint32]) -> int32:
+    rs_clu: uint64 = 0                  # where the run of slots now collected began
+    rs_sec: uint64 = 0
+    rs_ei: uint64 = 0
     collected: uint64 = 0
     seen_cksum: uint8 = 0
     hops: uint64 = _fat_chain_cap()
     while _is_end_of_chain(cast[uint32](cluster)) == 0 and cluster >= 2:
-        sec: uint64 = 0
+        sec: uint64 = sec0
+        sec0 = 0
         while sec < fat_sectors_per_clu:
             lba: uint64 = _cluster_to_lba(cluster) + sec
             if blk_read_sectors(fat_blockdev_slot, lba, 1, &fat_sector_buf[0]) != 0:
                 return 0
             n: uint64 = _dir_entries_per_sector()
-            ei: uint64 = 0
+            ei: uint64 = ei0
+            ei0 = 0
             while ei < n:
+                if sc_clu != 0 and cluster == sc_clu and sec == sc_sec and ei == sc_ei:
+                    return 0                    # round to where the first part began
                 entry: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](&fat_sector_buf[0]) + ei * 32)
                 fb: uint8 = entry[0]
                 if fb == 0:
@@ -1426,6 +1435,10 @@ def _fat_find_leaf(dir_cluster: uint64, leaf: Ptr[uint8],
                 elif attr == FAT_ATTR_LFN:
                     if (fb & LFN_LAST_MASK) != 0:
                         collected = 0           # the first slot of a run
+                    if collected == 0:
+                        rs_clu = cluster
+                        rs_sec = sec
+                        rs_ei = ei
                     if collected < 20:
                         memcpy(cast[Ptr[uint8]](cast[uint64](&_lk_lfn_collect[0]) + collected * 32), entry, 32)
                         _fd_run_lba[collected] = lba
@@ -1435,10 +1448,14 @@ def _fat_find_leaf(dir_cluster: uint64, leaf: Ptr[uint8],
                     else:
                         collected = 0
                 elif (attr & 0x08) == 0:        # not the volume label
+                    if collected == 0:
+                        rs_clu = cluster
+                        rs_sec = sec
+                        rs_ei = ei
                     matched: int32 = 0
-                    if _name_match(entry, &target83[0]) != 0:
+                    if _name_match(entry, target83) != 0:
                         matched = 1
-                    elif collected > 0 and _fat_lfn_checksum(entry) == seen_cksum:
+                    elif collected > 0 and cast[uint64](leaf) != 0 and _fat_lfn_checksum(entry) == seen_cksum:
                         _fat_decode_lfn_run(&_lk_lfn_collect[0], collected, &_lk_lfn_decoded[0], 272)
                         if _fat_streq_ci(&_lk_lfn_decoded[0], leaf) != 0:
                             matched = 1
@@ -1462,6 +1479,7 @@ def _fat_find_leaf(dir_cluster: uint64, leaf: Ptr[uint8],
                                 _fd_lfn_lba[_fd_nlfn] = _fd_run_lba[_fd_nlfn]
                                 _fd_lfn_off[_fd_nlfn] = _fd_run_off[_fd_nlfn]
                                 _fd_nlfn = _fd_nlfn + 1
+                        _lk_keep(dir_cluster, rs_clu, rs_sec, rs_ei)
                         return 1
                     collected = 0
                 else:
@@ -1720,7 +1738,7 @@ def _fat_set_case(lba: uint64, off: uint64, name: Ptr[uint8]) -> int32:
         return -1
     ep: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](&fat_sector_buf[0]) + off)
     ep[12] = f
-    return blk_write_sectors(fat_blockdev_slot, lba, 1, &fat_sector_buf[0])
+    return _fat_wsec(fat_blockdev_slot, lba, 1, &fat_sector_buf[0])
 
 
 def _fat_chain_nth(first_cluster: uint64, n: uint64) -> uint64:
@@ -1827,7 +1845,7 @@ def _fat_write_op(path: Ptr[char], src: Ptr[uint8], pos: uint64,
                                 + off_in_sector),
                cast[Ptr[uint8]](cast[uint64](src) + written),
                chunk)
-        if blk_write_sectors(fat_blockdev_slot, lba, 1,
+        if _fat_wsec(fat_blockdev_slot, lba, 1,
                              &fat_sector_buf[0]) != 0:
             return -1
         written = written + chunk
@@ -1866,7 +1884,7 @@ def _fat_drop_entry(d_lba: uint64, d_off: uint64, first: uint64) -> int32:
         if blk_read_sectors(fat_blockdev_slot, _fd_lfn_lba[li], 1, &fat_sector_buf[0]) != 0:
             return -1
         fat_sector_buf[_fd_lfn_off[li]] = 0xE5
-        if blk_write_sectors(fat_blockdev_slot, _fd_lfn_lba[li], 1, &fat_sector_buf[0]) != 0:
+        if _fat_wsec(fat_blockdev_slot, _fd_lfn_lba[li], 1, &fat_sector_buf[0]) != 0:
             return -1
         li = li + 1
     # Tombstone the dirent: first byte 0xE5 marks it deleted.
@@ -1874,7 +1892,7 @@ def _fat_drop_entry(d_lba: uint64, d_off: uint64, first: uint64) -> int32:
                         &fat_sector_buf[0]) != 0:
         return -1
     fat_sector_buf[d_off] = 0xE5
-    return blk_write_sectors(fat_blockdev_slot, d_lba, 1,
+    return _fat_wsec(fat_blockdev_slot, d_lba, 1,
                              &fat_sector_buf[0])
 
 
@@ -2228,7 +2246,7 @@ def _fat_write_lfn_slot(lba: uint64, off: uint64, seq: uint8,
     ep[13] = checksum
     # first-cluster word at 26..27 stays 0.
     _lfn_slot_put_chars(ep, chars)
-    return blk_write_sectors(fat_blockdev_slot, lba, 1, &fat_sector_buf[0])
+    return _fat_wsec(fat_blockdev_slot, lba, 1, &fat_sector_buf[0])
 
 
 def _fat_chunk_for_slot(name: Ptr[char], namelen: uint64,
@@ -2778,7 +2796,7 @@ def _dg_format(slot: int32) -> int32:
                   cast[uint32](_DG_ROOT_CLUSTER))     # root cluster
     p[510] = 0x55
     p[511] = 0xAA
-    if blk_write_sectors(slot, 0, 1, p) != 0:
+    if _fat_wsec(slot, 0, 1, p) != 0:
         return -1
 
     # --- FAT region: zero every sector, then seed the first one ---
@@ -2794,14 +2812,14 @@ def _dg_format(slot: int32) -> int32:
                           0x0FFFFFFF)
             _write_u32_le(cast[Ptr[uint8]](cast[uint64](&_dg_buf[0]) + 8),
                           0x0FFFFFFF)
-        if blk_write_sectors(slot, fat_lba + s, 1, &_dg_buf[0]) != 0:
+        if _fat_wsec(slot, fat_lba + s, 1, &_dg_buf[0]) != 0:
             return -1
         s = s + 1
 
     # --- root cluster (cluster 2): zero it so 0x00 is end-of-dir ---
     _dg_zero_buf()
     root_lba: uint64 = _DG_RESERVED + _DG_NUM_FATS * _DG_SECTORS_PER_FAT
-    if blk_write_sectors(slot, root_lba, 1, &_dg_buf[0]) != 0:
+    if _fat_wsec(slot, root_lba, 1, &_dg_buf[0]) != 0:
         return -1
     return 0
 

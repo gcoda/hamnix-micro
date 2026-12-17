@@ -613,7 +613,13 @@ with the place; the book opened there.)
   The chapter that plays has its start, length and title kept beside the
   window, so the list may be scrolled anywhere while a book plays. A skip
   across files walks their lengths from the one that plays (-10 s in a
-  folder of 0.05 s files crosses 199 of them). In order: natural order of
+  folder of 0.05 s files crosses 199 of them). In the Teensy kit's
+  emulator, in guest time (measured 2026-12-17; the board is slower):
+  opening the book of 500 files 55 ms (465 ms until the card's FAT code
+  looked for a name from the one found last: each file's probe walked the
+  folder from its start), a reading of its files while the list scrolls
+  4 ms (15), of the library of 300 books 2 ms (4), opening the app 4 to
+  9 ms. In order: natural order of
   the first 63 bytes of the names, then by length (names alike that far:
   as the hash falls); marks by their start, then their place in the tag.
   A book or a file whose path would be longer than 255 bytes cannot be
@@ -790,7 +796,14 @@ without `-a` (since 2026-12-12); there is no switch to show them:
   from the folder again when it is opened, renamed, deleted or copied.
   Files' tables in flick's heap are 3232 bytes (2688 before; flick's block
   with Files open is still 96 KB). Tested with 504 entries
-  (`tests/imxrt/kitlists.sh`). From 2026-12-16 to 2026-12-17 the listing
+  (`tests/imxrt/kitlists.sh`). How long it takes, in the Teensy kit's
+  emulator, in guest time (a nanosecond an instruction: the Teensy's
+  600 MHz core takes longer, and a real card's sector reads more again;
+  measured 2026-12-17 with timing lines in a build of flick made for it):
+  opening the card's folder of 504 entries 19 ms (158 ms until the card's
+  FAT code looked for a name from the one found last, `fs/fat.ad`: each
+  of the 504 stats walked the folder from its start); a reading of the
+  folder while scrolling 5 ms on the average, 10 at most (9 and 10). From 2026-12-16 to 2026-12-17 the listing
   held 64 entries and 1216 bytes of names and said how many more there
   were ("and 440 more"); before, the rest was left out without a word. A name is whole (255 bytes; 63 were kept until
   2026-12-16 and a longer name was shown cut, a name no file has); a path

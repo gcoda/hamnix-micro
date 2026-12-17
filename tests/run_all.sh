@@ -584,6 +584,14 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'cat /sd/PATTERN.BIN > /sd/REDIR.BIN ; cmp /sd/PATTERN.BIN /sd/REDIR.BIN ; echo card-redir-40k $status $(wc -c < /sd/REDIR.BIN)'
     sh 'wc < /sd/NONE.TXT ; echo card-redir-none $status'
     sh 'rm /sd/REDIR.TXT /sd/REDIR.BIN /tmp/rl'
+    # a folder's names looked up in another order than the last lookup's
+    # (fs/fat.ad starts at the place of the name found last in a folder and
+    # goes round, since 2026-12-17): forty long names, ls -l (in order),
+    # then backwards, then after an rm and a create, here and there
+    sh 'mkdir /sd/HINT ; for i in range(40) { echo v$i > "/sd/HINT/A long name $i.txt" } ; ls -l /sd/HINT | wc -l'
+    sh 'for i in range(39, -1, -1) { cat "/sd/HINT/A long name $i.txt" >> /tmp/h1 } ; echo fat-hint-back $(tr "\\n" " " < /tmp/h1)'
+    sh 'rm "/sd/HINT/A long name 20.txt" ; echo new > "/sd/HINT/A long name 40.txt" ; for i in [0, 39, 20, 40, 21, 19, 1] { cat "/sd/HINT/A long name $i.txt" >> /tmp/h2 } ; echo fat-hint-mixed $(tr "\\n" " " < /tmp/h2)'
+    sh 'rm /tmp/h1 /tmp/h2 /sd/HINT/* ; rmdir /sd/HINT ; ls /sd'
     # a script file, written with the shell itself, run by a second hamsh
     sh "echo 'echo script started' > /tmp/s.hsh"
     sh "echo 'ls /bin | wc > /tmp/count' >> /tmp/s.hsh"
@@ -1234,6 +1242,8 @@ rl="$(sed -n 's/^card-redir-in 0 \([0-9]*\) \([0-9]*\)$/\1 \2/p' $S | head -1)"
 expect "shell: ... the file differs from the original only by the appended line (cmp: status 1)" $S '^card-redir-cmp 1$'
 expect "shell: 40000 bytes through a redirection to the card arrive whole" $S '^card-redir-40k 0 40000$'
 expect "shell: input from a file the card does not have is refused by name" $S '^hamsh: cannot open /sd/NONE.TXT for reading: .*file does not exist'
+expect "card: forty long names looked up backwards, each found (fs/fat.ad goes round from the name found last)" $S '^fat-hint-back v39 v38 v37 (v[0-9]+ ){35}v1 v0 ?$'
+expect "card: ... after an rm and a create, looked up here and there: the gone one not found, the new one found" $S '^fat-hint-mixed v0 v39 new v21 v19 v1 ?$'
 # milestone 4
 expect "shell: a background job is listed by jobs" $S '^\[1\]\+ Running ptest loop$'
 expect "shell: ps (Hamnix's, reading /proc/tasks) shows the job as a process" $S '^ +[0-9]+ +[0-9]+ (ready|run) +4 proc +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+ ptest$'
