@@ -17,7 +17,8 @@ wasm: /sd/WASM/FIB.WSM: [trap] stack overflow
 (wasm32-wasi, "preview 1"): a C program built on the PC with the ordinary
 clang and wasi-libc, copied to the card, a flash file system or a 9P mount,
 and run there like any other program. **Emulator only** (QEMU's Cortex-M7
-board, 2026-12-21); section 5 says why not yet on the others.
+board, 2026-12-21); built for the Teensy 4.1 too, but not run there yet
+(section 5).
 
 ## 1. What it is
 
@@ -92,8 +93,8 @@ paths: `wasm /bin/x.wasm /tmp/in.txt`, not `in.txt` from `/tmp`.
 
 ## 4. Memory
 
-The runner is 176 KB of code (wasm3 is most of it) and runs with a 64 KB
-stack. A small program (the tests' `hello`: 128 KB of linear memory) is a
+The runner is a 180 KB file, 159 KB of it code (wasm3 is most of it), and
+runs with a 64 KB stack. A small program (the tests' `hello`: 128 KB of linear memory) is a
 704 KB block on the QEMU board: the code of the runner, its stack, the
 module's bytes, the linear memory, wasm3's operation pages (32 KB each) and
 its 32 KB value stack (`wasm -s BYTES` sets that). wasm3 can reach some
@@ -111,7 +112,7 @@ yet.
 |--|--|
 | QEMU Cortex-M7 (`qemu-mps2`) | in `/bin`; `make test` runs `tests/wasm/wasm_test.py` (15 checks) |
 | QEMU Cortex-M4F (`qemu-m4`) | not built: wasm3's double-precision operations would need the soft-double library's `floor`, `sqrt` ... (`SOFT_DOUBLE`), which `lib/wasmrt/include/math.h` leaves to the FPU's instructions |
-| Teensy 4.1 | not built: its programs are RWPI, run in place from flash with no relocation at load time (handbook 5.4), and wasm3's operation tables are C tables of function pointers, which RWPI cannot initialise; `crel` is left out for the same reason |
+| Teensy 4.1 | in `/bin`, **not run yet** (no test on the board or in its emulated images). Its programs are RWPI, run in place from flash with no relocation at load time (handbook 5.4), and wasm3's operation tables are C tables of function pointers, which RWPI cannot initialise; so `wasm` alone is a PIE there (`PROGS_PIE` in `boards/teensy41/board.mk`, its run-time built again as PIE in `build/teensy41/upie`): the loader goes by the file's type, copies it into a block and relocates it (979 `R_ARM_RELATIVE`). The copy is its whole image, 177 KB: 157 KB of code, its constants and data, and also the tables only the loader reads (`.rel.dyn`, `.dynamic`, `.dynsym`: some 8 KB), which a PIE carries in its one segment. With the 64 KB stack that is a 256 KiB block, in PSRAM first (`EXTMEM_wasm`, as its size alone would choose); `tests/imxrt/check_rwpi.sh` checks it is a PIE with nothing but `R_ARM_RELATIVE` to relocate |
 
 ## 6. Tests
 
@@ -128,9 +129,12 @@ files of `third_party/wasm3` are the ones its UPSTREAM lists.
 
 ## 7. Next
 
-* The Teensy: fix up wasm3's function-pointer tables at start (their
-  addresses are link-time offsets from the code's start), or build the runner
-  as PIE and load it into RAM like a program from the card.
+* The Teensy: run it there (the kit's emulated images first:
+  `tests/imxrt/t41image.sh` with `wasm` in its PROGS and a card with the
+  tests' modules), and see what PSRAM costs an interpreter whose code is
+  in it; the code could run in place from flash if wasm3's
+  function-pointer tables were fixed up at start instead (their addresses
+  are link-time offsets from the code's start).
 * An import module of Hamnix Micro's own beside WASI, for what is not a
   file: `/dev/draw`'s screen as shared memory for flick apps, notes, `rfork`.
 * Less memory: a smaller wasm3 configuration (`d_m3CodePageAlignSize`,
