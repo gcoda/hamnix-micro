@@ -357,6 +357,29 @@ $(B)/user/%.o: $(B)/user/%.ll $(B)/user/prog.api
 $(B)/user/%.o: user/progs/%.c | $(B)/user
 	$(CLANG) $(CPUFLAGS) $(OPT) -std=c11 -ffreestanding -nostdlibinc $(UPIC) -ffunction-sections -fdata-sections -Wall -Wextra -c $< -o $@
 
+# wasm, the WebAssembly runner (docs/wasm.md): wasm3 (third_party/wasm3,
+# unmodified), its C library (lib/wasmrt) and the runner, linked into one
+# object (ld -r) that the rule for every program's .elf takes as NAME.o.
+WASM3_OBJS  := $(patsubst third_party/wasm3/source/%.c,$(B)/wasm/%.o,$(wildcard third_party/wasm3/source/*.c))
+WASM_OBJS   := $(WASM3_OBJS) $(B)/wasm/libc.o $(B)/wasm/main.o
+# d_m3MaxNativeStack: how much of the program's stack (STACK_wasm) a wasm
+# call chain may use before it traps, instead of running off the block.
+WASM_CFLAGS := $(CPUFLAGS) $(OPT) -std=c11 -ffreestanding -nostdlibinc $(UPIC) -ffunction-sections -fdata-sections \
+               -fno-math-errno -isystem lib/wasmrt/include -Ilib/wasmrt -Ithird_party/wasm3/source \
+               -Dd_m3MaxNativeStack=49152 -DNDEBUG
+STACK_wasm  := 65536
+$(B)/wasm/%.o: third_party/wasm3/source/%.c $(wildcard third_party/wasm3/source/*.h) lib/wasmrt/include/math.h
+	@mkdir -p $(B)/wasm
+	$(CLANG) $(WASM_CFLAGS) -w -c $< -o $@
+$(B)/wasm/libc.o: lib/wasmrt/libc.c lib/wasmrt/wasmrt.h $(wildcard lib/wasmrt/include/*.h)
+	@mkdir -p $(B)/wasm
+	$(CLANG) $(WASM_CFLAGS) -Wall -Wextra -c $< -o $@
+$(B)/wasm/main.o: user/progs/wasm.c lib/wasmrt/wasmrt.h $(wildcard lib/wasmrt/include/*.h) $(wildcard third_party/wasm3/source/*.h)
+	@mkdir -p $(B)/wasm
+	$(CLANG) $(WASM_CFLAGS) -Wall -Wextra -Wno-unused-parameter -c $< -o $@
+$(B)/user/wasm.o: $(WASM_OBJS) | $(B)/user
+	$(LLD) -r -o $@ $(WASM_OBJS)
+
 # An assembly program that is its own entry point (no run-time linked in).
 $(B)/user/regprobe.o: user/progs/regprobe.S | $(B)/user
 	$(CLANG) $(UAFLAGS) -c $< -o $@
