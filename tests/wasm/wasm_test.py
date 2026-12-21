@@ -13,6 +13,8 @@ put on a copy of the card and run at the shell:
           the system still there), a loop without end ended by Ctrl-C
   files   a directory listed, stat of a file, a directory and nothing,
           mkdir/rename/unlink/rmdir, random bytes, a /proc file
+  clock   CLOCK_MONOTONIC read 200000 times never goes back (the board's
+          fraction of a tick read across the tick's wrap did)
 
 and `wasm --help`, a file that is not there and a file that is not wasm.
 
@@ -57,7 +59,7 @@ if r.returncode != 0:
     skip("no wasm32 toolchain (tools/wasm-sdk.sh: %s)" % (r.stderr.strip().splitlines() or ["?"])[-1])
 os.makedirs(W, exist_ok=True)
 progs = {}
-for name in ("hello", "fib", "files"):
+for name in ("hello", "fib", "files", "clock"):
     out = os.path.join(W, name + ".wasm")
     r = subprocess.run([os.path.join(SDK, "wasm-cc"), "-O2", "-o", out,
                         os.path.join(HERE, "progs", name + ".c")], capture_output=True, text=True)
@@ -164,6 +166,10 @@ try:
     o = run("wasm /sd/WASM/FILES.WSM; echo status $?")
     want = ["listed ok", "stat ok", "stat dir ok", "stat missing ok", "paths ok", "random ok", "proc ok", "status 0"]
     check(o == want, "files: readdir, stat, paths, random, /proc (%r)" % o)
+
+    o = run("wasm /sd/WASM/CLOCK.WSM; echo status $?", 300)
+    check(len(o) == 2 and o[0].endswith(": monotonic") and o[1] == "status 0",
+          "clock: the monotonic clock never goes back over 200000 readings (%r)" % o)
 
     o = run("wasm /sd/WASM/NOPE.WSM; echo status $?")
     check(o == ["wasm: /sd/WASM/NOPE.WSM: cannot read", "status 1"], "a file that is not there (%r)" % o)

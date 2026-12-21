@@ -2,9 +2,9 @@
 /* Copyright (C) 2026 David Hamner */
 /* Hamnix Micro -- plcrt: the scan cycle of an IEC 61131-3 program compiled
  * by RuSTy (https://github.com/PLC-lang/rusty) to wasm32-wasi and run by
- * `wasm` (docs/wasm.md).  Each cycle: read the inputs, call the PROGRAM,
+ * `wasm` (docs/wasm.md).  Each cycle: latch the inputs, call the PROGRAM,
  * write the outputs, run the HMI's frame (lib/plcrt/hmi.h), sleep until the
- * next cycle.
+ * next cycle ("The cycle" below).
  *
  * What RuSTy generates, and so what this runtime and a C main assume
  * (references into the rusty tree, checked 2026-12-21 at 0e7b12d4):
@@ -64,10 +64,35 @@
  *                --target).
  *
  * I/O: a table of PLC variables and device files.  An input is read every
- * cycle (from offset 0: "0\n", "1\n", "123", "1.5"); an output is written
- * when its value changes (and at the first cycle).  A file that cannot be
- * opened, read or written is reported once on stderr and left out from then
- * on, so the program runs on a board without that pin.                    */
+ * cycle (from offset 0: "0\n", "1\n", "123", "1.5"; text that is not a
+ * number of its type is a failed read); an output is written when its value
+ * changes (and at the first cycle).  A file that cannot be opened, read or
+ * written is reported once on stderr and left out from then on, so the
+ * program runs on a board without that pin.
+ *
+ * The cycle, and the process image: PLC input memory changes only in the
+ * INPUT phase, so a scan never sees an input change under it.
+ *
+ *   INPUT    1. the staged values (plcrt_stage), in the order staged;
+ *            2. the input files.  An input of group 0 goes to its variable
+ *            as it is read; a failed read keeps the old value (said once).
+ *            An input of a group g (1..PLCRT_GROUPS) is read into a shadow;
+ *            only when every input of g was read this cycle are all of g's
+ *            shadows copied to their variables, else none (they keep the
+ *            last cycle's values) and *stale[g] is 1; *stale[g] is 0 when
+ *            g was latched.  A group input whose file was left out makes
+ *            its group stale every cycle.  Files come after the staged
+ *            values: a file input overrides a staged write to its variable
+ *            (a stale group puts its last latched values back, once it
+ *            has been latched at all; a group 0
+ *            input whose read failed keeps what it had, a staged write too).
+ *   EXECUTE  scan(): the program.
+ *   OUTPUT   the outputs that changed written.
+ *   SERVICE  frame(): the HMI, communication.  What it changes in input
+ *            memory it stages, for the next INPUT phase.
+ *
+ * then the sleep to the next cycle (IDLE).  Single-threaded: plcrt_stage
+ * may be called from any phase, scan() included.                       */
 #ifndef PLCRT_PLCRT_H
 #define PLCRT_PLCRT_H
 
@@ -75,16 +100,24 @@
 
 enum plc_type { PLC_BOOL, PLC_INT, PLC_DINT, PLC_REAL };
 enum plc_dir  { PLC_IN, PLC_OUT };
+enum plcrt_phase { PLCRT_IDLE, PLCRT_INPUT, PLCRT_EXECUTE, PLCRT_OUTPUT, PLCRT_SERVICE };
+
+#define PLCRT_GROUPS    8           /* input groups 1..8 */
+#define PLCRT_STAGE_MAX 64          /* values staged between two INPUT phases */
 
 struct plc_io {
     const char *path;   /* e.g. "/dev/gpio/2" (absolute: docs/wasm.md) */
     void *var;          /* the variable: &__PI_1_0, &P_instance.x */
     uint8_t type;       /* enum plc_type */
     uint8_t dir;        /* enum plc_dir */
+    uint8_t group;      /* an input's: 0 none; 1..PLCRT_GROUPS: latched all or
+                         * nothing with the group's other inputs */
     /* the runtime's */
     int fd;             /* -1: not open or given up */
-    int32_t last;       /* an output's value last written (REAL: its bits) */
+    int32_t last;       /* an output's value last written; a group input's last latched (REAL: their bits) */
+    int32_t shadow;     /* a group input's value read this cycle (REAL: its bits) */
     uint8_t written;
+    uint8_t said;       /* an input's bad text reported */
 };
 
 struct plcrt_config {
@@ -97,6 +130,10 @@ struct plcrt_config {
     void *arg;
     uint32_t frame_div;             /* frame every N cycles (0, 1: every cycle) */
     uint64_t max_cycles;            /* 0: for ever */
+    uint8_t *stale[PLCRT_GROUPS + 1];   /* optional, by group number ([0] unused):
+                                         * a PLC BOOL, 1 in a cycle that left
+                                         * the group's inputs as they were, 0
+                                         * in one that latched them */
 };
 
 struct plcrt_stats {
@@ -106,12 +143,28 @@ struct plcrt_stats {
     uint32_t scan_max_us;
     uint32_t cycle_us;              /* all of the last cycle's work, frame included */
     uint32_t cycle_max_us;
+    uint64_t stage_dropped;         /* values plcrt_stage refused: the queue full */
+    uint64_t stale_cycles;          /* cycles with a group or more not latched */
 };
 
 extern struct plcrt_stats plcrt_stats;
 
 /* Run the cycle until frame() asks to stop or max_cycles: 0. */
 int plcrt_run(const struct plcrt_config *c);
+
+/* The phase the cycle is in; IDLE before the first, between two (the
+ * sleep) and after the last. */
+enum plcrt_phase plcrt_phase(void);
+
+/* Stage a value for a PLC variable: the only way for anything but the
+ * INPUT phase's file reads (the HMI, a communication handler, a test) to
+ * change input memory.  Applied at the start of the next INPUT phase, in
+ * the order staged; staged during EXECUTE it changes nothing until then.
+ * type: enum plc_type (REAL: value is the float's bits).  0, or -1 when
+ * the queue is full (the value dropped, counted in stage_dropped) or var
+ * is NULL or type unknown. */
+int plcrt_stage(void *var, uint8_t type, int32_t value);
+int plcrt_stage_bool(uint8_t *var, int v);
 
 /* The monotonic clock in microseconds (since boot, here). */
 uint64_t plcrt_now_us(void);

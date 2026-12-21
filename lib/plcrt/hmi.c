@@ -282,18 +282,15 @@ int hmi_button(int x, int y, int w, int hh, const char *label, uint32_t rgb)
     return p;
 }
 
-int hmi_toggle(int x, int y, int w, const char *label, uint8_t *v)
+int hmi_toggle(int x, int y, int w, const char *label, int v)
 {
-    int changed = 0;
-    if (tapped(x, y, w, 44)) {
-        *v = !*v;
-        changed = 1;
-    }
+    v = !!v;
+    if (tapped(x, y, w, 44)) v = !v;
     int tx = x + w - 52, ty = y + 7;
     hmi_text(x, y + 15, label, HMI_TXT);
-    hmi_rfill(tx, ty, 52, 30, 15, *v ? HMI_OK : HMI_OFF);
-    hmi_rfill(*v ? tx + 25 : tx + 3, ty + 3, 24, 24, 12, *v ? HMI_TXT : HMI_DIM);
-    return changed;
+    hmi_rfill(tx, ty, 52, 30, 15, v ? HMI_OK : HMI_OFF);
+    hmi_rfill(v ? tx + 25 : tx + 3, ty + 3, 24, 24, 12, v ? HMI_TXT : HMI_DIM);
+    return v;
 }
 
 static double frac(double v, double lo, double hi)

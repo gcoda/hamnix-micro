@@ -2,6 +2,8 @@
 /* Copyright (C) 2026 David Hamner */
 /* Hamnix Micro -- the PLC demo's main: tests/plc/demo.st (or its stand-in,
  * demo_prog.c) in plcrt's scan cycle, with an operator panel on /dev/draw.
+ * The panel, in the frame, stages what it changes (plcrt_stage): the
+ * program sees it at the next cycle's inputs.
  *
  *   wasm /sd/PLC/DEMO.WSM [CYCLE_MS [CYCLES [sim]]]
  *
@@ -33,8 +35,8 @@ static int sim;
 
 static void scan(void)
 {
-    if (sim) __PI_0_0 = __PI_1_0;       /* the feedback wired to the output */
     TankCtl(&TankCtl_instance);
+    if (sim) plcrt_stage_bool(&__PI_0_0, __PI_1_0);    /* the feedback wired to the output: next INPUT */
 }
 
 static int frame(void *arg)
@@ -49,15 +51,15 @@ static int frame(void *arg)
     hmi_lamp(10, 156, "Pump", p->Pump, HMI_OK);
     hmi_lamp(115, 156, "Feedback", *PumpFb, HMI_OK);
     hmi_lamp(220, 156, "Alarm", p->Alarm, HMI_ACC);
-    hmi_toggle(10, 192, 300, "Automatic (20..80 %)", &p->AutoMode);
-    hmi_toggle(10, 236, 300, "Drain valve open", &p->Drain);
+    plcrt_stage_bool(&p->AutoMode, hmi_toggle(10, 192, 300, "Automatic (20..80 %)", p->AutoMode));
+    plcrt_stage_bool(&p->Drain, hmi_toggle(10, 236, 300, "Drain valve open", p->Drain));
     if (plcrt_stats.cycles % 5 == 0) hmi_trend_push(&trend, p->Level);
     hmi_trend(&trend, 10, 288, 300, 92, 0, 100, HMI_PRI);
     snprintf(t, sizeof t, "scan %" PRIu32 " us, max %" PRIu32 ", overruns %" PRIu64,
              plcrt_stats.scan_us, plcrt_stats.scan_max_us, plcrt_stats.overruns);
     hmi_label(10, 388, t);
-    p->StartPB = (uint8_t)hmi_button(10, 410, 145, 60, "START", HMI_OK);
-    p->StopPB = (uint8_t)hmi_button(165, 410, 145, 60, "STOP", HMI_ACC);
+    plcrt_stage_bool(&p->StartPB, hmi_button(10, 410, 145, 60, "START", HMI_OK));
+    plcrt_stage_bool(&p->StopPB, hmi_button(165, 410, 145, 60, "STOP", HMI_ACC));
     hmi_end();
     int k = hmi_key();
     return k == 'q' || k == 3;

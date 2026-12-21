@@ -26,6 +26,9 @@
  * up on it.  Keys: hmi_key(), the last one of the frame (Ctrl-C is 3: the
  * keyboard types into `event` while the scene is shown, not the shell).
  *
+ * The widgets write no PLC memory: they return the value, which the frame
+ * stages for the next cycle's INPUT phase (plcrt_stage, plcrt.h).
+ *
  * Limits of /dev/draw: 256 ops and 8192 bytes a list.  What does not fit
  * is left out and said once on stderr.                                    */
 #ifndef PLCRT_HMI_H
@@ -76,8 +79,9 @@ void hmi_lamp(int x, int y, const char *label, int on, uint32_t rgb_on);
 /* a push button: 1 while held */
 int  hmi_button(int x, int y, int w, int h, const char *label, uint32_t rgb);
 /* a toggle switch, 52 x 30 at the right of a row w x 44 that has its label
- * at the left; a tap anywhere on the row flips *v: 1 when it did */
-int  hmi_toggle(int x, int y, int w, const char *label, uint8_t *v);
+ * at the left, showing v; a tap anywhere on the row flips it: the new value
+ * (a PLC variable: plcrt_stage it) */
+int  hmi_toggle(int x, int y, int w, const char *label, int v);
 /* a horizontal gauge w x h: v between lo and hi; the label and the value above it */
 void hmi_gauge(int x, int y, int w, int h, const char *label, double v, double lo, double hi, uint32_t rgb);
 
