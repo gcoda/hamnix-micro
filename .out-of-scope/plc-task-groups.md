@@ -57,4 +57,6 @@ process image and trigger.
 The ST programs do not change: groups decide only when they run and what
 snapshot they see.
 
-See also: `docs/plc.md` section 5 (not done).
+See also: `docs/plc.md` section 6 (not done).
+The `interval N ms` trigger waits for [rt-reservations.md](rt-reservations.md),
+steps 1 and 2 (a reservation and `/dev/rt`).
