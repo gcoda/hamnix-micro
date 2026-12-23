@@ -44,7 +44,8 @@
 #                        ms more (at random) before the next: a busy PC's
 #                        slow test driver, the other half of a busy host
 #                        (the emulator is not slowed; with sleep=on an idle
-#                        guest's clock runs on meanwhile, the sound too)
+#                        guest's clock runs on meanwhile, the sound too);
+#                        tests/imxrt/etc_test.py takes both knobs too
 #   KITSYS_MODEM=NAME    ... the modem's personality (generic, simcom,
 #                        quectel; default quectel)
 set -uo pipefail

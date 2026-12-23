@@ -32,15 +32,19 @@ sh 'echo splash > /dev/screen/ctl; init 3; sleep 0.5; echo b5-level; cat /dev/sc
 frame b5-level
 # a boot shell that ends at once: init waits a second before the next one
 # (the threads below the processes get the processor: init/main.ad).  The
-# first exit is of a shell that has lived for seconds; the second is typed
-# as soon as the new shell reads.
+# first exit is of a shell that has lived for seconds; the second shell is
+# ended as soon as it is there, by a job the first one leaves behind: it
+# looks (ps, every 20 ms of the guest's time) for init's shell that is not
+# this one and kills it.  Until 2026-12-22 the second `exit` was typed by
+# this driver when it saw the new shell's prompt: how soon was the host's
+# business, and a host 3 s late at that point turned the check of the pause
+# into an info line (not seen under load, but it depended on the host).
 sh 'echo b5-exit'
-say 'exit'; say $'\r'
+say 't = ps ; i = "" ; o = "" ; for l in t.lines { w = l.split() ; if len(w) == 10 and w[9] == "init" { i = w[0] } } ; for l in t.lines { w = l.split() ; if len(w) == 10 and w[1] == i and w[9] == "hamsh" { o = w[0] } }'; say $'\r'
+say 'B5_I=$i B5_O=$o hamsh -c '"'"'import os ; i = os.getenv("B5_I") ; o = os.getenv("B5_O") ; p = "" ; n = 0 ; while p == "" and n < 500 { sleep 0.02 ; n += 1 ; t = ps ; for l in t.lines { w = l.split() ; if len(w) == 10 and w[1] == i and w[9] == "hamsh" and w[0] != o { p = w[0] } } } ; echo kill > /proc/$p/ctl'"'"' &; exit'; say $'\r'
 wait_for "starting another" || bad "init did not start another shell after exit"
-wait_for "ed-readline-first" 2 || bad "no second boot shell"
-say 'exit'; say $'\r'
-wait_for "starting another" 2 || bad "init did not start another shell after the second exit"
-wait_for "ed-readline-first" 3 || bad "no third boot shell"
+wait_for "starting another" 2 || bad "init did not start another shell after the second one was ended"
+wait_for "ed-readline-first" 2 || bad "no third boot shell"
 sh 'sleep 2; echo b5-third; runlevel; svc status flick; ps'
 frame b5-again
 sh 'init 3'

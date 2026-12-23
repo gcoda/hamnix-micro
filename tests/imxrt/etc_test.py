@@ -32,9 +32,16 @@ to look at that on a board.
   In every run the model's counters: no program or erase outside the
   region, none with interrupts on, no read of the chip while it was busy.
 
+A busy host on purpose, as tests/imxrt/kitsys.sh takes them:
+KITSYS_LATENESS=GAP:STALL stops each emulator for 1..STALL ms every 0..GAP
+ms (tests/imxrt/lateness.py); KITSYS_LAG=MS waits 0..MS ms after each
+command's answer before the next.  Every wait is for the guest's output
+(read_until); the time limits only end a run that hangs.
+
 Exit status 0 if every check passed."""
 import json
 import os
+import random
 import re
 import socket
 import subprocess
@@ -75,6 +82,10 @@ class Run:
                 "-kernel", os.path.join(K, "hmicro.elf")]
         self.tr = hm9p.Transport.command(argv)
         runs.append(self.tr.proc)
+        if os.environ.get("KITSYS_LATENESS"):
+            gap, stall = os.environ["KITSYS_LATENESS"].split(":")
+            runs.append(subprocess.Popen([sys.executable, "-I", os.path.join(HERE, "lateness.py"), str(self.tr.proc.pid), gap, stall],
+                                         stdout=subprocess.DEVNULL))
         self.boot = self.tr.read_until(b"hamsh$ ", 120).decode("latin-1")
         self.boot += self.tr.read_until(b"ed-readline-first", 60).decode("latin-1")
         self.boot = self.boot.replace("\r", "")
@@ -82,12 +93,19 @@ class Run:
     def sh(self, cmd, timeout=120):
         self.tr.write(cmd.encode() + b"\r")
         self.tr.write(b"wc < /dev/null\r")
-        return self.tr.read_until(b"0 0 0", timeout).decode("latin-1").replace("\r", "")
+        o = self.tr.read_until(b"0 0 0", timeout).decode("latin-1").replace("\r", "")
+        if os.environ.get("KITSYS_LAG"):
+            time.sleep(random.uniform(0, int(os.environ["KITSYS_LAG"])) / 1000)
+        return o
 
     def end(self, save):
         self.tr.write(b"halt\r")
+        # the status line is the guest's last word: printed with interrupts
+        # off after everything was written (kernel/exit.ad); the reset that
+        # follows stops the emulator (-no-reboot -no-shutdown: the loader
+        # does not load the chip again), so the chip is saved from here on
+        # without a wait (a 0.3 s sleep of the host's until 2026-12-22)
         self.tr.read_until(b"[hmicro] exit status 0", 60)
-        time.sleep(0.3)
         q = socket.socket(socket.AF_UNIX)
         q.connect(self.sock)
         f = q.makefile("rw")

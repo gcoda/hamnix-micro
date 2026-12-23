@@ -137,16 +137,14 @@ def main(fdir, font, shell, logo):
     f = K.Frame(f'{fdir}/b5-level.rgb565') if os.path.exists(f'{fdir}/b5-level.rgb565') else None
     check(any(re.search(r' splash 0 ', l) for l in lv) and gone(f),
           'shown again, `init 3` (the boot shell entering a level other than 5) ended it: splash 0, the console drawn')
-    ended = [l for l in lines if l.startswith('init: the shell (process ')]
+    # (the second shell is killed at its prompt: init's line can follow the prompt on its row)
+    ended = re.findall(r'init: the shell \(process \d+\) ended with status \d+(?: after \d+ ms)?; starting another(?: in 1 s)?$', txt, re.M)
     quick = [l for l in ended if re.search(r'ended with status \d+ after \d+ ms; starting another in 1 s$', l)]
     slow = [l for l in ended if re.search(r'ended with status \d+; starting another$', l)]
-    check(len(ended) == 2 and len(quick) + len(slow) == 2 and len(slow) >= 1,
-          f'init: the boot shell ended twice, each time another was started ({ended})')
-    if quick:
-        ms = int(re.search(r'after (\d+) ms', quick[0]).group(1))
-        check(ms < 3000, f'init: the second shell ended {ms} ms after its start: at once, so init waited a second before the third (a crash loop leaves the lower threads the processor)')
-    else:
-        print('    info: the second exit was typed more than 3 s after the shell\'s start (a slow host): the pause was not seen')
+    check(len(ended) == 2 and len(slow) == 1 and len(quick) == 1,
+          f'init: the boot shell ended twice, each time another was started: the first after seconds, the second at once ({ended})')
+    ms = int(re.search(r'after (\d+) ms', quick[0]).group(1)) if quick else None
+    check(ms is not None and ms < 3000, f'init: the second shell ended {ms} ms after its start: at once, so init waited a second before the third (a crash loop leaves the lower threads the processor)')
     th = part('b5-third')
     check('runlevel 5' in th and any(re.match(r'flick  state=running ', l) for l in th), 'the third boot shell entered level 5 and started flick again')
     f = frame('b5-again')
