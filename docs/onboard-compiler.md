@@ -122,6 +122,20 @@ integer <-> float64 conversions are Adder functions in adderc's prelude
 them; floats are computed in the FPU's registers but kept in core
 registers between operations.
 
+Since 2026-12-22 (emulators only; chosen by measuring where the
+benchmark's instructions went, part by part): a `uint64` or `int64` is
+computed in its own two registers (immediates for each word, `UMULL` and
+one `MLA` for each high word that is not known to be 0, shifts by a
+constant on the words) instead of going through r0:r1; the branch back to
+a loop's test takes the test along, so a turn of a loop takes one branch;
+branches go straight past blocks that hold nothing, and such blocks are
+left out; an indexed pointer parameter is read from its register, not from
+the stack slot the front end gives it; a global named in a loop has its
+address in a register the function does not otherwise use, set once at its
+start; and the caller of a function with a narrow integer result knows its
+high word from the type, so the function sets only r0 (unless it is called
+through a pointer). Adder's `docs/adderc.md` has the details.
+
 Size and speed (2026-12-14; the first version kept every value in a stack
 slot and was 2 to 8 times the normal toolchain's size):
 
@@ -135,7 +149,28 @@ slot and was 2 to 8 times the normal toolchain's size):
 | `tests/adderc/bench.ad`, instructions (Adder's `scripts/adderc_bench.sh`, qemu-arm) | 5.87 million (was 45.75) | 2.46 million (-Oz: 3.16) |
 
 (The normal toolchain's programs are larger where it inlines and unrolls
-for speed; it stays about twice as fast, most of all in 64-bit arithmetic.)
+for speed; it stayed about twice as fast, most of all in 64-bit arithmetic.)
+
+2026-12-22, the same benchmark and the Teensy's programs (the 26 tools of
+`user/hamnix` but `hamsh`, compiled for the Teensy by adderc on the PC from
+`build/teensy41/root`; the Teensy's normal builds are made for size):
+
+| | adderc 2026-12-14 | adderc 2026-12-22 | normal toolchain |
+|--|--|--|--|
+| `bench.ad`, instructions (qemu-arm) | 5.87 million | 3.68 million | 2.46 million |
+| the 26 tools for the Teensy | 204 KB | 184 KB | 153 KB |
+| `ls` / `grep` for the Teensy | 19.0 / 15.8 KB | 16.6 / 13.8 KB | 13.4 / 12.3 KB |
+| adderc itself on the Teensy (text) | 275 KB | 284 KB | |
+| compiling `ls` / `grep` in the t41 emulator (instructions) | 131 / 78 million | 132 / 78 million | |
+
+Per part of the benchmark (millions of instructions, before / after /
+normal toolchain): sieve 0.32 / 0.21 / 0.27, sort 0.61 / 0.37 / 0.26,
+CRC-32 0.44 / 0.37 / 0.25, recursion 0.48 / 0.44 / 0.37, string search
+0.60 / 0.38 / 0.17, 64-bit LCG 0.69 / 0.45 / 0.20, Collatz 2.54 / 1.31 /
+0.88, matrix 0.08 / 0.06 / 0.02, structs 0.10 / 0.08 / 0.04. The normal
+toolchain is now about 1.5 times as fast (was 2.4 times) in QEMU's count;
+on the board (2026-12-19, the version before) `bench.ad` 100 times took
+708 ms compiled on the device against 374 ms from the PC (1.89 times).
 
 **The executable** is what `user/rt/prog.ld` makes with ld.lld (handbook 5.4):
 a position-independent ELF (`ET_DYN`, `EM_ARM`), one load segment (code,
@@ -279,13 +314,25 @@ hamsh$ adderc user/hamnix/grep.ad -o /tmp/grep ; /tmp/grep -n while user/hamnix/
 (the same answers as `/bin/wc`, `/bin/ls`, `/bin/grep`). The speed of the
 code: `adderc /sd/bench.ad -o /tmp/bench` (`tests/adderc/bench.ad`), then
 `cat /dev/time ; /tmp/bench ; cat /dev/time` against the normal toolchain's
-`build/teensy41/adct/bench` copied to the card.
+`build/teensy41/adct/bench` copied to the card. For a time long enough to
+read, `tests/adderc/bench100.ad` runs the same loops 100 times and prints
+one sum (15810232291309546567 from every compiler); the normal toolchain's
+is `build/teensy41/adct/bench100` (`make BOARD=teensy41 adct`):
+
+```
+hamsh$ adderc /sd/bench100.ad -o /tmp/b100
+hamsh$ cat /dev/time ; /tmp/b100 ; cat /dev/time
+hamsh$ cat /dev/time ; /sd/bench100.l ; cat /dev/time
+```
 
 ## 8. Left
 
-* floats in the FPU's registers between operations; two-word values in the
-  operations that still go through r0:r1 (shifts, multiplication); the
-  normal toolchain's loop transformations (it is about twice as fast);
+* floats in the FPU's registers between operations; the rest of the
+  normal toolchain's speed (about 1.5 times adderc's in QEMU's count): the
+  arguments of a call in registers rather than on the stack, constants of
+  64-bit arithmetic kept in registers through a loop, a phi in the
+  registers of the phi it flows into across an `if`/`else`, loads that
+  repeat (`a[j]` read twice), induction variables for array indexing;
 * the front end's fixed tables (functions, globals, one function's names)
   could grow like the others; a program of `flick`'s size needs more memory
   than the board has;

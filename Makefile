@@ -319,11 +319,12 @@ $(B)/user/adderc.ll: $(B)/adderc/adderc.ad $(HOST_AC) | $(B)/user
 # The programs of adderc's tests (tests/adderc/run.sh), built here the normal way
 # to compare with what adderc makes of them: not in /bin, and not in
 # $(B)/user, whose programs the tests count as /bin's.
-ADCT_BINS := $(patsubst tests/adderc/progs/%.ad,$(B)/adct/%,$(wildcard tests/adderc/progs/*.ad)) $(B)/adct/bench
+ADCT_BINS := $(patsubst tests/adderc/progs/%.ad,$(B)/adct/%,$(wildcard tests/adderc/progs/*.ad)) $(B)/adct/bench $(B)/adct/bench100
 $(B)/adct/%.ll: tests/adderc/progs/%.ad $(SRC_USER) $(HOST_AC) $(SRCROOT)
 	@mkdir -p $(B)/adct
 	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(AOPT) $(PROG_AFLAGS) $(abspath $<) $(abspath $@)
-# (the benchmark of tests/adderc/run.sh)
+# (the benchmark of tests/adderc/run.sh, and bench100: the same 100 times, to
+# time on the board)
 $(B)/adct/%.ll: tests/adderc/%.ad $(SRC_USER) $(HOST_AC) $(SRCROOT)
 	@mkdir -p $(B)/adct
 	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(AOPT) $(PROG_AFLAGS) $(abspath $<) $(abspath $@)
